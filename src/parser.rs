@@ -2,7 +2,8 @@
 use crate::ast::*;
 use crate::error::{syntax_err, DbError, Result};
 use crate::lexer::{tokenize, Token};
-use crate::value::{DataType, Value};
+use crate::decimal::Decimal;
+use crate::value::{DataType, TypeInfo, Value};
 
 /// 別名（AS 省略）として扱わない語
 const RESERVED: &[&str] = &[
@@ -10,7 +11,7 @@ const RESERVED: &[&str] = &[
     "GROUP", "HAVING", "ON", "JOIN", "LIKE", "IS", "NULL", "IN", "BETWEEN", "SET", "VALUES",
     "ALL", "FOR", "BEFORE", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
     "USING", "UNION", "INTERSECT", "EXCEPT", "MINUS", "DISTINCT", "CASE", "WHEN", "THEN", "ELSE",
-    "END", "WITH", "SELECT",
+    "END", "WITH", "SELECT", "XOR", "DIV", "MOD", "REGEXP", "RLIKE", "ESCAPE", "COLLATE",
 ];
 
 /// SQL（; 区切りで複数可）を解析する
@@ -234,34 +235,13 @@ impl Parser {
                 self.expect(&Token::RParen)?;
             } else {
                 let cname = self.ident()?;
-                let tname = match self.advance() {
-                    Token::Ident(s) => s,
-                    t => return syntax_err(format!("列 {cname} の型が必要ですが '{t}' がありました")),
-                };
-                let ty = DataType::from_name(&tname).ok_or_else(|| {
-                    DbError::Syntax(format!(
-                        "型 {tname} は使えません（INT・REAL・TEXT・BOOL が使えます）"
-                    ))
-                })?;
-                // VARCHAR(255) などの長さは受け取って捨てる
-                if self.eat(&Token::LParen) {
-                    loop {
-                        match self.advance() {
-                            Token::Int(_) => {}
-                            t => return syntax_err(format!("型の長さは数で書きます（'{t}'）")),
-                        }
-                        if !self.eat(&Token::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(&Token::RParen)?;
-                }
-                self.eat_kw("UNSIGNED");
+                let (ty, info) = self.column_type()?;
                 let mut c = ColumnDef {
                     name: cname,
                     ty,
                     primary_key: false,
                     not_null: false,
+                    info,
                 };
                 loop {
                     if self.is_kw("PRIMARY") {
@@ -302,6 +282,52 @@ impl Parser {
             columns,
             if_not_exists,
         })
+    }
+
+    /// 型：INT、VARCHAR(50)、DECIMAL(10,2)、ENUM('a','b')、DATETIME(3)、INT UNSIGNED など
+    fn column_type(&mut self) -> Result<(DataType, TypeInfo)> {
+        let mut name = match self.advance() {
+            Token::Ident(s) => s.to_ascii_uppercase(),
+            t => return syntax_err(format!("型が必要ですが '{t}' がありました")),
+        };
+        if name == "DOUBLE" {
+            self.eat_kw("PRECISION");
+        }
+        if (name == "CHARACTER" || name == "CHAR") && self.eat_kw("VARYING") {
+            name = "VARCHAR".into();
+        } else if name == "CHARACTER" {
+            name = "CHAR".into();
+        }
+        let (mut nums, mut strs) = (Vec::new(), Vec::new());
+        if self.eat(&Token::LParen) {
+            loop {
+                match self.advance() {
+                    Token::Int(n) => nums.push(n),
+                    Token::Str(s) => strs.push(s),
+                    t => return syntax_err(format!("型の指定が正しくありません（'{t}'）")),
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        let mut unsigned = false;
+        loop {
+            if self.eat_kw("UNSIGNED") {
+                unsigned = true;
+            } else if self.eat_kw("SIGNED") || self.eat_kw("ZEROFILL") || self.eat_kw("BINARY") {
+            } else if self.eat_kw("CHARSET") || self.eat_kw("COLLATE") {
+                self.ident()?;
+            } else if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
+                self.advance();
+                self.advance();
+                self.ident()?;
+            } else {
+                break;
+            }
+        }
+        TypeInfo::from_parts(&name, &nums, &strs, unsigned).map_err(DbError::Syntax)
     }
 
     fn create_index(&mut self, unique: bool) -> Result<Statement> {
@@ -717,10 +743,19 @@ impl Parser {
     }
 
     fn or_expr(&mut self) -> Result<Expr> {
-        let mut l = self.and_expr()?;
+        let mut l = self.xor_expr()?;
         while self.eat_kw("OR") {
-            let r = self.and_expr()?;
+            let r = self.xor_expr()?;
             l = Expr::binary(BinaryOp::Or, l, r);
+        }
+        Ok(l)
+    }
+
+    fn xor_expr(&mut self) -> Result<Expr> {
+        let mut l = self.and_expr()?;
+        while self.eat_kw("XOR") {
+            let r = self.and_expr()?;
+            l = Expr::binary(BinaryOp::Xor, l, r);
         }
         Ok(l)
     }
@@ -743,7 +778,7 @@ impl Parser {
     }
 
     fn cmp_expr(&mut self) -> Result<Expr> {
-        let mut l = self.add_expr()?;
+        let mut l = self.bitor_expr()?;
         loop {
             let op = match self.peek() {
                 Token::Eq => Some(BinaryOp::Eq),
@@ -752,16 +787,29 @@ impl Parser {
                 Token::Le => Some(BinaryOp::Le),
                 Token::Gt => Some(BinaryOp::Gt),
                 Token::Ge => Some(BinaryOp::Ge),
+                Token::NullSafeEq => Some(BinaryOp::NullSafeEq),
                 _ => None,
             };
             if let Some(op) = op {
                 self.advance();
-                let r = self.add_expr()?;
+                // x = ANY (SELECT ...) などはまだ
+                if self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL") {
+                    return syntax_err("ANY・SOME・ALL の比較はまだ使えません（IN や EXISTS で書けます）");
+                }
+                let r = self.bitor_expr()?;
                 l = Expr::binary(op, l, r);
                 continue;
             }
             if self.eat_kw("IS") {
                 let negated = self.eat_kw("NOT");
+                if let Some(kw) = ["TRUE", "FALSE", "UNKNOWN"].into_iter().find(|k| self.is_kw(k)) {
+                    self.advance();
+                    l = Self::func(
+                        "IS_TRUTH",
+                        vec![l, Expr::Literal(Value::Text(kw.into())), Expr::Literal(Value::Bool(negated))],
+                    );
+                    continue;
+                }
                 self.expect_kw("NULL")?;
                 l = Expr::IsNull {
                     expr: Box::new(l),
@@ -770,12 +818,32 @@ impl Parser {
                 continue;
             }
             let negated = self.is_kw("NOT")
-                && (self.is_kw_at(1, "LIKE") || self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN"));
+                && (self.is_kw_at(1, "LIKE") || self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "REGEXP") || self.is_kw_at(1, "RLIKE"));
             if negated {
                 self.advance();
             }
+            if self.eat_kw("REGEXP") || self.eat_kw("RLIKE") {
+                let p = self.bitor_expr()?;
+                let e = Expr::Function {
+                    name: "REGEXP_LIKE".into(),
+                    args: vec![l, p],
+                    star: false,
+                    distinct: false,
+                };
+                l = if negated { Expr::negate(e) } else { e };
+                continue;
+            }
             if self.eat_kw("LIKE") {
-                let p = self.add_expr()?;
+                let mut p = self.bitor_expr()?;
+                if self.eat_kw("ESCAPE") {
+                    let esc = self.primary()?;
+                    p = Expr::Function {
+                        name: "LIKE_ESCAPE".into(),
+                        args: vec![p, esc],
+                        star: false,
+                        distinct: false,
+                    };
+                }
                 l = Expr::Like {
                     expr: Box::new(l),
                     pattern: Box::new(p),
@@ -812,9 +880,9 @@ impl Parser {
             }
             if self.eat_kw("BETWEEN") {
                 // x BETWEEN a AND b → x >= a AND x <= b
-                let lo = self.add_expr()?;
+                let lo = self.bitor_expr()?;
                 self.expect_kw("AND")?;
-                let hi = self.add_expr()?;
+                let hi = self.bitor_expr()?;
                 let e = Expr::binary(
                     BinaryOp::And,
                     Expr::binary(BinaryOp::Ge, l.clone(), lo),
@@ -827,6 +895,39 @@ impl Parser {
                 return self.err("LIKE・IN・BETWEEN");
             }
             break;
+        }
+        Ok(l)
+    }
+
+    fn bitor_expr(&mut self) -> Result<Expr> {
+        let mut l = self.bitand_expr()?;
+        while self.eat(&Token::Pipe) {
+            let r = self.bitand_expr()?;
+            l = Expr::binary(BinaryOp::BitOr, l, r);
+        }
+        Ok(l)
+    }
+
+    fn bitand_expr(&mut self) -> Result<Expr> {
+        let mut l = self.shift_expr()?;
+        while self.eat(&Token::Amp) {
+            let r = self.shift_expr()?;
+            l = Expr::binary(BinaryOp::BitAnd, l, r);
+        }
+        Ok(l)
+    }
+
+    fn shift_expr(&mut self) -> Result<Expr> {
+        let mut l = self.add_expr()?;
+        loop {
+            let op = match self.peek() {
+                Token::Shl => BinaryOp::Shl,
+                Token::Shr => BinaryOp::Shr,
+                _ => break,
+            };
+            self.advance();
+            let r = self.add_expr()?;
+            l = Expr::binary(op, l, r);
         }
         Ok(l)
     }
@@ -848,17 +949,28 @@ impl Parser {
     }
 
     fn mul_expr(&mut self) -> Result<Expr> {
-        let mut l = self.unary()?;
+        let mut l = self.bitxor_expr()?;
         loop {
             let op = match self.peek() {
                 Token::Star => BinaryOp::Mul,
                 Token::Slash => BinaryOp::Div,
                 Token::Percent => BinaryOp::Mod,
+                Token::Ident(s) if s.eq_ignore_ascii_case("DIV") => BinaryOp::IntDiv,
+                Token::Ident(s) if s.eq_ignore_ascii_case("MOD") => BinaryOp::Mod,
                 _ => break,
             };
             self.advance();
-            let r = self.unary()?;
+            let r = self.bitxor_expr()?;
             l = Expr::binary(op, l, r);
+        }
+        Ok(l)
+    }
+
+    fn bitxor_expr(&mut self) -> Result<Expr> {
+        let mut l = self.unary()?;
+        while self.eat(&Token::Caret) {
+            let r = self.unary()?;
+            l = Expr::binary(BinaryOp::BitXor, l, r);
         }
         Ok(l)
     }
@@ -877,7 +989,37 @@ impl Parser {
         if self.eat(&Token::Plus) {
             return self.unary();
         }
-        self.primary()
+        if self.eat(&Token::Tilde) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::BitNot,
+                expr: Box::new(self.unary()?),
+            });
+        }
+        if self.eat_kw("BINARY") {
+            // BINARY x は CAST(x AS BINARY)
+            let e = self.unary()?;
+            return Ok(Self::func("CAST", vec![e, Expr::Literal(Value::Text("BINARY".into()))]));
+        }
+        let mut e = self.primary()?;
+        // JSON：列->'$.a'、列->>'$.a'
+        loop {
+            let unquote = match self.peek() {
+                Token::Arrow => false,
+                Token::LongArrow => true,
+                _ => break,
+            };
+            self.advance();
+            let path = self.primary()?;
+            e = Self::func("JSON_EXTRACT", vec![e, path]);
+            if unquote {
+                e = Self::func("JSON_UNQUOTE", vec![e]);
+            }
+        }
+        // COLLATE は受け取って捨てる
+        if self.eat_kw("COLLATE") {
+            self.ident()?;
+        }
+        Ok(e)
     }
 
     fn primary(&mut self) -> Result<Expr> {
@@ -890,6 +1032,20 @@ impl Parser {
             Token::Real(r) => {
                 self.advance();
                 Ok(Expr::Literal(Value::Real(r)))
+            }
+            Token::Dec(d) => {
+                self.advance();
+                match Decimal::parse(&d) {
+                    Some(x) => Ok(Expr::Literal(Value::Decimal(x))),
+                    None => match d.parse::<f64>() {
+                        Ok(f) => Ok(Expr::Literal(Value::Real(f))),
+                        Err(_) => syntax_err(format!("数 {d} を読めません")),
+                    },
+                }
+            }
+            Token::Hex(b) => {
+                self.advance();
+                Ok(Expr::Literal(Value::Blob(b)))
             }
             Token::Str(s) => {
                 self.advance();
@@ -920,6 +1076,24 @@ impl Parser {
                         return Ok(Expr::Exists(Box::new(q)));
                     }
                     "CASE" => return self.case_expr(),
+                    // DATE '2026-12-01' などの書き方
+                    "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" if matches!(self.peek(), Token::Str(_)) => {
+                        let Token::Str(v) = self.advance() else { unreachable!() };
+                        let ty = if up == "TIMESTAMP" { "DATETIME".to_string() } else { up };
+                        return Ok(Self::func("CAST", vec![Expr::Literal(Value::Text(v)), Expr::Literal(Value::Text(ty))]));
+                    }
+                    "INTERVAL" => {
+                        let n = self.bitor_expr()?;
+                        let unit = self.ident()?.to_ascii_uppercase();
+                        return Ok(Self::func("INTERVAL", vec![n, Expr::Literal(Value::Text(unit))]));
+                    }
+                    // かっこ無しで使える関数
+                    "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
+                    | "UTC_DATE" | "UTC_TIME" | "UTC_TIMESTAMP" | "CURRENT_USER"
+                        if self.peek() != &Token::LParen =>
+                    {
+                        return Ok(Self::func(&up, vec![]));
+                    }
                     _ => {}
                 }
                 if self.eat(&Token::LParen) {
@@ -970,25 +1144,56 @@ impl Parser {
         if self.eat(&Token::RParen) {
             return Ok(f(vec![], false, false));
         }
-        if name == "CAST" {
-            // CAST(式 AS 型)
+        if name == "CAST" || name == "CONVERT" {
+            // CAST(式 AS 型)・CONVERT(式, 型)・CONVERT(式 USING utf8mb4)
             let e = self.expr()?;
-            self.expect_kw("AS")?;
-            let ty = self.ident()?.to_ascii_uppercase();
-            if self.eat(&Token::LParen) {
-                while !self.eat(&Token::RParen) {
-                    self.advance();
-                    if self.peek() == &Token::Eof {
-                        return self.err("')'");
-                    }
-                }
+            if name == "CONVERT" && self.eat_kw("USING") {
+                self.ident()?;
+                self.expect(&Token::RParen)?;
+                return Ok(e);
             }
-            if ty == "SIGNED" || ty == "UNSIGNED" {
-                self.eat_kw("INTEGER");
-                self.eat_kw("INT");
+            if name == "CAST" {
+                self.expect_kw("AS")?;
+            } else {
+                self.expect(&Token::Comma)?;
             }
+            let ty = self.cast_type()?;
             self.expect(&Token::RParen)?;
-            return Ok(f(vec![e, Expr::Literal(Value::Text(ty))], false, false));
+            return Ok(Self::func("CAST", vec![e, Expr::Literal(Value::Text(ty))]));
+        }
+        if name == "EXTRACT" {
+            // EXTRACT(単位 FROM 式)
+            let unit = self.ident()?.to_ascii_uppercase();
+            self.expect_kw("FROM")?;
+            let e = self.expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(f(vec![Expr::Literal(Value::Text(unit)), e], false, false));
+        }
+        if name == "POSITION" {
+            // POSITION(a IN b)
+            let a = self.bitor_expr()?;
+            self.expect_kw("IN")?;
+            let b = self.expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(Self::func("LOCATE", vec![a, b]));
+        }
+        if name == "TRIM" && (self.is_kw("LEADING") || self.is_kw("TRAILING") || self.is_kw("BOTH")) {
+            // TRIM(LEADING 'x' FROM s)
+            let mode = self.ident()?.to_ascii_uppercase();
+            let what = if self.is_kw("FROM") { Expr::Literal(Value::Text(" ".into())) } else { self.expr()? };
+            self.expect_kw("FROM")?;
+            let e = self.expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(Self::func("TRIM_MODE", vec![e, what, Expr::Literal(Value::Text(mode))]));
+        }
+        if name == "TIMESTAMPDIFF" || name == "TIMESTAMPADD" {
+            let unit = self.ident()?.to_ascii_uppercase();
+            self.expect(&Token::Comma)?;
+            let a = self.expr()?;
+            self.expect(&Token::Comma)?;
+            let b = self.expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(f(vec![Expr::Literal(Value::Text(unit)), a, b], false, false));
         }
         let distinct = self.eat_kw("DISTINCT");
         let mut args = Vec::new();
@@ -996,6 +1201,13 @@ impl Parser {
             args.push(self.expr()?);
             if !self.eat(&Token::Comma) {
                 break;
+            }
+        }
+        if (name == "SUBSTRING" || name == "SUBSTR") && self.eat_kw("FROM") {
+            // SUBSTRING(s FROM a [FOR b])
+            args.push(self.expr()?);
+            if self.eat_kw("FOR") {
+                args.push(self.expr()?);
             }
         }
         if name == "GROUP_CONCAT" {
@@ -1014,6 +1226,46 @@ impl Parser {
         }
         self.expect(&Token::RParen)?;
         Ok(f(args, false, distinct))
+    }
+
+    fn func(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Function {
+            name: name.into(),
+            args,
+            star: false,
+            distinct: false,
+        }
+    }
+
+    /// CAST の型：SIGNED、UNSIGNED INTEGER、CHAR(10)、DECIMAL(10,2)、DATE、JSON など
+    fn cast_type(&mut self) -> Result<String> {
+        let mut name = self.ident()?.to_ascii_uppercase();
+        if (name == "SIGNED" || name == "UNSIGNED") && !self.eat_kw("INTEGER") {
+            self.eat_kw("INT");
+        }
+        if name == "DOUBLE" {
+            self.eat_kw("PRECISION");
+        }
+        if self.eat(&Token::LParen) {
+            let mut nums = Vec::new();
+            loop {
+                match self.advance() {
+                    Token::Int(n) => nums.push(n.to_string()),
+                    t => return syntax_err(format!("型の指定が正しくありません（'{t}'）")),
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            name = format!("{name}({})", nums.join(","));
+        }
+        if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
+            self.advance();
+            self.advance();
+            self.ident()?;
+        }
+        Ok(name)
     }
 
     /// 列名、または テーブル名.列名

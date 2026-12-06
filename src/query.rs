@@ -712,16 +712,7 @@ impl Database {
         Ok(match spec {
             VersionSpec::Current => Version::Current,
             VersionSpec::All => Version::All,
-            VersionSpec::AsOf(e) => {
-                let v = eval(e, &Ctx::none())?;
-                let parsed = match &v {
-                    Value::Text(x) => crate::time::parse(x),
-                    _ => None,
-                };
-                Version::AsOf(parsed.ok_or_else(|| {
-                    DbError::Exec(format!("時刻 {} を読めません（例：'2026-12-01 10:00:00'）", v.to_sql()))
-                })?)
-            }
+            VersionSpec::AsOf(e) => Version::AsOf(crate::executor::history_time(&eval(e, &Ctx::none())?)?),
         })
     }
 

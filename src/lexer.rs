@@ -10,7 +10,11 @@ pub enum Token {
     QIdent(String),
     Int(i64),
     Real(f64),
+    /// 小数点のある数（DECIMAL として扱う）
+    Dec(String),
     Str(String),
+    /// X'0A0B' や 0x0A0B
+    Hex(Vec<u8>),
     LParen,
     RParen,
     Comma,
@@ -28,6 +32,15 @@ pub enum Token {
     Ge,
     Dot,
     Concat,
+    Arrow,
+    LongArrow,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
+    NullSafeEq,
     Eof,
 }
 
@@ -38,7 +51,9 @@ impl fmt::Display for Token {
             Token::QIdent(s) => write!(f, "`{s}`"),
             Token::Int(i) => write!(f, "{i}"),
             Token::Real(r) => write!(f, "{r}"),
+            Token::Dec(d) => f.write_str(d),
             Token::Str(s) => write!(f, "'{s}'"),
+            Token::Hex(b) => write!(f, "X'{}'", b.iter().map(|x| format!("{x:02X}")).collect::<String>()),
             Token::LParen => f.write_str("("),
             Token::RParen => f.write_str(")"),
             Token::Comma => f.write_str(","),
@@ -56,6 +71,15 @@ impl fmt::Display for Token {
             Token::Ge => f.write_str(">="),
             Token::Dot => f.write_str("."),
             Token::Concat => f.write_str("||"),
+            Token::Arrow => f.write_str("->"),
+            Token::LongArrow => f.write_str("->>"),
+            Token::Amp => f.write_str("&"),
+            Token::Pipe => f.write_str("|"),
+            Token::Caret => f.write_str("^"),
+            Token::Tilde => f.write_str("~"),
+            Token::Shl => f.write_str("<<"),
+            Token::Shr => f.write_str(">>"),
+            Token::NullSafeEq => f.write_str("<=>"),
             Token::Eof => f.write_str("文の終わり"),
         }
     }
@@ -92,6 +116,32 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             i += 2;
             continue;
         }
+        // 16 進：X'0A0B' / 0x0A0B
+        if (c == 'x' || c == 'X') && at(i + 1) == '\'' {
+            let st = i + 2;
+            let mut j = st;
+            while j < n && cs[j] != '\'' {
+                j += 1;
+            }
+            if j >= n {
+                return syntax_err("X'...' が閉じられていません");
+            }
+            let h: String = cs[st..j].iter().collect();
+            out.push(Token::Hex(hex_bytes(&h)?));
+            i = j + 1;
+            continue;
+        }
+        if c == '0' && (at(i + 1) == 'x' || at(i + 1) == 'X') && at(i + 2).is_ascii_hexdigit() {
+            let st = i + 2;
+            let mut j = st;
+            while j < n && cs[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let h: String = cs[st..j].iter().collect();
+            out.push(Token::Hex(hex_bytes(&h)?));
+            i = j;
+            continue;
+        }
         // 数
         if c.is_ascii_digit() || (c == '.' && at(i + 1).is_ascii_digit()) {
             let start = i;
@@ -117,12 +167,15 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 }
             }
             let s: String = cs[start..i].iter().collect();
-            if is_real {
+            if is_real && s.contains(['e', 'E']) {
                 out.push(Token::Real(s.parse().unwrap()));
+            } else if is_real {
+                out.push(Token::Dec(s));
             } else {
                 match s.parse::<i64>() {
                     Ok(v) => out.push(Token::Int(v)),
-                    Err(_) => return syntax_err(format!("数 {s} が大きすぎます")),
+                    // 整数に入らない大きな数は DECIMAL
+                    Err(_) => out.push(Token::Dec(s)),
                 }
             }
             continue;
@@ -148,6 +201,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 }
                 if ch == '\\' && i + 1 < n {
                     let e = cs[i + 1];
+                    // MySQL と同じく \% と \_ は LIKE のためにそのまま残す
+                    if e == '%' || e == '_' {
+                        s.push('\\');
+                    }
                     s.push(match e {
                         'n' => '\n',
                         't' => '\t',
@@ -197,8 +254,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             continue;
         }
         // 記号
+        let three: String = [c, at(i + 1), at(i + 2)].iter().collect();
+        if three == "<=>" || three == "->>" {
+            out.push(if three == "<=>" { Token::NullSafeEq } else { Token::LongArrow });
+            i += 3;
+            continue;
+        }
         let two: String = [c, at(i + 1)].iter().collect();
         let (tok, len) = match two.as_str() {
+            "->" => (Token::Arrow, 2),
+            "<<" => (Token::Shl, 2),
+            ">>" => (Token::Shr, 2),
+            "&&" => (Token::Ident("AND".into()), 2),
             "<=" => (Token::Le, 2),
             ">=" => (Token::Ge, 2),
             "<>" | "!=" => (Token::Ne, 2),
@@ -218,6 +285,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 '<' => (Token::Lt, 1),
                 '>' => (Token::Gt, 1),
                 '.' => (Token::Dot, 1),
+                '&' => (Token::Amp, 1),
+                '|' => (Token::Pipe, 1),
+                '^' => (Token::Caret, 1),
+                '~' => (Token::Tilde, 1),
                 _ => return syntax_err(format!("使えない文字 '{c}' があります")),
             },
         };
@@ -226,4 +297,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     }
     out.push(Token::Eof);
     Ok(out)
+}
+
+fn hex_bytes(h: &str) -> Result<Vec<u8>> {
+    let h = if h.len() % 2 == 1 { format!("0{h}") } else { h.to_string() };
+    (0..h.len())
+        .step_by(2)
+        .map(|k| u8::from_str_radix(&h[k..k + 2], 16).or_else(|_| syntax_err(format!("16 進の書き方が正しくありません（{h}）"))))
+        .collect()
 }

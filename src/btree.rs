@@ -29,7 +29,24 @@ pub fn type_tag(ty: DataType) -> u8 {
         DataType::Int => 2,
         DataType::Real => 3,
         DataType::Text => 4,
+        DataType::Decimal => 5,
+        DataType::Date => 6,
+        DataType::DateTime => 7,
+        DataType::Time => 8,
+        DataType::Blob => 9,
+        DataType::Json => 10,
     }
+}
+
+fn put_escaped(out: &mut Vec<u8>, b: &[u8]) {
+    for &c in b {
+        if c == 0 {
+            out.extend_from_slice(&[0, 0xFF]);
+        } else {
+            out.push(c);
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
 }
 
 /// 値を「バイト列で比べても同じ順になる」形にする
@@ -51,17 +68,31 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             let b = if b >> 63 == 1 { !b } else { b | (1 << 63) };
             out.extend_from_slice(&b.to_be_bytes());
         }
+        // 0x00 は 0x00 0xFF にし、終わりを 0x00 0x00 で示す（別の値の頭と重ならない）
         Value::Text(s) => {
-            // 0x00 は 0x00 0xFF にし、終わりを 0x00 0x00 で示す（別の値の頭と重ならない）
             out.push(4);
-            for &c in s.as_bytes() {
-                if c == 0 {
-                    out.extend_from_slice(&[0, 0xFF]);
-                } else {
-                    out.push(c);
-                }
-            }
-            out.extend_from_slice(&[0, 0]);
+            put_escaped(out, s.as_bytes());
+        }
+        Value::Json(s) => {
+            out.push(10);
+            put_escaped(out, s.as_bytes());
+        }
+        Value::Blob(b) => {
+            out.push(9);
+            put_escaped(out, b);
+        }
+        // DECIMAL は列の小数の桁にそろえた値で入れる
+        Value::Decimal(d) => {
+            out.push(5);
+            out.extend_from_slice(&((d.m as u128) ^ (1 << 127)).to_be_bytes());
+        }
+        Value::Date(n) | Value::DateTime(n) | Value::Time(n) => {
+            out.push(match v {
+                Value::Date(_) => 6,
+                Value::DateTime(_) => 7,
+                _ => 8,
+            });
+            out.extend_from_slice(&((*n as u64) ^ (1 << 63)).to_be_bytes());
         }
     }
 }

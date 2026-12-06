@@ -1,0 +1,310 @@
+//! 型（DATE・DECIMAL・JSON・ENUM・BLOB など）と関数・演算子のテスト
+use hakodb::{Database, Output, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+struct TempFile(PathBuf);
+impl TempFile {
+    fn new() -> TempFile {
+        let p = std::env::temp_dir().join(format!(
+            "hakodb-types-{}-{}.hdb",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let t = TempFile(p);
+        t.clean();
+        t
+    }
+    fn clean(&self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+    }
+}
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+fn open() -> (TempFile, Database) {
+    let f = TempFile::new();
+    let db = Database::open(&f.0).unwrap();
+    (f, db)
+}
+fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    match db.execute(sql).unwrap_or_else(|e| panic!("{sql}\n→ {e}")).pop().unwrap() {
+        Output::Rows { rows, .. } => rows,
+        o => panic!("表が返りませんでした: {o:?}"),
+    }
+}
+/// 1 行 1 列目を文字にする
+fn s(db: &mut Database, sql: &str) -> String {
+    rows(db, sql).remove(0).remove(0).to_string()
+}
+fn err(db: &mut Database, sql: &str) -> String {
+    db.execute(sql).unwrap_err().to_string()
+}
+
+#[test]
+fn expressions() {
+    let (_f, mut db) = open();
+    let cases: &[(&str, &str)] = &[
+        // DECIMAL（MySQL と同じ）
+        ("7 / 2", "3.5000"),
+        ("1 / 3", "0.3333"),
+        ("0.1 + 0.2", "0.3"),
+        ("1.50 * 2", "3.00"),
+        ("7 DIV 2", "3"),
+        ("7 MOD 3", "1"),
+        ("-7 DIV 2", "-3"),
+        ("ROUND(2.675, 2)", "2.68"),
+        ("ROUND(1234.5, -2)", "1200"),
+        ("TRUNCATE(2.679, 2)", "2.67"),
+        ("FLOOR(-1.5)", "-2"),
+        ("CEIL(1.2)", "2"),
+        ("1e3", "1000"),
+        ("2.5e0 * 2", "5"),
+        ("99999999999999999999 + 1", "100000000000000000000"),
+        ("FORMAT(1234567.891, 2)", "1,234,567.89"),
+        // 数字の文字列と数
+        ("'5' + 1", "6"),
+        ("'10' = 10", "TRUE"),
+        ("'abc' = 'ABC'", "FALSE"),
+        // 演算子
+        ("5 & 3", "1"),
+        ("5 | 3", "7"),
+        ("5 ^ 3", "6"),
+        ("1 << 4", "16"),
+        ("~0 = -1", "TRUE"),
+        ("TRUE XOR FALSE", "TRUE"),
+        ("NULL <=> NULL", "TRUE"),
+        ("1 <=> NULL", "FALSE"),
+        ("NULL IS UNKNOWN", "TRUE"),
+        ("(1 > 0) IS TRUE", "TRUE"),
+        ("'a_b' LIKE 'a\\_b'", "TRUE"),
+        ("'axb' LIKE 'a\\_b'", "FALSE"),
+        ("'10%' LIKE '10!%' ESCAPE '!'", "TRUE"),
+        // 正規表現
+        ("'090-1234-5678' REGEXP '^0[0-9]0-[0-9]{4}-[0-9]{4}$'", "TRUE"),
+        ("'東京都港区' REGEXP '^東京'", "TRUE"),
+        ("REGEXP_REPLACE('a1b22c', '[0-9]+', '#')", "a#b#c"),
+        ("REGEXP_SUBSTR('注文番号 A-123', '[A-Z]-[0-9]+')", "A-123"),
+        // 文字の関数
+        ("SUBSTRING_INDEX('a.b.c', '.', 2)", "a.b"),
+        ("SUBSTRING_INDEX('a.b.c', '.', -1)", "c"),
+        ("SUBSTRING('hakodb' FROM 2 FOR 3)", "ako"),
+        ("TRIM(LEADING '0' FROM '00123')", "123"),
+        ("POSITION('b' IN 'abc')", "2"),
+        ("FIELD('b', 'a', 'b', 'c')", "2"),
+        ("FIND_IN_SET('b', 'a,b,c')", "2"),
+        ("ELT(2, 'x', 'y')", "y"),
+        ("HEX('AB')", "4142"),
+        ("TO_BASE64('hakodb')", "aGFrb2Ri"),
+        ("CAST(FROM_BASE64('aGFrb2Ri') AS CHAR)", "hakodb"),
+        ("INSERT('abcdef', 2, 3, 'XY')", "aXYef"),
+        ("LENGTH(UUID())", "36"),
+        // CAST
+        ("CAST('2026-12-07' AS DATE)", "2026-12-07"),
+        ("CAST('12.345' AS DECIMAL(5,2))", "12.35"),
+        ("CAST('abcdef' AS CHAR(3))", "abc"),
+        ("CAST(-1 AS SIGNED)", "-1"),
+        ("CAST(1.7 AS UNSIGNED)", "2"),
+        ("CONVERT('42', SIGNED)", "42"),
+        // 日付
+        ("DATE '2026-12-07' + INTERVAL 1 DAY", "2026-12-08"),
+        ("'2026-01-31' + INTERVAL 1 MONTH", "2026-02-28"),
+        ("DATE_ADD('2026-12-07 10:00:00', INTERVAL 90 MINUTE)", "2026-12-07 11:30:00"),
+        ("DATE_SUB(DATE '2026-03-01', INTERVAL 1 DAY)", "2026-02-28"),
+        ("DATEDIFF('2026-12-25', '2026-12-07')", "18"),
+        ("TIMESTAMPDIFF(YEAR, '2000-12-08', '2026-12-07')", "25"),
+        ("TIMESTAMPDIFF(MINUTE, '2026-12-07 10:00', '2026-12-07 12:30')", "150"),
+        ("YEAR('2026-12-07')", "2026"),
+        ("MONTH(DATE '2026-12-07')", "12"),
+        ("DAYOFWEEK('2026-12-06')", "1"),
+        ("WEEKDAY('2026-12-07')", "0"),
+        ("QUARTER('2026-08-01')", "3"),
+        ("LAST_DAY('2024-02-10')", "2024-02-29"),
+        ("EXTRACT(HOUR FROM TIMESTAMP '2026-12-07 15:04:05')", "15"),
+        ("DATE_FORMAT('2026-12-07 15:04:05', '%Y/%m/%d %H:%i')", "2026/12/07 15:04"),
+        ("DATE_FORMAT('2026-12-07', '%W %D %M')", "Monday 7th December"),
+        ("STR_TO_DATE('07/12/2026', '%d/%m/%Y')", "2026-12-07"),
+        ("STR_TO_DATE('2026年12月7日 9時5分', '%Y年%m月%d日 %H時%i分')", "2026-12-07 09:05:00"),
+        ("TIME('2026-12-07 15:04:05')", "15:04:05"),
+        ("TIME_TO_SEC('01:00:30')", "3630"),
+        ("SEC_TO_TIME(3630)", "01:00:30"),
+        ("TIMEDIFF('2026-12-07 12:00:00', '2026-12-07 10:30:00')", "01:30:00"),
+        ("MAKEDATE(2026, 341)", "2026-12-07"),
+        ("DATE('2026-12-07 23:59:59') = '2026-12-07'", "TRUE"),
+        ("DATE '2026-12-07' < '2026-12-08'", "TRUE"),
+        ("FROM_DAYS(TO_DAYS('2026-12-07'))", "2026-12-07"),
+        // JSON
+        (r#"JSON_EXTRACT('{"a": {"b": [10, 20]}}', '$.a.b[1]')"#, "20"),
+        (r#"JSON_UNQUOTE(JSON_EXTRACT('{"name": "山田"}', '$.name'))"#, "山田"),
+        (r#"JSON_EXTRACT('{"name": "山田"}', '$.name')"#, "\"山田\""),
+        ("JSON_OBJECT('id', 1, 'tags', JSON_ARRAY('a', 'b'))", r#"{"id": 1, "tags": ["a", "b"]}"#),
+        (r#"JSON_SET('{"a": 1}', '$.b', 2, '$.a', 9)"#, r#"{"a": 9, "b": 2}"#),
+        (r#"JSON_INSERT('{"a": 1}', '$.a', 5, '$.c', 3)"#, r#"{"a": 1, "c": 3}"#),
+        (r#"JSON_REMOVE('[1, 2, 3]', '$[0]')"#, "[2, 3]"),
+        (r#"JSON_LENGTH('{"a": 1, "b": [1, 2]}')"#, "2"),
+        (r#"JSON_KEYS('{"b": 1, "a": 2}')"#, r#"["a", "b"]"#),
+        (r#"JSON_CONTAINS('[1, 2, 3]', '2')"#, "1"),
+        (r#"JSON_TYPE('[1]')"#, "ARRAY"),
+        ("JSON_VALID('{bad')", "0"),
+        (r#"JSON_ARRAY_APPEND('{"a": [1]}', '$.a', 2)"#, r#"{"a": [1, 2]}"#),
+        (r#"JSON_MERGE_PATCH('{"a": 1, "b": 2}', '{"b": null, "c": 3}')"#, r#"{"a": 1, "c": 3}"#),
+        (r#"JSON_EXTRACT('[{"x": 1}, {"x": 2}]', '$[*].x')"#, "[1, 2]"),
+    ];
+    let mut bad = Vec::new();
+    for (e, want) in cases {
+        match db.execute(&format!("SELECT {e}")) {
+            Ok(mut o) => {
+                let got = match o.pop().unwrap() {
+                    Output::Rows { mut rows, .. } => rows.remove(0).remove(0).to_string(),
+                    _ => unreachable!(),
+                };
+                if got != *want {
+                    bad.push(format!("{e} → {got}（期待 {want}）"));
+                }
+            }
+            Err(x) => bad.push(format!("{e} → エラー {x}")),
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+#[test]
+fn column_types_and_limits() {
+    let (f, mut db) = open();
+    db.execute(
+        "CREATE TABLE 商品 (
+           id INT UNSIGNED PRIMARY KEY,
+           名前 VARCHAR(10) NOT NULL,
+           価格 DECIMAL(8,2),
+           在庫 SMALLINT,
+           状態 ENUM('販売中', '停止'),
+           発売日 DATE,
+           更新 DATETIME(3),
+           開店 TIME,
+           画像 VARBINARY(4),
+           属性 JSON,
+           率 DOUBLE
+         )",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO 商品 VALUES
+           (1, 'りんご', 120.555, 30, '販売中', '2026-12-07', '2026-12-07 10:00:00.12345', '09:30', X'CAFE', '{\"色\": \"赤\"}', 0.5),
+           (2, 'みかん', '80', '5', '停止', 20261201, NOW(), '101530', 'ab', '[1, 2]', 1)",
+    )
+    .unwrap();
+    assert_eq!(s(&mut db, "SELECT 価格 FROM 商品 WHERE id = 1"), "120.56");
+    assert_eq!(s(&mut db, "SELECT 価格 FROM 商品 WHERE id = 2"), "80.00");
+    assert_eq!(s(&mut db, "SELECT 更新 FROM 商品 WHERE id = 1"), "2026-12-07 10:00:00.123000");
+    assert_eq!(s(&mut db, "SELECT 開店 FROM 商品 WHERE id = 2"), "10:15:30");
+    assert_eq!(s(&mut db, "SELECT 発売日 FROM 商品 WHERE id = 2"), "2026-12-01");
+    assert_eq!(s(&mut db, "SELECT HEX(画像) FROM 商品 WHERE id = 1"), "CAFE");
+    assert_eq!(s(&mut db, "SELECT 属性->>'$.色' FROM 商品 WHERE id = 1"), "赤");
+    assert_eq!(s(&mut db, "SELECT 属性->'$[1]' FROM 商品 WHERE id = 2"), "2");
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM 商品 WHERE 属性->'$[0]' = 1"), "1");
+    assert_eq!(s(&mut db, "SELECT SUM(価格) FROM 商品"), "200.56");
+    assert_eq!(s(&mut db, "SELECT AVG(価格) FROM 商品"), "100.280000");
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM 商品 WHERE 発売日 BETWEEN '2026-12-01' AND '2026-12-31'"), "2");
+    assert_eq!(s(&mut db, "SELECT 名前 FROM 商品 WHERE 発売日 > DATE '2026-12-01'"), "りんご");
+    assert_eq!(s(&mut db, "SELECT 名前 FROM 商品 WHERE id = '2'"), "みかん");
+    let d = rows(&mut db, "DESCRIBE 商品");
+    let types: Vec<String> = d.iter().map(|r| r[1].to_string()).collect();
+    assert_eq!(types[0], "INT UNSIGNED");
+    assert_eq!(types[1], "VARCHAR(10)");
+    assert_eq!(types[2], "DECIMAL(8,2)");
+    assert_eq!(types[4], "ENUM('販売中','停止')");
+
+    // 入らない値
+    let bad = [
+        ("INSERT INTO 商品 (id, 名前) VALUES (-1, 'x')", "範囲"),
+        ("INSERT INTO 商品 (id, 名前) VALUES (3, 'あいうえおかきくけこさ')", "10 文字"),
+        ("INSERT INTO 商品 (id, 名前, 価格) VALUES (3, 'x', 1234567.0)", "範囲"),
+        ("INSERT INTO 商品 (id, 名前, 在庫) VALUES (3, 'x', 40000)", "範囲"),
+        ("INSERT INTO 商品 (id, 名前, 状態) VALUES (3, 'x', '廃番')", "選択肢"),
+        ("INSERT INTO 商品 (id, 名前, 発売日) VALUES (3, 'x', '2026-02-30')", "入れられません"),
+        ("INSERT INTO 商品 (id, 名前, 属性) VALUES (3, 'x', '{bad')", "入れられません"),
+        ("INSERT INTO 商品 (id, 名前, 画像) VALUES (3, 'x', 'abcde')", "4 バイト"),
+        ("INSERT INTO 商品 (id, 名前) VALUES ('abc', 'x')", "入れられません"),
+    ];
+    for (q, want) in bad {
+        let e = err(&mut db, q);
+        assert!(e.contains(want), "{q}\n→ {e}");
+    }
+    // 開き直しても同じ
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(s(&mut db, "SELECT 価格 + 0.44 FROM 商品 WHERE id = 1"), "121.00");
+    assert_eq!(s(&mut db, "SELECT 状態 FROM 商品 WHERE id = 2"), "停止");
+    assert_eq!(s(&mut db, "SELECT DATE_FORMAT(発売日, '%Y年%c月%e日') FROM 商品 WHERE id = 1"), "2026年12月7日");
+}
+
+#[test]
+fn indexes_on_new_types() {
+    let (_f, mut db) = open();
+    db.execute(
+        "CREATE TABLE 売上 (id INT PRIMARY KEY, 日 DATE, 金額 DECIMAL(10,2), 時刻 DATETIME);
+         CREATE INDEX ix_日 ON 売上 (日); CREATE INDEX ix_金額 ON 売上 (金額); CREATE INDEX ix_時刻 ON 売上 (時刻);
+         BEGIN;",
+    )
+    .unwrap();
+    for i in 0..400 {
+        db.execute(&format!(
+            "INSERT INTO 売上 VALUES ({i}, DATE '2026-01-01' + INTERVAL {} DAY, {}.{:02}, '2026-12-07 00:00:00' + INTERVAL {i} MINUTE)",
+            i % 365,
+            (i * 37) % 1000 - 300,
+            i % 100
+        ))
+        .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    let plan = |db: &mut Database, w: &str| s(db, &format!("EXPLAIN SELECT * FROM 売上 WHERE {w}"));
+    for (w, ix) in [
+        ("日 = '2026-03-01'", "ix_日"),
+        ("日 BETWEEN '2026-02-01' AND '2026-02-28'", "ix_日"),
+        ("金額 > 500", "ix_金額"),
+        ("金額 = 12.5", "ix_金額"),
+        ("時刻 >= '2026-12-07 03:00'", "ix_時刻"),
+    ] {
+        assert!(plan(&mut db, w).contains(ix), "{w}");
+        // インデックスを使わない書き方（+ 0 や関数）と結果が同じか
+        let col = w.split_whitespace().next().unwrap();
+        let slow = w.replacen(col, &format!("COALESCE({col}, NULL)"), 1);
+        assert_eq!(
+            rows(&mut db, &format!("SELECT COUNT(*), SUM(id) FROM 売上 WHERE {w}")),
+            rows(&mut db, &format!("SELECT COUNT(*), SUM(id) FROM 売上 WHERE {slow}")),
+            "{w}"
+        );
+    }
+    // 桁が合わない値（12.345 は DECIMAL(10,2) に無い）は全件読みで 0 件
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM 売上 WHERE 金額 = 12.345"), "0");
+}
+
+#[test]
+fn aggregates_on_new_types() {
+    let (_f, mut db) = open();
+    db.execute(
+        "CREATE TABLE t (g TEXT, d DATE, x DECIMAL(6,2), j JSON);
+         INSERT INTO t VALUES ('a', '2026-01-05', 1.10, '{\"k\": 1}'), ('a', '2026-03-01', 2.20, '[1]'),
+                              ('b', '2025-12-31', 3.30, NULL);",
+    )
+    .unwrap();
+    assert_eq!(s(&mut db, "SELECT MIN(d) FROM t"), "2025-12-31");
+    assert_eq!(s(&mut db, "SELECT MAX(d) FROM t WHERE g = 'a'"), "2026-03-01");
+    assert_eq!(s(&mut db, "SELECT SUM(x) FROM t"), "6.60");
+    assert_eq!(s(&mut db, "SELECT JSON_ARRAYAGG(g) FROM t"), r#"["a", "a", "b"]"#);
+    assert_eq!(s(&mut db, "SELECT JSON_OBJECTAGG(g, x) FROM t WHERE g = 'b'"), r#"{"b": 3.3}"#);
+    assert_eq!(
+        rows(&mut db, "SELECT YEAR(d) AS y, COUNT(*) FROM t GROUP BY y ORDER BY y")
+            .iter()
+            .map(|r| format!("{}:{}", r[0], r[1]))
+            .collect::<Vec<_>>(),
+        vec!["2025:1", "2026:2"]
+    );
+    assert_eq!(s(&mut db, "SELECT STDDEV_POP(x) FROM t"), format!("{}", (((1.1f64 - 2.2).powi(2) + 0.0 + (3.3f64 - 2.2).powi(2)) / 3.0).sqrt()));
+}

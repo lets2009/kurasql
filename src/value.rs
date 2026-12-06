@@ -1,47 +1,55 @@
+use crate::decimal::Decimal;
 use crate::error::{DbError, Result};
+use crate::json;
+use crate::time::{self, DAY_US};
 use std::cmp::Ordering;
 use std::fmt;
 
-/// 列の型
+/// 列の型（もとになる種類）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
     Int,
     Real,
+    Decimal,
     Text,
     Bool,
+    Date,
+    DateTime,
+    Time,
+    Blob,
+    Json,
 }
 
 impl DataType {
-    /// SQL の型名から型を決める。MySQL でよく使う名前も受け付ける。
-    pub fn from_name(s: &str) -> Option<DataType> {
-        match s.to_ascii_uppercase().as_str() {
-            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" => {
-                Some(DataType::Int)
-            }
-            "REAL" | "FLOAT" | "DOUBLE" | "DECIMAL" | "NUMERIC" => Some(DataType::Real),
-            "TEXT" | "VARCHAR" | "CHAR" | "STRING" => Some(DataType::Text),
-            "BOOL" | "BOOLEAN" => Some(DataType::Bool),
-            _ => None,
-        }
-    }
-
     pub fn to_u8(self) -> u8 {
         match self {
             DataType::Int => 1,
             DataType::Real => 2,
             DataType::Text => 3,
             DataType::Bool => 4,
+            DataType::Decimal => 5,
+            DataType::Date => 6,
+            DataType::DateTime => 7,
+            DataType::Time => 8,
+            DataType::Blob => 9,
+            DataType::Json => 10,
         }
     }
 
     pub fn from_u8(b: u8) -> Option<DataType> {
-        match b {
-            1 => Some(DataType::Int),
-            2 => Some(DataType::Real),
-            3 => Some(DataType::Text),
-            4 => Some(DataType::Bool),
-            _ => None,
-        }
+        Some(match b {
+            1 => DataType::Int,
+            2 => DataType::Real,
+            3 => DataType::Text,
+            4 => DataType::Bool,
+            5 => DataType::Decimal,
+            6 => DataType::Date,
+            7 => DataType::DateTime,
+            8 => DataType::Time,
+            9 => DataType::Blob,
+            10 => DataType::Json,
+            _ => return None,
+        })
     }
 }
 
@@ -49,11 +57,143 @@ impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             DataType::Int => "INT",
-            DataType::Real => "REAL",
+            DataType::Real => "DOUBLE",
+            DataType::Decimal => "DECIMAL",
             DataType::Text => "TEXT",
             DataType::Bool => "BOOL",
+            DataType::Date => "DATE",
+            DataType::DateTime => "DATETIME",
+            DataType::Time => "TIME",
+            DataType::Blob => "BLOB",
+            DataType::Json => "JSON",
         };
         f.write_str(s)
+    }
+}
+
+/// 型の細かい指定（VARCHAR(50) の 50、DECIMAL(10,2) の 10 と 2 など）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TypeInfo {
+    /// VARCHAR・CHAR・VARBINARY の最大の長さ
+    pub len: Option<u32>,
+    /// DECIMAL の全体の桁数と小数の桁数
+    pub prec: u8,
+    pub scale: u8,
+    /// DATETIME・TIME の秒の小数の桁数（0〜6）
+    pub fsp: u8,
+    /// 整数のビット数（8・16・24・32・64）
+    pub int_bits: u8,
+    pub unsigned: bool,
+    /// ENUM の選択肢
+    pub enums: Vec<String>,
+    /// 表示用の型名（VARCHAR(50) など）
+    pub display: String,
+}
+
+impl TypeInfo {
+    /// 型名と引数から型を決める。分からない型名なら None。
+    pub fn from_parts(name: &str, nums: &[i64], strs: &[String], unsigned: bool) -> std::result::Result<(DataType, TypeInfo), String> {
+        let up = name.to_ascii_uppercase();
+        let mut info = TypeInfo {
+            unsigned,
+            int_bits: 64,
+            ..Default::default()
+        };
+        let arg = |i: usize| nums.get(i).copied();
+        let ty = match up.as_str() {
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "YEAR" | "SIGNED" | "UNSIGNED" => {
+                info.int_bits = match up.as_str() {
+                    "TINYINT" => 8,
+                    "SMALLINT" | "YEAR" => 16,
+                    "MEDIUMINT" => 24,
+                    "INT" | "INTEGER" => 32,
+                    _ => 64,
+                };
+                if up == "UNSIGNED" {
+                    info.unsigned = true;
+                }
+                DataType::Int
+            }
+            "BIT" => DataType::Int,
+            "BOOL" | "BOOLEAN" => DataType::Bool,
+            "DECIMAL" | "NUMERIC" | "DEC" | "FIXED" => {
+                let p = arg(0).unwrap_or(10);
+                let s = arg(1).unwrap_or(0);
+                if !(1..=crate::decimal::MAX_PREC as i64).contains(&p) {
+                    return Err(format!("DECIMAL の桁数は 1〜{} です", crate::decimal::MAX_PREC));
+                }
+                if s < 0 || s > p || s > crate::decimal::MAX_SCALE as i64 {
+                    return Err("DECIMAL の小数の桁数が正しくありません".into());
+                }
+                info.prec = p as u8;
+                info.scale = s as u8;
+                DataType::Decimal
+            }
+            "FLOAT" | "DOUBLE" | "REAL" => DataType::Real,
+            "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR" => {
+                info.len = Some(arg(0).unwrap_or(if up.ends_with("VARCHAR") { 255 } else { 1 }).max(0) as u32);
+                DataType::Text
+            }
+            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "STRING" | "SET" => DataType::Text,
+            "ENUM" => {
+                if strs.is_empty() {
+                    return Err("ENUM には選択肢が必要です（ENUM('a','b')）".into());
+                }
+                info.enums = strs.to_vec();
+                DataType::Text
+            }
+            "DATE" => DataType::Date,
+            "DATETIME" | "TIMESTAMP" | "TIME" => {
+                let f = arg(0).unwrap_or(0);
+                if !(0..=6).contains(&f) {
+                    return Err("秒の小数の桁数は 0〜6 です".into());
+                }
+                info.fsp = f as u8;
+                if up == "TIME" { DataType::Time } else { DataType::DateTime }
+            }
+            "BINARY" | "VARBINARY" => {
+                info.len = Some(arg(0).unwrap_or(if up == "BINARY" { 1 } else { 255 }).max(0) as u32);
+                DataType::Blob
+            }
+            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Blob,
+            "JSON" => DataType::Json,
+            _ => return Err(format!("型 {name} は使えません")),
+        };
+        let mut disp = up.clone();
+        if !strs.is_empty() {
+            let q: Vec<String> = strs.iter().map(|s| format!("'{}'", s.replace('\'', "''"))).collect();
+            disp.push_str(&format!("({})", q.join(",")));
+        } else if !nums.is_empty() {
+            let n: Vec<String> = nums.iter().map(|x| x.to_string()).collect();
+            disp.push_str(&format!("({})", n.join(",")));
+        } else if ty == DataType::Decimal {
+            disp.push_str(&format!("({},{})", info.prec, info.scale));
+        }
+        if info.unsigned && ty == DataType::Int && up != "UNSIGNED" {
+            disp.push_str(" UNSIGNED");
+        }
+        info.display = disp;
+        Ok((ty, info))
+    }
+
+    /// 型名だけの基本の型
+    pub fn plain(ty: DataType) -> TypeInfo {
+        TypeInfo {
+            int_bits: 64,
+            prec: 38,
+            scale: 0,
+            display: ty.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn int_range(&self) -> (i128, i128) {
+        let b = self.int_bits.clamp(8, 64) as u32;
+        if self.unsigned {
+            (0, (1i128 << b) - 1)
+        } else {
+            (-(1i128 << (b - 1)), (1i128 << (b - 1)) - 1)
+        }
     }
 }
 
@@ -63,8 +203,101 @@ pub enum Value {
     Null,
     Int(i64),
     Real(f64),
+    Decimal(Decimal),
     Text(String),
     Bool(bool),
+    /// 1970-01-01 からの日数
+    Date(i64),
+    /// 現地時間のそのままの値（マイクロ秒）
+    DateTime(i64),
+    /// 0 時からのマイクロ秒
+    Time(i64),
+    Blob(Vec<u8>),
+    /// 正規化した JSON の文字列
+    Json(String),
+}
+
+/// 文字列を数として読む（"12"→INT、"1.5"→DECIMAL、"1e3"→DOUBLE）
+pub fn parse_number(s: &str) -> Option<Value> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        return Some(Value::Int(i));
+    }
+    if t.contains(['e', 'E']) {
+        return t.parse::<f64>().ok().filter(|f| f.is_finite()).map(Value::Real);
+    }
+    Decimal::parse(t).map(Value::Decimal)
+}
+
+enum Num {
+    I(i64),
+    D(Decimal),
+    F(f64),
+}
+
+fn num_of(v: &Value) -> Option<Num> {
+    match v {
+        Value::Int(i) => Some(Num::I(*i)),
+        Value::Bool(b) => Some(Num::I(*b as i64)),
+        Value::Decimal(d) => Some(Num::D(*d)),
+        Value::Real(r) => Some(Num::F(*r)),
+        Value::Text(t) => num_of(&parse_number(t)?),
+        Value::Json(j) => num_of(&json_scalar(j)?),
+        _ => None,
+    }
+}
+
+fn num_cmp(a: Num, b: Num) -> Option<Ordering> {
+    let f = |n: &Num| match n {
+        Num::I(i) => *i as f64,
+        Num::D(d) => d.to_f64(),
+        Num::F(x) => *x,
+    };
+    let d = |n: &Num| match n {
+        Num::I(i) => Decimal::from_i64(*i),
+        Num::D(d) => *d,
+        Num::F(_) => unreachable!(),
+    };
+    match (&a, &b) {
+        (Num::I(x), Num::I(y)) => Some(x.cmp(y)),
+        (Num::F(_), _) | (_, Num::F(_)) => f(&a).partial_cmp(&f(&b)),
+        _ => Some(d(&a).cmp_dec(&d(&b))),
+    }
+}
+
+/// JSON のスカラー（数・文字列・真偽・null）を普通の値にする。配列・オブジェクトは None。
+pub fn json_scalar(text: &str) -> Option<Value> {
+    match json::parse(text).ok()? {
+        json::Json::Null => Some(Value::Null),
+        json::Json::Bool(b) => Some(Value::Bool(b)),
+        json::Json::Int(i) => Some(Value::Int(i)),
+        json::Json::Float(f) => Some(Value::Real(f)),
+        json::Json::Str(s) => Some(Value::Text(s)),
+        _ => None,
+    }
+}
+
+/// 値を JSON にする
+pub fn to_json(v: &Value) -> json::Json {
+    match v {
+        Value::Null => json::Json::Null,
+        Value::Bool(b) => json::Json::Bool(*b),
+        Value::Int(i) => json::Json::Int(*i),
+        Value::Real(r) => json::Json::Float(*r),
+        Value::Decimal(d) => match d.normalize() {
+            n if n.s == 0 && n.m.abs() < i64::MAX as i128 => json::Json::Int(n.m as i64),
+            n => json::Json::Float(n.to_f64()),
+        },
+        Value::Json(t) => json::parse(t).unwrap_or(json::Json::Null),
+        v => json::Json::Str(v.to_string()),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02X}")).collect()
 }
 
 impl Value {
@@ -76,51 +309,221 @@ impl Value {
         match self {
             Value::Null => "NULL",
             Value::Int(_) => "INT",
-            Value::Real(_) => "REAL",
+            Value::Real(_) => "DOUBLE",
+            Value::Decimal(_) => "DECIMAL",
             Value::Text(_) => "TEXT",
             Value::Bool(_) => "BOOL",
+            Value::Date(_) => "DATE",
+            Value::DateTime(_) => "DATETIME",
+            Value::Time(_) => "TIME",
+            Value::Blob(_) => "BLOB",
+            Value::Json(_) => "JSON",
         }
     }
 
     /// SQL に書くときの形（文字列は '...' で囲む）
     pub fn to_sql(&self) -> String {
         match self {
-            Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Value::Text(_) | Value::Date(_) | Value::DateTime(_) | Value::Time(_) | Value::Json(_) => {
+                format!("'{}'", self.to_string().replace('\'', "''"))
+            }
+            Value::Blob(b) => format!("X'{}'", hex(b)),
             v => v.to_string(),
         }
     }
 
-    /// 比べる。型が違って比べられないときは None。NULL も None。
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Value::Int(_) | Value::Real(_) | Value::Decimal(_))
+    }
+
+    /// 比べる。比べられないときは None。NULL も None。
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
+        use Value::*;
         match (self, other) {
-            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-            (Value::Int(a), Value::Real(b)) => (*a as f64).partial_cmp(b),
-            (Value::Real(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
-            (Value::Real(a), Value::Real(b)) => a.partial_cmp(b),
-            (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
-            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-            _ => None,
+            (Null, _) | (_, Null) => None,
+            (Text(a), Text(b)) => Some(a.cmp(b)),
+            (Bool(a), Bool(b)) => Some(a.cmp(b)),
+            (Blob(a), Blob(b)) => Some(a.cmp(b)),
+            (Blob(a), Text(b)) => Some(a.as_slice().cmp(b.as_bytes())),
+            (Text(a), Blob(b)) => Some(a.as_bytes().cmp(b.as_slice())),
+            (Date(a), Date(b)) | (DateTime(a), DateTime(b)) | (Time(a), Time(b)) => Some(a.cmp(b)),
+            (Date(a), DateTime(b)) => Some((a * DAY_US).cmp(b)),
+            (DateTime(a), Date(b)) => Some(a.cmp(&(b * DAY_US))),
+            (Date(_) | DateTime(_) | Time(_), Text(t)) => {
+                let o = match self {
+                    Date(_) if !t.contains(':') => Date(time::parse_date(t)?),
+                    Date(_) | DateTime(_) => DateTime(time::parse_datetime(t)?),
+                    _ => Time(time::parse_time(t)?),
+                };
+                self.compare(&o)
+            }
+            (Text(_), Date(_) | DateTime(_) | Time(_)) => other.compare(self).map(Ordering::reverse),
+            (Json(a), Json(b)) => match (json_scalar(a), json_scalar(b)) {
+                (Some(x), Some(y)) => x.compare(&y),
+                _ => (a == b).then_some(Ordering::Equal),
+            },
+            // 配列・オブジェクトと普通の値は「等しくない」（MySQL と同じくエラーにはしない）
+            (Json(a), x) => match json_scalar(a) {
+                Some(v) => v.compare(x),
+                None => Some(Ordering::Greater),
+            },
+            (x, Json(b)) => match json_scalar(b) {
+                Some(v) => x.compare(&v),
+                None => Some(Ordering::Less),
+            },
+            _ => num_cmp(num_of(self)?, num_of(other)?),
         }
     }
 
-    /// 列の型に合わせる。合わせられないときは None。
+    /// 型を変える（長さや桁の検査はしない）。変えられないときは None。
     pub fn coerce(self, ty: DataType) -> Option<Value> {
-        match (self, ty) {
-            (Value::Null, _) => Some(Value::Null),
-            (Value::Int(i), DataType::Int) => Some(Value::Int(i)),
-            (Value::Int(i), DataType::Real) => Some(Value::Real(i as f64)),
-            (Value::Real(f), DataType::Real) => Some(Value::Real(f)),
-            (Value::Real(f), DataType::Int)
-                if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 =>
-            {
-                Some(Value::Int(f as i64))
-            }
-            (Value::Text(s), DataType::Text) => Some(Value::Text(s)),
-            (Value::Bool(b), DataType::Bool) => Some(Value::Bool(b)),
-            (Value::Int(i @ (0 | 1)), DataType::Bool) => Some(Value::Bool(i == 1)),
-            (Value::Bool(b), DataType::Int) => Some(Value::Int(b as i64)),
-            _ => None,
+        use Value::*;
+        if let Null = self {
+            return Some(Null);
         }
+        Some(match ty {
+            DataType::Int => match self {
+                Int(i) => Int(i),
+                Bool(b) => Int(b as i64),
+                Real(r) if r.is_finite() && r.abs() < 9.2e18 => Int(r.round() as i64),
+                Decimal(d) => Int(d.round_i64()?),
+                Text(t) => parse_number(&t)?.coerce(ty)?,
+                Json(j) => json_scalar(&j)?.coerce(ty)?,
+                _ => return None,
+            },
+            DataType::Real => match self {
+                Int(i) => Real(i as f64),
+                Bool(b) => Real(b as i64 as f64),
+                Real(r) => Real(r),
+                Decimal(d) => Real(d.to_f64()),
+                Text(t) => parse_number(&t)?.coerce(ty)?,
+                Json(j) => json_scalar(&j)?.coerce(ty)?,
+                _ => return None,
+            },
+            DataType::Decimal => match self {
+                Int(i) => Decimal(crate::decimal::Decimal::from_i64(i)),
+                Bool(b) => Decimal(crate::decimal::Decimal::from_i64(b as i64)),
+                Real(r) => Decimal(crate::decimal::Decimal::from_f64(r)?),
+                Decimal(d) => Decimal(d),
+                Text(t) => parse_number(&t)?.coerce(ty)?,
+                Json(j) => json_scalar(&j)?.coerce(ty)?,
+                _ => return None,
+            },
+            DataType::Text => match self {
+                Text(t) => Text(t),
+                Blob(b) => Text(String::from_utf8(b).ok()?),
+                v => Text(v.to_string()),
+            },
+            DataType::Bool => match self {
+                Bool(b) => Bool(b),
+                Int(i @ (0 | 1)) => Bool(i == 1),
+                Text(t) => match t.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => Bool(true),
+                    "false" | "0" => Bool(false),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            DataType::Date => match self {
+                Date(d) => Date(d),
+                DateTime(n) => Date(n.div_euclid(DAY_US)),
+                Text(t) => Date(time::parse_date(&t)?),
+                // 20261207 のような数
+                Int(i) if i >= 10000101 => Date(time::parse_date(&i.to_string())?),
+                _ => return None,
+            },
+            DataType::DateTime => match self {
+                DateTime(n) => DateTime(n),
+                Date(d) => DateTime(d * DAY_US),
+                Text(t) => DateTime(time::parse_datetime(&t)?),
+                Int(i) if i >= 10000101 => DateTime(time::parse_datetime(&i.to_string())?),
+                _ => return None,
+            },
+            DataType::Time => match self {
+                Time(t) => Time(t),
+                DateTime(n) => Time(n.rem_euclid(DAY_US)),
+                Text(t) => Time(time::parse_time(&t)?),
+                _ => return None,
+            },
+            DataType::Blob => match self {
+                Blob(b) => Blob(b),
+                Text(t) => Blob(t.into_bytes()),
+                v => Blob(v.to_string().into_bytes()),
+            },
+            DataType::Json => match self {
+                Json(j) => Json(j),
+                Text(t) => Json(json::parse(&t).ok()?.text()),
+                v => Json(to_json(&v).text()),
+            },
+        })
+    }
+
+    /// 列の型に合わせ、長さ・桁・範囲・選択肢を確かめる。合わなければ理由を返す。
+    pub fn fit(self, ty: DataType, info: &TypeInfo) -> std::result::Result<Value, String> {
+        let shown = self.to_sql();
+        let v = self
+            .coerce(ty)
+            .ok_or_else(|| format!("{} 型です。{shown} は入れられません", info.display))?;
+        Ok(match v {
+            Value::Int(i) if ty == DataType::Int => {
+                let (lo, hi) = info.int_range();
+                if (i as i128) < lo || (i as i128) > hi {
+                    return Err(format!("{} の範囲（{lo}〜{hi}）を超えています（{i}）", info.display));
+                }
+                v
+            }
+            Value::Decimal(d) => {
+                let r = d.rescale(info.scale).ok_or_else(|| format!("{shown} は {} に入りません", info.display))?;
+                if r.int_digits() > info.prec.saturating_sub(info.scale) as u32 {
+                    return Err(format!("{shown} は {} の範囲を超えています", info.display));
+                }
+                Value::Decimal(r)
+            }
+            Value::Text(t) => {
+                if !info.enums.is_empty() {
+                    match info.enums.iter().find(|e| e.eq_ignore_ascii_case(&t)) {
+                        Some(e) => return Ok(Value::Text(e.clone())),
+                        None => return Err(format!("{} の選択肢にありません（{shown}）", info.display)),
+                    }
+                }
+                if let Some(n) = info.len
+                    && t.chars().count() > n as usize
+                {
+                    return Err(format!("{} 文字までです（{} 文字）", n, t.chars().count()));
+                }
+                Value::Text(t)
+            }
+            Value::Blob(b) => {
+                if let Some(n) = info.len
+                    && b.len() > n as usize
+                {
+                    return Err(format!("{} バイトまでです（{} バイト）", n, b.len()));
+                }
+                Value::Blob(b)
+            }
+            Value::DateTime(n) | Value::Time(n) if info.fsp < 6 => {
+                // 秒の小数を列の桁数に丸める
+                let unit = 10i64.pow(6 - info.fsp as u32);
+                let r = (n as f64 / unit as f64).round() as i64 * unit;
+                if ty == DataType::Time { Value::Time(r) } else { Value::DateTime(r) }
+            }
+            v => v,
+        })
+    }
+}
+
+fn fmt_real(r: f64) -> String {
+    if r.is_nan() {
+        return "NaN".into();
+    }
+    if r.is_infinite() {
+        return if r > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let a = r.abs();
+    if a != 0.0 && !(1e-5..1e15).contains(&a) {
+        format!("{r:e}")
+    } else {
+        format!("{r}")
     }
 }
 
@@ -129,9 +532,17 @@ impl fmt::Display for Value {
         match self {
             Value::Null => f.write_str("NULL"),
             Value::Int(i) => write!(f, "{i}"),
-            Value::Real(r) => write!(f, "{r:?}"),
-            Value::Text(s) => f.write_str(s),
+            Value::Real(r) => f.write_str(&fmt_real(*r)),
+            Value::Decimal(d) => write!(f, "{d}"),
+            Value::Text(s) | Value::Json(s) => f.write_str(s),
             Value::Bool(b) => f.write_str(if *b { "TRUE" } else { "FALSE" }),
+            Value::Date(d) => f.write_str(&time::format_date(*d)),
+            Value::DateTime(n) => f.write_str(&time::format_datetime(*n)),
+            Value::Time(t) => f.write_str(&time::format_time(*t)),
+            Value::Blob(b) => match std::str::from_utf8(b) {
+                Ok(s) => f.write_str(s),
+                Err(_) => write!(f, "0x{}", hex(b)),
+            },
         }
     }
 }
@@ -142,15 +553,25 @@ pub fn sort_cmp(a: &Value, b: &Value) -> Ordering {
         match v {
             Value::Null => 0,
             Value::Bool(_) => 1,
-            Value::Int(_) | Value::Real(_) => 2,
-            Value::Text(_) => 3,
+            Value::Int(_) | Value::Real(_) | Value::Decimal(_) => 2,
+            Value::Date(_) | Value::DateTime(_) | Value::Time(_) => 3,
+            Value::Text(_) | Value::Json(_) => 4,
+            Value::Blob(_) => 5,
         }
     }
     a.compare(b).unwrap_or_else(|| rank(a).cmp(&rank(b)))
 }
 
-// ---- 行をバイト列にする / 戻す ----
-// 各値は「種類 1 バイト + 中身」。0=NULL 1=INT(8) 2=REAL(8) 3=TEXT(長さ4+UTF-8) 4=BOOL(1)
+// ---------- 行をバイト列にする / 戻す ----------
+// 各値は「種類 1 バイト + 中身」。
+// 0=NULL 1=INT(8) 2=DOUBLE(8) 3=TEXT(長さ4+UTF-8) 4=BOOL(1) 5=DECIMAL(16+桁1)
+// 6=DATE(8) 7=DATETIME(8) 8=TIME(8) 9=BLOB(長さ4+中身) 10=JSON(長さ4+UTF-8)
+
+fn put_bytes(out: &mut Vec<u8>, tag: u8, b: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
 
 pub fn encode_row(vals: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -165,15 +586,26 @@ pub fn encode_row(vals: &[Value]) -> Vec<u8> {
                 out.push(2);
                 out.extend_from_slice(&r.to_le_bytes());
             }
-            Value::Text(s) => {
-                out.push(3);
-                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                out.extend_from_slice(s.as_bytes());
-            }
+            Value::Text(s) => put_bytes(&mut out, 3, s.as_bytes()),
             Value::Bool(b) => {
                 out.push(4);
                 out.push(*b as u8);
             }
+            Value::Decimal(d) => {
+                out.push(5);
+                out.extend_from_slice(&d.m.to_le_bytes());
+                out.push(d.s);
+            }
+            Value::Date(n) | Value::DateTime(n) | Value::Time(n) => {
+                out.push(match v {
+                    Value::Date(_) => 6,
+                    Value::DateTime(_) => 7,
+                    _ => 8,
+                });
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            Value::Blob(b) => put_bytes(&mut out, 9, b),
+            Value::Json(s) => put_bytes(&mut out, 10, s.as_bytes()),
         }
     }
     out
@@ -183,32 +615,39 @@ pub fn decode_row(buf: &[u8], ncols: usize) -> Result<Vec<Value>> {
     let corrupt = || DbError::Corrupt("行データを読めません".into());
     let mut p = 0usize;
     let mut vals = Vec::with_capacity(ncols);
+    let take = |n: usize, p: &mut usize| -> Result<&[u8]> {
+        let s = buf.get(*p..*p + n).ok_or_else(corrupt)?;
+        *p += n;
+        Ok(s)
+    };
     for _ in 0..ncols {
-        let tag = *buf.get(p).ok_or_else(corrupt)?;
-        p += 1;
+        let tag = take(1, &mut p)?[0];
         let v = match tag {
             0 => Value::Null,
-            1 | 2 => {
-                let b: [u8; 8] = buf.get(p..p + 8).ok_or_else(corrupt)?.try_into().unwrap();
-                p += 8;
-                if tag == 1 {
-                    Value::Int(i64::from_le_bytes(b))
-                } else {
-                    Value::Real(f64::from_le_bytes(b))
+            1 => Value::Int(i64::from_le_bytes(take(8, &mut p)?.try_into().unwrap())),
+            2 => Value::Real(f64::from_le_bytes(take(8, &mut p)?.try_into().unwrap())),
+            4 => Value::Bool(take(1, &mut p)?[0] != 0),
+            5 => {
+                let m = i128::from_le_bytes(take(16, &mut p)?.try_into().unwrap());
+                let s = take(1, &mut p)?[0];
+                Value::Decimal(Decimal::new(m, s))
+            }
+            6..=8 => {
+                let n = i64::from_le_bytes(take(8, &mut p)?.try_into().unwrap());
+                match tag {
+                    6 => Value::Date(n),
+                    7 => Value::DateTime(n),
+                    _ => Value::Time(n),
                 }
             }
-            3 => {
-                let lb: [u8; 4] = buf.get(p..p + 4).ok_or_else(corrupt)?.try_into().unwrap();
-                p += 4;
-                let len = u32::from_le_bytes(lb) as usize;
-                let bytes = buf.get(p..p + len).ok_or_else(corrupt)?;
-                p += len;
-                Value::Text(String::from_utf8(bytes.to_vec()).map_err(|_| corrupt())?)
-            }
-            4 => {
-                let b = *buf.get(p).ok_or_else(corrupt)?;
-                p += 1;
-                Value::Bool(b != 0)
+            3 | 9 | 10 => {
+                let len = u32::from_le_bytes(take(4, &mut p)?.try_into().unwrap()) as usize;
+                let bytes = take(len, &mut p)?.to_vec();
+                match tag {
+                    9 => Value::Blob(bytes),
+                    3 => Value::Text(String::from_utf8(bytes).map_err(|_| corrupt())?),
+                    _ => Value::Json(String::from_utf8(bytes).map_err(|_| corrupt())?),
+                }
             }
             _ => return Err(corrupt()),
         };

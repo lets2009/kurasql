@@ -146,11 +146,11 @@ fn history_as_of_and_all_versions() {
     db.execute("CREATE TABLE p (id INT PRIMARY KEY, price INT); INSERT INTO p VALUES (1, 100), (2, 200)")
         .unwrap();
     pause();
-    let t1 = one(&mut db, "SELECT NOW()").to_string();
+    let t1 = one(&mut db, "SELECT NOW(6)").to_string();
     pause();
     db.execute("UPDATE p SET price = 150 WHERE id = 1").unwrap();
     pause();
-    let t2 = one(&mut db, "SELECT NOW()").to_string();
+    let t2 = one(&mut db, "SELECT NOW(6)").to_string();
     pause();
     db.execute("DELETE FROM p WHERE id = 2").unwrap();
 
@@ -172,7 +172,7 @@ fn history_as_of_and_all_versions() {
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM p ALL VERSIONS"), int(3));
     let v = rows(&mut db, "SELECT price, _until FROM p ALL VERSIONS WHERE id = 1 ORDER BY _since");
     assert_eq!(v[0][0], int(100));
-    assert!(matches!(&v[0][1], Value::Text(_)));
+    assert!(matches!(&v[0][1], Value::DateTime(_)));
     assert_eq!(v[1], vec![int(150), Value::Null]);
     // 消した行を戻す
     db.execute(&format!("INSERT INTO p SELECT * FROM p AS OF '{t1}' WHERE id = 2")).unwrap();

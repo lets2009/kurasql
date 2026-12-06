@@ -8,15 +8,19 @@
 pub mod ast;
 pub mod btree;
 pub mod catalog;
+mod datefn;
+pub mod decimal;
 pub mod error;
 mod eval;
 mod executor;
 mod query;
 pub mod format;
 pub mod heap;
+pub mod json;
 pub mod lexer;
 pub mod pager;
 pub mod parser;
+mod regex;
 pub mod time;
 pub mod value;
 

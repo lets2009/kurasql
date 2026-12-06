@@ -66,7 +66,7 @@ pub fn render_table(columns: &[String], rows: &[Vec<Value>]) -> String {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let right = matches!(rows[ri][i], Value::Int(_) | Value::Real(_));
+                let right = matches!(rows[ri][i], Value::Int(_) | Value::Real(_) | Value::Decimal(_));
                 pad(c, w[i], right)
             })
             .collect();

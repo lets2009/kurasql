@@ -183,7 +183,7 @@ fn functions() {
         ("IF(1 > 2, 'x', 'y')", text("y")),
         ("NULLIF(1, 1)", Value::Null),
         ("COALESCE(NULL, 3)", int(3)),
-        ("ROUND(2.567, 2)", Value::Real(2.57)),
+        ("ROUND(2.567e0, 2)", Value::Real(2.57)),
         ("FLOOR(-1.5)", int(-2)),
         ("GREATEST(3, 9, 2)", int(9)),
         ("INSTR('abcabc', 'ca')", int(3)),
@@ -313,7 +313,7 @@ fn with_and_recursive() {
 fn history_in_joins() {
     let (_f, mut db) = setup();
     std::thread::sleep(std::time::Duration::from_millis(3));
-    let t = one(&mut db, "SELECT NOW()").to_string();
+    let t = one(&mut db, "SELECT NOW(6)").to_string();
     std::thread::sleep(std::time::Duration::from_millis(3));
     db.execute("UPDATE dept SET name = '営業部' WHERE id = 10").unwrap();
     let q = |when: &str| {

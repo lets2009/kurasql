@@ -1,5 +1,8 @@
 //! 式の計算
 use crate::ast::{BinaryOp, Expr, Select, UnaryOp, AGGREGATES};
+use crate::decimal::Decimal;
+use crate::json::{self, Json};
+use crate::value::{json_scalar, parse_number, to_json, DataType, TypeInfo};
 use crate::error::{exec_err, DbError, Result};
 use crate::value::Value;
 use std::cell::RefCell;
@@ -145,22 +148,28 @@ impl<'a, 's> Ctx<'a, 's> {
 
 /// WHERE を通るか（TRUE のときだけ通す。NULL は通さない）
 pub fn is_true(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::Int(i) => *i != 0,
-        Value::Real(r) => *r != 0.0,
-        _ => false,
-    }
+    matches!(truth(v), Ok(Some(true)))
 }
 
 fn truth(v: &Value) -> Result<Option<bool>> {
-    match v {
-        Value::Null => Ok(None),
-        Value::Bool(b) => Ok(Some(*b)),
-        Value::Int(i) => Ok(Some(*i != 0)),
-        Value::Real(r) => Ok(Some(*r != 0.0)),
-        Value::Text(s) => exec_err(format!("文字列 '{s}' は真偽値として使えません")),
-    }
+    Ok(match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(*b),
+        Value::Int(i) => Some(*i != 0),
+        Value::Real(r) => Some(*r != 0.0),
+        Value::Decimal(d) => Some(!d.is_zero()),
+        Value::Date(_) | Value::DateTime(_) => Some(true),
+        Value::Time(t) => Some(*t != 0),
+        Value::Json(j) => match json_scalar(j) {
+            Some(x) => return truth(&x),
+            None => Some(true),
+        },
+        Value::Text(s) => match parse_number(s) {
+            Some(n) => return truth(&n),
+            None => return exec_err(format!("文字列 '{s}' は真偽値として使えません")),
+        },
+        Value::Blob(_) => return exec_err("BLOB は真偽値として使えません"),
+    })
 }
 
 /// x IN (...) の判定（NULL を含む 3 値）
@@ -178,11 +187,7 @@ pub fn in_list(v: &Value, list: &[Value], negated: bool) -> Result<Value> {
             return Ok(Value::Bool(!negated));
         }
     }
-    Ok(if saw_null {
-        Value::Null
-    } else {
-        Value::Bool(negated)
-    })
+    Ok(if saw_null { Value::Null } else { Value::Bool(negated) })
 }
 
 fn run_sub(q: &Select, ctx: &Ctx) -> Result<Vec<Vec<Value>>> {
@@ -224,6 +229,16 @@ pub fn first_column(rows: Vec<Vec<Value>>) -> Result<Vec<Value>> {
         .collect()
 }
 
+/// INTERVAL n 単位 の式なら (n の式, 単位)
+fn as_interval(e: &Expr) -> Option<(&Expr, String)> {
+    match e {
+        Expr::Function { name, args, .. } if name == "INTERVAL" && args.len() == 2 => {
+            Some((&args[0], args[1].to_string().trim_matches('\'').to_string()))
+        }
+        _ => None,
+    }
+}
+
 pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
@@ -238,19 +253,21 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
         Expr::Unary { op, expr } => {
             let v = eval(expr, ctx)?;
             match op {
-                UnaryOp::Neg => match v {
+                UnaryOp::Neg => match to_num(v)? {
                     Value::Null => Ok(Value::Null),
-                    Value::Int(i) => i
-                        .checked_neg()
-                        .map(Value::Int)
-                        .ok_or_else(|| DbError::Exec("整数の範囲を超えました".into())),
+                    Value::Int(i) => i.checked_neg().map(Value::Int).ok_or_else(overflow),
                     Value::Real(r) => Ok(Value::Real(-r)),
-                    v => exec_err(format!("{} 型に - は使えません", v.type_name())),
+                    Value::Decimal(d) => Ok(Value::Decimal(d.neg())),
+                    _ => unreachable!(),
                 },
                 UnaryOp::Not => Ok(match truth(&v)? {
                     None => Value::Null,
                     Some(b) => Value::Bool(!b),
                 }),
+                UnaryOp::BitNot => match bits(&v)? {
+                    None => Ok(Value::Null),
+                    Some(x) => Ok(Value::Int(!x)),
+                },
             }
         }
         Expr::Binary { op, left, right } => match op {
@@ -279,6 +296,24 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
                     _ => Value::Null,
                 })
             }
+            BinaryOp::Xor => {
+                let a = truth(&eval(left, ctx)?)?;
+                let b = truth(&eval(right, ctx)?)?;
+                Ok(match (a, b) {
+                    (Some(x), Some(y)) => Value::Bool(x != y),
+                    _ => Value::Null,
+                })
+            }
+            BinaryOp::Add | BinaryOp::Sub if as_interval(right).is_some() || as_interval(left).is_some() => {
+                // 日付 ± INTERVAL n 単位
+                let (date, (n, unit)) = match as_interval(right) {
+                    Some(iv) => (eval(left, ctx)?, iv),
+                    None => (eval(right, ctx)?, as_interval(left).unwrap()),
+                };
+                let n = eval(n, ctx)?;
+                let sign = if *op == BinaryOp::Sub { -1 } else { 1 };
+                crate::datefn::add_interval(&date, &n, &unit, sign)
+            }
             _ => binary(*op, eval(left, ctx)?, eval(right, ctx)?),
         },
         Expr::IsNull { expr, negated } => Ok(Value::Bool(eval(expr, ctx)?.is_null() != *negated)),
@@ -288,11 +323,17 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
             negated,
         } => {
             let v = eval(expr, ctx)?;
-            let p = eval(pattern, ctx)?;
+            let (p, esc) = match &**pattern {
+                Expr::Function { name, args, .. } if name == "LIKE_ESCAPE" && args.len() == 2 => {
+                    let e = eval(&args[1], ctx)?.to_string();
+                    (eval(&args[0], ctx)?, e.chars().next())
+                }
+                p => (eval(p, ctx)?, Some('\\')),
+            };
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Bool(like(&v.to_string(), &p.to_string()) != *negated))
+            Ok(Value::Bool(like(&v.to_string(), &p.to_string(), esc) != *negated))
         }
         Expr::InList {
             expr,
@@ -346,7 +387,59 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
     }
 }
 
+fn overflow() -> DbError {
+    DbError::Exec("数の範囲を超えました".into())
+}
+
+/// 計算に使う数にする（数字の文字列も数とみなす）
+fn to_num(v: Value) -> Result<Value> {
+    Ok(match v {
+        Value::Null | Value::Int(_) | Value::Real(_) | Value::Decimal(_) => v,
+        Value::Bool(b) => Value::Int(b as i64),
+        Value::Text(ref t) => match parse_number(t) {
+            Some(n) => n,
+            None => return exec_err(format!("{} は数ではありません", v.to_sql())),
+        },
+        Value::Json(ref j) => match json_scalar(j) {
+            Some(n @ (Value::Int(_) | Value::Real(_) | Value::Null)) => n,
+            _ => return exec_err(format!("{} は数ではありません", v.to_sql())),
+        },
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
+            return exec_err(format!(
+                "日付 {} は計算に使えません（DATE_ADD・INTERVAL・DATEDIFF を使ってください）",
+                v.to_sql()
+            ))
+        }
+        Value::Blob(_) => return exec_err("BLOB は計算に使えません"),
+    })
+}
+
+fn bits(v: &Value) -> Result<Option<i64>> {
+    Ok(match to_num(v.clone())? {
+        Value::Null => None,
+        Value::Int(i) => Some(i),
+        Value::Real(r) => Some(r.round() as i64),
+        Value::Decimal(d) => Some(d.round_i64().ok_or_else(overflow)?),
+        _ => unreachable!(),
+    })
+}
+
+fn to_dec(v: &Value) -> Decimal {
+    match v {
+        Value::Int(i) => Decimal::from_i64(*i),
+        Value::Decimal(d) => *d,
+        _ => Decimal::from_i64(0),
+    }
+}
+
 pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
+    if op == BinaryOp::NullSafeEq {
+        return Ok(Value::Bool(match (a.is_null(), b.is_null()) {
+            (true, true) => true,
+            (false, false) => is_true(&binary(BinaryOp::Eq, a, b)?),
+            _ => false,
+        }));
+    }
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
@@ -371,72 +464,150 @@ pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
             }))
         }
         BinaryOp::Concat => Ok(Value::Text(format!("{a}{b}"))),
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
+            let (x, y) = (bits(&a)?.unwrap(), bits(&b)?.unwrap());
+            Ok(Value::Int(match op {
+                BinaryOp::BitAnd => x & y,
+                BinaryOp::BitOr => x | y,
+                BinaryOp::BitXor => x ^ y,
+                BinaryOp::Shl => {
+                    if !(0..64).contains(&y) {
+                        0
+                    } else {
+                        ((x as u64) << y) as i64
+                    }
+                }
+                _ => {
+                    if !(0..64).contains(&y) {
+                        0
+                    } else {
+                        ((x as u64) >> y) as i64
+                    }
+                }
+            }))
+        }
         _ => arith(op, a, b),
     }
 }
 
-fn num(v: &Value) -> Result<f64> {
-    match v {
-        Value::Int(i) => Ok(*i as f64),
-        Value::Real(r) => Ok(*r),
-        v => exec_err(format!("{} は数ではありません", v.to_sql())),
-    }
-}
-
 fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
-    let overflow = || DbError::Exec("整数の範囲を超えました".into());
-    if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
-        let (x, y) = (*x, *y);
-        let r = match op {
-            BinaryOp::Add => x.checked_add(y),
-            BinaryOp::Sub => x.checked_sub(y),
-            BinaryOp::Mul => x.checked_mul(y),
-            BinaryOp::Mod => {
-                if y == 0 {
-                    return exec_err("0 で割ることはできません");
+    let (a, b) = (to_num(a)?, to_num(b)?);
+    let zero = || exec_err("0 で割ることはできません");
+    match (&a, &b) {
+        (Value::Int(x), Value::Int(y)) => {
+            let (x, y) = (*x, *y);
+            let r = match op {
+                BinaryOp::Add => x.checked_add(y),
+                BinaryOp::Sub => x.checked_sub(y),
+                BinaryOp::Mul => x.checked_mul(y),
+                BinaryOp::Mod => {
+                    if y == 0 {
+                        return zero();
+                    }
+                    x.checked_rem(y)
                 }
-                x.checked_rem(y)
-            }
-            // 整数どうしの割り算も小数で返す（7 / 2 = 3.5）
-            _ => {
-                if y == 0 {
-                    return exec_err("0 で割ることはできません");
+                BinaryOp::IntDiv => {
+                    if y == 0 {
+                        return zero();
+                    }
+                    x.checked_div(y)
                 }
-                return Ok(Value::Real(x as f64 / y as f64));
-            }
-        };
-        return r.map(Value::Int).ok_or_else(overflow);
-    }
-    let (x, y) = (num(&a)?, num(&b)?);
-    Ok(Value::Real(match op {
-        BinaryOp::Add => x + y,
-        BinaryOp::Sub => x - y,
-        BinaryOp::Mul => x * y,
-        _ => {
-            if y == 0.0 {
-                return exec_err("0 で割ることはできません");
-            }
-            if op == BinaryOp::Mod {
-                x % y
-            } else {
-                x / y
-            }
+                // 整数どうしの / は小数 4 桁の DECIMAL（MySQL と同じ：7 / 2 = 3.5000）
+                _ => {
+                    if y == 0 {
+                        return zero();
+                    }
+                    return Decimal::from_i64(x)
+                        .div(Decimal::from_i64(y), 4)
+                        .map(Value::Decimal)
+                        .ok_or_else(overflow);
+                }
+            };
+            r.map(Value::Int).ok_or_else(overflow)
         }
-    }))
+        (Value::Real(_), _) | (_, Value::Real(_)) => {
+            let f = |v: &Value| match v {
+                Value::Int(i) => *i as f64,
+                Value::Real(r) => *r,
+                Value::Decimal(d) => d.to_f64(),
+                _ => 0.0,
+            };
+            let (x, y) = (f(&a), f(&b));
+            Ok(match op {
+                BinaryOp::Add => Value::Real(x + y),
+                BinaryOp::Sub => Value::Real(x - y),
+                BinaryOp::Mul => Value::Real(x * y),
+                _ => {
+                    if y == 0.0 {
+                        return zero();
+                    }
+                    match op {
+                        BinaryOp::Mod => Value::Real(x % y),
+                        BinaryOp::IntDiv => Value::Int((x / y).trunc() as i64),
+                        _ => Value::Real(x / y),
+                    }
+                }
+            })
+        }
+        _ => {
+            let (x, y) = (to_dec(&a), to_dec(&b));
+            let r = match op {
+                BinaryOp::Add => x.add(y),
+                BinaryOp::Sub => x.sub(y),
+                BinaryOp::Mul => x.mul(y),
+                _ => {
+                    if y.is_zero() {
+                        return zero();
+                    }
+                    match op {
+                        BinaryOp::Mod => x.rem(y),
+                        BinaryOp::IntDiv => {
+                            let q = x.div(y, 0).ok_or_else(overflow)?;
+                            let t = q.round_to(0, true).ok_or_else(overflow)?;
+                            return t.round_i64().map(Value::Int).ok_or_else(overflow);
+                        }
+                        _ => x.div(y, 4),
+                    }
+                }
+            };
+            r.map(Value::Decimal).ok_or_else(overflow)
+        }
+    }
 }
 
-/// LIKE（% は 0 文字以上、_ は 1 文字。英字の大小は区別しない）
-fn like(s: &str, p: &str) -> bool {
+/// LIKE（% は 0 文字以上、_ は 1 文字。英字の大小は区別しない。esc の次の文字はそのまま）
+fn like(s: &str, p: &str, esc: Option<char>) -> bool {
+    #[derive(PartialEq)]
+    enum T {
+        Lit(char),
+        One,
+        Many,
+    }
+    let mut toks = Vec::new();
+    let mut it = p.to_lowercase().chars().collect::<Vec<_>>().into_iter();
+    while let Some(c) = it.next() {
+        if Some(c) == esc {
+            match it.next() {
+                Some(n) => toks.push(T::Lit(n)),
+                None => toks.push(T::Lit(c)),
+            }
+        } else if c == '%' {
+            toks.push(T::Many);
+        } else if c == '_' {
+            toks.push(T::One);
+        } else {
+            toks.push(T::Lit(c));
+        }
+    }
     let s: Vec<char> = s.to_lowercase().chars().collect();
-    let p: Vec<char> = p.to_lowercase().chars().collect();
     let (mut i, mut j) = (0, 0);
     let mut star: Option<usize> = None;
     let mut mark = 0;
     while i < s.len() {
-        if j < p.len() && (p[j] == '_' || p[j] == s[i]) {
+        if j < toks.len() && (toks[j] == T::One || toks[j] == T::Lit(s[i])) {
             i += 1;
             j += 1;
-        } else if j < p.len() && p[j] == '%' {
+        } else if j < toks.len() && toks[j] == T::Many {
             star = Some(j);
             mark = i;
             j += 1;
@@ -448,10 +619,10 @@ fn like(s: &str, p: &str) -> bool {
             return false;
         }
     }
-    while j < p.len() && p[j] == '%' {
+    while j < toks.len() && toks[j] == T::Many {
         j += 1;
     }
-    j == p.len()
+    j == toks.len()
 }
 
 fn arg_count(name: &str, args: &[Value], min: usize, max: usize) -> Result<()> {
@@ -464,72 +635,85 @@ fn arg_count(name: &str, args: &[Value], min: usize, max: usize) -> Result<()> {
     Ok(())
 }
 
-/// 集計の重複を除くためのキー
+/// 集計の重複を除く・GROUP BY・結合のためのキー（1 と 1.0 は同じにする）
 pub fn value_key(v: &Value) -> Vec<u8> {
-    let v = match v {
-        Value::Real(r) if r.fract() == 0.0 && r.abs() < 9.0e15 => Value::Int(*r as i64),
-        v => v.clone(),
-    };
-    crate::btree::value_prefix(&v)
+    match v {
+        Value::Real(r) if r.fract() == 0.0 && r.abs() < 9.0e15 => crate::btree::value_prefix(&Value::Int(*r as i64)),
+        Value::Decimal(d) => {
+            let n = d.normalize();
+            if n.s == 0 && n.m.abs() <= i64::MAX as i128 {
+                crate::btree::value_prefix(&Value::Int(n.m as i64))
+            } else {
+                let mut k = vec![5u8];
+                k.extend(n.to_string().into_bytes());
+                k
+            }
+        }
+        v => crate::btree::value_prefix(v),
+    }
 }
 
 fn int_arg(name: &str, v: &Value) -> Result<i64> {
-    match v {
-        Value::Int(i) => Ok(*i),
-        Value::Real(r) => Ok(r.round() as i64),
-        v => exec_err(format!("{name}: {} は整数ではありません", v.to_sql())),
+    match v.clone().coerce(DataType::Int) {
+        Some(Value::Int(i)) => Ok(i),
+        _ => exec_err(format!("{name}: {} は整数ではありません", v.to_sql())),
     }
 }
 
-fn parse_number(s: &str) -> Option<Value> {
-    let t = s.trim();
-    if let Ok(i) = t.parse::<i64>() {
-        return Some(Value::Int(i));
-    }
-    t.parse::<f64>().ok().map(Value::Real)
-}
-
+/// CAST・CONVERT
 fn cast(v: Value, ty: &str) -> Result<Value> {
     if v.is_null() {
         return Ok(Value::Null);
     }
-    let fail = |v: &Value| exec_err(format!("{} を {ty} に変換できません", v.to_sql()));
-    match ty {
-        "INT" | "INTEGER" | "SIGNED" | "UNSIGNED" | "BIGINT" => match &v {
-            Value::Int(_) => Ok(v),
-            Value::Real(r) => Ok(Value::Int(r.round() as i64)),
-            Value::Bool(b) => Ok(Value::Int(*b as i64)),
-            Value::Text(s) => match parse_number(s) {
-                Some(Value::Int(i)) => Ok(Value::Int(i)),
-                Some(Value::Real(r)) => Ok(Value::Int(r.round() as i64)),
-                _ => fail(&v),
-            },
-            _ => fail(&v),
-        },
-        "REAL" | "FLOAT" | "DOUBLE" | "DECIMAL" | "NUMERIC" => match &v {
-            Value::Int(i) => Ok(Value::Real(*i as f64)),
-            Value::Real(_) => Ok(v),
-            Value::Bool(b) => Ok(Value::Real(*b as i64 as f64)),
-            Value::Text(s) => match parse_number(s) {
-                Some(n) => Ok(Value::Real(num(&n)?)),
-                None => fail(&v),
-            },
-            _ => fail(&v),
-        },
-        "TEXT" | "CHAR" | "VARCHAR" | "STRING" => Ok(Value::Text(v.to_string())),
-        "BOOL" | "BOOLEAN" => match &v {
-            Value::Bool(_) => Ok(v),
-            Value::Int(i) => Ok(Value::Bool(*i != 0)),
-            Value::Real(r) => Ok(Value::Bool(*r != 0.0)),
-            Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => Ok(Value::Bool(true)),
-                "false" | "0" => Ok(Value::Bool(false)),
-                _ => fail(&v),
-            },
-            _ => fail(&v),
-        },
-        _ => exec_err(format!("CAST の型 {ty} は使えません")),
+    let (name, nums): (&str, Vec<i64>) = match ty.split_once('(') {
+        Some((n, rest)) => (n, rest.trim_end_matches(')').split(',').filter_map(|x| x.trim().parse().ok()).collect()),
+        None => (ty, vec![]),
+    };
+    let name = match name {
+        "SIGNED" | "INTEGER" => "BIGINT",
+        "CHAR" | "NCHAR" if nums.is_empty() => "TEXT",
+        "BINARY" if nums.is_empty() => "BLOB",
+        n => n,
+    };
+    let unsigned = name == "UNSIGNED";
+    let (dt, mut info) = TypeInfo::from_parts(name, &nums, &[], unsigned).map_err(DbError::Exec)?;
+    let shown = v.to_sql();
+    if unsigned {
+        if let Some(Value::Int(i)) = v.clone().coerce(DataType::Int)
+            && i < 0
+        {
+            return exec_err(format!("{shown} は UNSIGNED にできません"));
+        }
+        info.int_bits = 64;
+        info.unsigned = false;
     }
+    // CAST(x AS CHAR(3)) は長さに切り詰める
+    let len = info.len.take();
+    let out = match v.fit(dt, &info) {
+        Ok(x) => x,
+        Err(_) => return exec_err(format!("{shown} を {ty} に変換できません")),
+    };
+    Ok(match (out, len) {
+        (Value::Text(t), Some(n)) => Value::Text(t.chars().take(n as usize).collect()),
+        (Value::Blob(mut b), Some(n)) => {
+            b.truncate(n as usize);
+            Value::Blob(b)
+        }
+        (x, _) => x,
+    })
+}
+
+fn sum_values(vals: Vec<Value>) -> Result<Value> {
+    let mut acc = Value::Int(0);
+    for v in vals {
+        let v = to_num(v)?;
+        acc = match arith(BinaryOp::Add, acc.clone(), v.clone()) {
+            Ok(x) => x,
+            // 整数があふれたら DECIMAL で続ける
+            Err(_) => Value::Decimal(to_dec(&acc).add(to_dec(&v)).ok_or_else(overflow)?),
+        };
+    }
+    Ok(acc)
 }
 
 fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Result<Value> {
@@ -543,23 +727,48 @@ fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -
         }
         return Ok(Value::Int(rows.len() as i64));
     }
+    let per_row = |e: &Expr| -> Result<Vec<Value>> { rows.iter().map(|r| eval(e, &Ctx::row(ctx.scope, r, ctx.sub))).collect() };
+    match name {
+        "JSON_ARRAYAGG" => {
+            arg_count(name, &[Value::Null; 1][..args.len().min(1)], 1, 1).or_else(|_| exec_err("JSON_ARRAYAGG には引数が 1 つ必要です"))?;
+            if rows.is_empty() {
+                return Ok(Value::Null);
+            }
+            let a = per_row(&args[0])?.iter().map(to_json).collect();
+            return Ok(Value::Json(Json::Arr(a).text()));
+        }
+        "JSON_OBJECTAGG" => {
+            if args.len() != 2 {
+                return exec_err("JSON_OBJECTAGG には引数が 2 つ必要です");
+            }
+            if rows.is_empty() {
+                return Ok(Value::Null);
+            }
+            let ks = per_row(&args[0])?;
+            let vs = per_row(&args[1])?;
+            let mut kv = Vec::new();
+            for (k, v) in ks.into_iter().zip(vs) {
+                if k.is_null() {
+                    return exec_err("JSON_OBJECTAGG のキーに NULL は使えません");
+                }
+                kv.push((k.to_string(), to_json(&v)));
+            }
+            return Ok(Value::Json(Json::obj(kv).text()));
+        }
+        _ => {}
+    }
     let want = if name == "GROUP_CONCAT" { 2 } else { 1 };
     if args.len() != want {
         return exec_err(format!("{name} には引数が 1 つ必要です"));
     }
-    let mut vals = Vec::new();
-    for r in rows {
-        let v = eval(&args[0], &Ctx::row(ctx.scope, r, ctx.sub))?;
-        if !v.is_null() {
-            vals.push(v);
-        }
-    }
+    let mut vals: Vec<Value> = per_row(&args[0])?.into_iter().filter(|v| !v.is_null()).collect();
     if distinct {
         let mut seen = std::collections::HashSet::new();
         vals.retain(|v| seen.insert(value_key(v)));
     }
+    let n = vals.len();
     match name {
-        "COUNT" => Ok(Value::Int(vals.len() as i64)),
+        "COUNT" => Ok(Value::Int(n as i64)),
         "GROUP_CONCAT" => {
             if vals.is_empty() {
                 return Ok(Value::Null);
@@ -570,21 +779,49 @@ fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -
             };
             Ok(Value::Text(vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(&sep)))
         }
-        "SUM" | "AVG" => {
+        "SUM" => {
             if vals.is_empty() {
                 return Ok(Value::Null);
             }
-            let n = vals.len();
-            let mut acc = Value::Int(0);
-            for v in vals {
-                num(&v)?;
-                acc = arith(BinaryOp::Add, acc, v)?;
+            sum_values(vals)
+        }
+        "AVG" => {
+            if vals.is_empty() {
+                return Ok(Value::Null);
             }
-            if name == "AVG" {
-                Ok(Value::Real(num(&acc)? / n as f64))
-            } else {
-                Ok(acc)
+            match sum_values(vals)? {
+                Value::Real(r) => Ok(Value::Real(r / n as f64)),
+                s => Ok(Value::Decimal(to_dec(&s).div(Decimal::from_i64(n as i64), 4).ok_or_else(overflow)?)),
             }
+        }
+        "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+            let mut acc: i64 = if name == "BIT_AND" { -1 } else { 0 };
+            for v in &vals {
+                let x = bits(v)?.unwrap_or(0);
+                acc = match name {
+                    "BIT_AND" => acc & x,
+                    "BIT_OR" => acc | x,
+                    _ => acc ^ x,
+                };
+            }
+            Ok(Value::Int(acc))
+        }
+        "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
+            let sample = name.ends_with("SAMP");
+            if n == 0 || (sample && n < 2) {
+                return Ok(Value::Null);
+            }
+            let xs: Vec<f64> = vals
+                .into_iter()
+                .map(|v| match v.coerce(DataType::Real) {
+                    Some(Value::Real(r)) => Ok(r),
+                    _ => exec_err(format!("{name} は数に使います")),
+                })
+                .collect::<Result<_>>()?;
+            let mean = xs.iter().sum::<f64>() / n as f64;
+            let ss: f64 = xs.iter().map(|x| (x - mean) * (x - mean)).sum();
+            let var = ss / if sample { (n - 1) as f64 } else { n as f64 };
+            Ok(Value::Real(if name.starts_with("VAR") { var } else { var.sqrt() }))
         }
         _ => {
             // MIN・MAX
@@ -596,16 +833,8 @@ fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -
                         let o = v
                             .compare(&b)
                             .ok_or_else(|| DbError::Exec(format!("{name}: 型の違う値は比べられません")))?;
-                        let take = if name == "MIN" {
-                            o == Ordering::Less
-                        } else {
-                            o == Ordering::Greater
-                        };
-                        if take {
-                            v
-                        } else {
-                            b
-                        }
+                        let take = if name == "MIN" { o == Ordering::Less } else { o == Ordering::Greater };
+                        if take { v } else { b }
                     }
                 });
             }
@@ -618,6 +847,265 @@ fn text_of(v: &Value) -> Option<String> {
     if v.is_null() { None } else { Some(v.to_string()) }
 }
 
+fn json_arg(name: &str, v: &Value) -> Result<Option<Json>> {
+    Ok(match v {
+        Value::Null => None,
+        Value::Json(t) | Value::Text(t) => match json::parse(t) {
+            Ok(j) => Some(j),
+            Err(e) => return exec_err(format!("{name}: 正しい JSON ではありません（{e}）")),
+        },
+        v => Some(to_json(v)),
+    })
+}
+
+fn json_path(v: &Value) -> Result<Vec<json::Step>> {
+    json::parse_path(&v.to_string()).map_err(DbError::Exec)
+}
+
+/// 値を JSON に入れるとき：JSON 型ならそのまま、文字列は文字列として
+fn json_val(v: &Value) -> Json {
+    to_json(v)
+}
+
+fn json_fn(name: &str, vals: &[Value]) -> Option<Result<Value>> {
+    let r: Result<Value> = (|| {
+        Ok(match name {
+            "JSON_EXTRACT" => {
+                arg_count(name, vals, 2, 64)?;
+                let Some(doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                let mut found = Vec::new();
+                let mut wild = vals.len() > 2;
+                for p in &vals[1..] {
+                    if p.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    let path = json_path(p)?;
+                    wild |= json::has_wildcard(&path);
+                    json::extract(&doc, &path, &mut found);
+                }
+                match (found.len(), wild) {
+                    (0, _) => Value::Null,
+                    (1, false) => Value::Json(found[0].text()),
+                    _ => Value::Json(Json::Arr(found.into_iter().cloned().collect()).text()),
+                }
+            }
+            "JSON_UNQUOTE" => {
+                arg_count(name, vals, 1, 1)?;
+                match &vals[0] {
+                    Value::Null => Value::Null,
+                    Value::Json(t) => Value::Text(json::parse(t).map(|j| j.unquoted()).unwrap_or_else(|_| t.clone())),
+                    Value::Text(t) if t.starts_with('"') => {
+                        Value::Text(json::parse(t).map(|j| j.unquoted()).unwrap_or_else(|_| t.clone()))
+                    }
+                    v => Value::Text(v.to_string()),
+                }
+            }
+            "JSON_OBJECT" => {
+                if !vals.len().is_multiple_of(2) {
+                    return exec_err("JSON_OBJECT の引数は キー, 値 の組です");
+                }
+                let mut kv = Vec::new();
+                for p in vals.chunks(2) {
+                    if p[0].is_null() {
+                        return exec_err("JSON_OBJECT のキーに NULL は使えません");
+                    }
+                    kv.push((p[0].to_string(), json_val(&p[1])));
+                }
+                Value::Json(Json::obj(kv).text())
+            }
+            "JSON_ARRAY" => Value::Json(Json::Arr(vals.iter().map(json_val).collect()).text()),
+            "JSON_QUOTE" => {
+                arg_count(name, vals, 1, 1)?;
+                match &vals[0] {
+                    Value::Null => Value::Null,
+                    v => Value::Json(Json::Str(v.to_string()).text()),
+                }
+            }
+            "JSON_VALID" => {
+                arg_count(name, vals, 1, 1)?;
+                match &vals[0] {
+                    Value::Null => Value::Null,
+                    Value::Json(_) => Value::Int(1),
+                    v => Value::Int(json::parse(&v.to_string()).is_ok() as i64),
+                }
+            }
+            "JSON_TYPE" => {
+                arg_count(name, vals, 1, 1)?;
+                match json_arg(name, &vals[0])? {
+                    Some(j) => Value::Text(j.type_name().into()),
+                    None => Value::Null,
+                }
+            }
+            "JSON_LENGTH" | "JSON_KEYS" | "JSON_DEPTH" => {
+                arg_count(name, vals, 1, 2)?;
+                let Some(doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                let target = match vals.get(1) {
+                    Some(p) => {
+                        let mut f = Vec::new();
+                        json::extract(&doc, &json_path(p)?, &mut f);
+                        match f.first() {
+                            Some(j) => (*j).clone(),
+                            None => return Ok(Value::Null),
+                        }
+                    }
+                    None => doc,
+                };
+                match name {
+                    "JSON_LENGTH" => Value::Int(match &target {
+                        Json::Arr(a) => a.len(),
+                        Json::Obj(o) => o.len(),
+                        _ => 1,
+                    } as i64),
+                    "JSON_DEPTH" => Value::Int(json::depth(&target)),
+                    _ => match &target {
+                        Json::Obj(o) => Value::Json(Json::Arr(o.iter().map(|(k, _)| Json::Str(k.clone())).collect()).text()),
+                        _ => Value::Null,
+                    },
+                }
+            }
+            "JSON_CONTAINS" => {
+                arg_count(name, vals, 2, 3)?;
+                let (Some(doc), Some(cand)) = (json_arg(name, &vals[0])?, json_arg(name, &vals[1])?) else {
+                    return Ok(Value::Null);
+                };
+                let target = match vals.get(2) {
+                    Some(p) => {
+                        let mut f = Vec::new();
+                        json::extract(&doc, &json_path(p)?, &mut f);
+                        match f.first() {
+                            Some(j) => (*j).clone(),
+                            None => return Ok(Value::Null),
+                        }
+                    }
+                    None => doc,
+                };
+                Value::Int(json::contains(&target, &cand) as i64)
+            }
+            "JSON_CONTAINS_PATH" => {
+                arg_count(name, vals, 3, 64)?;
+                let Some(doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                let all = vals[1].to_string().eq_ignore_ascii_case("all");
+                let mut hits = 0;
+                for p in &vals[2..] {
+                    let mut f = Vec::new();
+                    json::extract(&doc, &json_path(p)?, &mut f);
+                    if !f.is_empty() {
+                        hits += 1;
+                    }
+                }
+                Value::Int(if all { hits == vals.len() - 2 } else { hits > 0 } as i64)
+            }
+            "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE" => {
+                if vals.len() < 3 || vals.len().is_multiple_of(2) {
+                    return exec_err(format!("{name}(JSON, パス, 値, ...) の形で書きます"));
+                }
+                let Some(mut doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                let mode = match name {
+                    "JSON_SET" => json::SetMode::Set,
+                    "JSON_INSERT" => json::SetMode::Insert,
+                    _ => json::SetMode::Replace,
+                };
+                for p in vals[1..].chunks(2) {
+                    let path = json_path(&p[0])?;
+                    if json::has_wildcard(&path) {
+                        return exec_err(format!("{name} のパスに * は使えません"));
+                    }
+                    json::set(&mut doc, &path, json_val(&p[1]), mode);
+                }
+                Value::Json(doc.text())
+            }
+            "JSON_REMOVE" => {
+                arg_count(name, vals, 2, 64)?;
+                let Some(mut doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                for p in &vals[1..] {
+                    json::remove(&mut doc, &json_path(p)?);
+                }
+                Value::Json(doc.text())
+            }
+            "JSON_ARRAY_APPEND" => {
+                if vals.len() < 3 || vals.len().is_multiple_of(2) {
+                    return exec_err("JSON_ARRAY_APPEND(JSON, パス, 値, ...) の形で書きます");
+                }
+                let Some(mut doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                for p in vals[1..].chunks(2) {
+                    let path = json_path(&p[0])?;
+                    let mut f = Vec::new();
+                    json::extract(&doc, &path, &mut f);
+                    if let Some(cur) = f.first().map(|j| (*j).clone()) {
+                        let new = match cur {
+                            Json::Arr(mut a) => {
+                                a.push(json_val(&p[1]));
+                                Json::Arr(a)
+                            }
+                            other => Json::Arr(vec![other, json_val(&p[1])]),
+                        };
+                        json::set(&mut doc, &path, new, json::SetMode::Replace);
+                    }
+                }
+                Value::Json(doc.text())
+            }
+            "JSON_MERGE_PATCH" => {
+                arg_count(name, vals, 2, 64)?;
+                fn patch(a: Json, b: Json) -> Json {
+                    match (a, b) {
+                        (Json::Obj(mut o), Json::Obj(p)) => {
+                            for (k, v) in p {
+                                if v == Json::Null {
+                                    o.retain(|(x, _)| *x != k);
+                                } else if let Some(pos) = o.iter().position(|(x, _)| *x == k) {
+                                    let old = o.remove(pos).1;
+                                    o.push((k, patch(old, v)));
+                                } else {
+                                    o.push((k, patch(Json::Null, v)));
+                                }
+                            }
+                            Json::obj(o)
+                        }
+                        (_, b) => b,
+                    }
+                }
+                let mut acc = match json_arg(name, &vals[0])? {
+                    Some(j) => j,
+                    None => return Ok(Value::Null),
+                };
+                for v in &vals[1..] {
+                    match json_arg(name, v)? {
+                        Some(j) => acc = patch(acc, j),
+                        None => return Ok(Value::Null),
+                    }
+                }
+                Value::Json(acc.text())
+            }
+            _ => return Err(DbError::Exec(String::new())),
+        })
+    })();
+    match r {
+        Err(DbError::Exec(m)) if m.is_empty() => None,
+        r => Some(r),
+    }
+}
+
+fn regex_of(name: &str, p: &Value, mode: Option<&Value>) -> Result<crate::regex::Regex> {
+    let ci = !mode.is_some_and(|m| m.to_string().contains('c'));
+    crate::regex::Regex::new(&p.to_string(), ci).map_err(|e| DbError::Exec(format!("{name}: {e}")))
+}
+
+fn rand_u64() -> u64 {
+    use std::cell::Cell;
+    thread_local!(static S: Cell<u64> = const { Cell::new(0) });
+    S.with(|s| {
+        let mut x = s.get();
+        if x == 0 {
+            x = crate::time::now_micros() as u64 ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.set(x);
+        x
+    })
+}
+
 fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Result<Value> {
     if AGGREGATES.contains(&name) {
         return aggregate(name, args, star, distinct, ctx);
@@ -625,51 +1113,134 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
     if star {
         return exec_err(format!("{name}(*) は使えません"));
     }
-    // IF・COALESCE は使わない側を計算しない
-    if name == "IF" {
-        if args.len() != 3 {
-            return exec_err("IF には引数が 3 つ必要です");
+    // 使わない側を計算しない関数
+    match name {
+        "IF" => {
+            if args.len() != 3 {
+                return exec_err("IF には引数が 3 つ必要です");
+            }
+            return if is_true(&eval(&args[0], ctx)?) { eval(&args[1], ctx) } else { eval(&args[2], ctx) };
         }
-        return if is_true(&eval(&args[0], ctx)?) {
-            eval(&args[1], ctx)
-        } else {
-            eval(&args[2], ctx)
-        };
-    }
-    if name == "COALESCE" || name == "IFNULL" {
-        if args.is_empty() {
-            return exec_err(format!("{name} には引数が必要です"));
+        "COALESCE" | "IFNULL" => {
+            if args.is_empty() {
+                return exec_err(format!("{name} には引数が必要です"));
+            }
+            for a in args {
+                let v = eval(a, ctx)?;
+                if !v.is_null() {
+                    return Ok(v);
+                }
+            }
+            return Ok(Value::Null);
         }
-        for a in args {
-            let v = eval(a, ctx)?;
-            if !v.is_null() {
-                return Ok(v);
+        "INTERVAL" => return exec_err("INTERVAL は日付と + か - で使います（例：d + INTERVAL 1 DAY）"),
+        "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" if args.len() == 2 => {
+            if let Some((n, unit)) = as_interval(&args[1]) {
+                let d = eval(&args[0], ctx)?;
+                let n = eval(n, ctx)?;
+                let sign = if name.ends_with("SUB") || name == "SUBDATE" { -1 } else { 1 };
+                return crate::datefn::add_interval(&d, &n, &unit, sign);
             }
         }
-        return Ok(Value::Null);
+        _ => {}
     }
     let vals: Vec<Value> = args.iter().map(|a| eval(a, ctx)).collect::<Result<_>>()?;
+    if let Some(r) = crate::datefn::call(name, &vals) {
+        return r;
+    }
+    if name.starts_with("JSON_")
+        && let Some(r) = json_fn(name, &vals)
+    {
+        return r;
+    }
     let any_null = vals.iter().any(|v| v.is_null());
     match name {
         "CAST" => {
             let ty = vals[1].to_string();
             cast(vals[0].clone(), &ty)
         }
-        "UPPER" | "UCASE" | "LOWER" | "LCASE" | "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
-        | "OCTET_LENGTH" | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE" => {
+        "IS_TRUTH" => {
+            let t = truth(&vals[0])?;
+            let hit = match vals[1].to_string().as_str() {
+                "TRUE" => t == Some(true),
+                "FALSE" => t == Some(false),
+                _ => t.is_none(),
+            };
+            Ok(Value::Bool(hit != matches!(vals[2], Value::Bool(true))))
+        }
+        "UPPER" | "UCASE" | "LOWER" | "LCASE" | "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH"
+        | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE" | "ASCII" | "ORD" | "HEX" | "UNHEX" | "SOUNDEX" | "BIT_LENGTH"
+        | "TO_BASE64" | "FROM_BASE64" | "QUOTE" | "SPACE" => {
             arg_count(name, &vals, 1, 1)?;
-            let Some(s) = text_of(&vals[0]) else { return Ok(Value::Null) };
+            let v = &vals[0];
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            let s = v.to_string();
             Ok(match name {
                 "UPPER" | "UCASE" => Value::Text(s.to_uppercase()),
                 "LOWER" | "LCASE" => Value::Text(s.to_lowercase()),
                 // hakodb の LENGTH は文字数（MySQL はバイト数）。バイト数は OCTET_LENGTH
-                "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => Value::Int(s.chars().count() as i64),
-                "OCTET_LENGTH" => Value::Int(s.len() as i64),
+                "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => match v {
+                    Value::Blob(b) => Value::Int(b.len() as i64),
+                    _ => Value::Int(s.chars().count() as i64),
+                },
+                "OCTET_LENGTH" => Value::Int(match v {
+                    Value::Blob(b) => b.len(),
+                    _ => s.len(),
+                } as i64),
+                "BIT_LENGTH" => Value::Int(s.len() as i64 * 8),
                 "TRIM" => Value::Text(s.trim_matches(' ').into()),
                 "LTRIM" => Value::Text(s.trim_start_matches(' ').into()),
                 "RTRIM" => Value::Text(s.trim_end_matches(' ').into()),
-                _ => Value::Text(s.chars().rev().collect()),
+                "REVERSE" => Value::Text(s.chars().rev().collect()),
+                "ASCII" => Value::Int(s.bytes().next().unwrap_or(0) as i64),
+                "ORD" => Value::Int(s.chars().next().map(|c| c as i64).unwrap_or(0)),
+                "HEX" => match v {
+                    Value::Int(i) => Value::Text(format!("{:X}", i)),
+                    Value::Blob(b) => Value::Text(b.iter().map(|x| format!("{x:02X}")).collect()),
+                    _ => Value::Text(s.bytes().map(|x| format!("{x:02X}")).collect()),
+                },
+                "UNHEX" => {
+                    let h = if s.len() % 2 == 1 { format!("0{s}") } else { s };
+                    match (0..h.len()).step_by(2).map(|k| u8::from_str_radix(&h[k..k + 2], 16)).collect::<std::result::Result<Vec<u8>, _>>() {
+                        Ok(b) => Value::Blob(b),
+                        Err(_) => Value::Null,
+                    }
+                }
+                "TO_BASE64" => Value::Text(base64_encode(match v {
+                    Value::Blob(b) => b,
+                    _ => s.as_bytes(),
+                })),
+                "FROM_BASE64" => match base64_decode(&s) {
+                    Some(b) => Value::Blob(b),
+                    None => Value::Null,
+                },
+                "QUOTE" => Value::Text(format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))),
+                "SPACE" => Value::Text(" ".repeat(int_arg(name, v)?.clamp(0, 1_000_000) as usize)),
+                _ => Value::Text(s),
             })
+        }
+        "TRIM_MODE" => {
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let (s, w, mode) = (vals[0].to_string(), vals[1].to_string(), vals[2].to_string());
+            if w.is_empty() {
+                return Ok(Value::Text(s));
+            }
+            let mut t = s.as_str();
+            if mode != "TRAILING" {
+                while let Some(r) = t.strip_prefix(w.as_str()) {
+                    t = r;
+                }
+            }
+            if mode != "LEADING" {
+                while let Some(r) = t.strip_suffix(w.as_str()) {
+                    t = r;
+                }
+            }
+            Ok(Value::Text(t.into()))
         }
         "SUBSTRING" | "SUBSTR" | "MID" => {
             arg_count(name, &vals, 2, 3)?;
@@ -679,7 +1250,13 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             let cs: Vec<char> = vals[0].to_string().chars().collect();
             let n = cs.len() as i64;
             let pos = int_arg(name, &vals[1])?;
-            let start = if pos > 0 { pos - 1 } else if pos < 0 { n + pos } else { return Ok(Value::Text(String::new())) };
+            let start = if pos > 0 {
+                pos - 1
+            } else if pos < 0 {
+                n + pos
+            } else {
+                return Ok(Value::Text(String::new()));
+            };
             if start < 0 || start >= n {
                 return Ok(Value::Text(String::new()));
             }
@@ -687,8 +1264,26 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 Some(l) => int_arg(name, l)?.max(0),
                 None => n,
             };
-            let end = (start + len).min(n);
+            let end = (start.saturating_add(len)).min(n);
             Ok(Value::Text(cs[start as usize..end as usize].iter().collect()))
+        }
+        "SUBSTRING_INDEX" => {
+            arg_count(name, &vals, 3, 3)?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let (s, d) = (vals[0].to_string(), vals[1].to_string());
+            let k = int_arg(name, &vals[2])?;
+            if d.is_empty() || k == 0 {
+                return Ok(Value::Text(String::new()));
+            }
+            let parts: Vec<&str> = s.split(d.as_str()).collect();
+            let k = k.unsigned_abs() as usize;
+            Ok(Value::Text(if int_arg(name, &vals[2])? > 0 {
+                parts[..k.min(parts.len())].join(&d)
+            } else {
+                parts[parts.len().saturating_sub(k)..].join(&d)
+            }))
         }
         "LEFT" | "RIGHT" => {
             arg_count(name, &vals, 2, 2)?;
@@ -697,11 +1292,27 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             }
             let cs: Vec<char> = vals[0].to_string().chars().collect();
             let k = (int_arg(name, &vals[1])?.max(0) as usize).min(cs.len());
-            Ok(Value::Text(if name == "LEFT" {
-                cs[..k].iter().collect()
-            } else {
-                cs[cs.len() - k..].iter().collect()
-            }))
+            Ok(Value::Text(if name == "LEFT" { cs[..k].iter().collect() } else { cs[cs.len() - k..].iter().collect() }))
+        }
+        "INSERT" => {
+            arg_count(name, &vals, 4, 4)?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let cs: Vec<char> = vals[0].to_string().chars().collect();
+            let pos = int_arg(name, &vals[1])?;
+            let len = int_arg(name, &vals[2])?.max(0) as usize;
+            if pos < 1 || pos as usize > cs.len() {
+                return Ok(Value::Text(cs.iter().collect()));
+            }
+            let st = pos as usize - 1;
+            let end = (st + len).min(cs.len());
+            Ok(Value::Text(format!(
+                "{}{}{}",
+                cs[..st].iter().collect::<String>(),
+                vals[3],
+                cs[end..].iter().collect::<String>()
+            )))
         }
         "REPLACE" => {
             arg_count(name, &vals, 3, 3)?;
@@ -714,7 +1325,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             }
             Ok(Value::Text(vals[0].to_string().replace(&from, &vals[2].to_string())))
         }
-        "INSTR" | "LOCATE" | "POSITION" => {
+        "INSTR" | "LOCATE" => {
             arg_count(name, &vals, 2, 3)?;
             if any_null {
                 return Ok(Value::Null);
@@ -729,12 +1340,12 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 Some(v) => (int_arg(name, v)?.max(1) - 1) as usize,
                 None => 0,
             };
-            let hc: Vec<char> = hay.chars().collect();
+            let hc: Vec<char> = hay.to_lowercase().chars().collect();
             if from > hc.len() {
                 return Ok(Value::Int(0));
             }
             let tail: String = hc[from..].iter().collect();
-            Ok(Value::Int(match tail.find(&needle) {
+            Ok(Value::Int(match tail.find(&needle.to_lowercase()) {
                 Some(b) => (from + tail[..b].chars().count() + 1) as i64,
                 None => 0,
             }))
@@ -779,6 +1390,138 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             let parts: Vec<String> = vals[1..].iter().filter_map(text_of).collect();
             Ok(Value::Text(parts.join(&sep)))
         }
+        "FIELD" => {
+            if vals.is_empty() || vals[0].is_null() {
+                return Ok(Value::Int(0));
+            }
+            for (i, v) in vals[1..].iter().enumerate() {
+                if is_true(&binary(BinaryOp::Eq, vals[0].clone(), v.clone())?) {
+                    return Ok(Value::Int(i as i64 + 1));
+                }
+            }
+            Ok(Value::Int(0))
+        }
+        "ELT" => {
+            if vals.is_empty() {
+                return exec_err("ELT には引数が必要です");
+            }
+            let k = int_arg(name, &vals[0])?;
+            Ok(if k >= 1 && (k as usize) < vals.len() { vals[k as usize].clone() } else { Value::Null })
+        }
+        "FIND_IN_SET" => {
+            arg_count(name, &vals, 2, 2)?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let needle = vals[0].to_string();
+            let list = vals[1].to_string();
+            Ok(Value::Int(
+                list.split(',').position(|x| x.eq_ignore_ascii_case(&needle)).map(|p| p as i64 + 1).unwrap_or(0),
+            ))
+        }
+        "STRCMP" => {
+            arg_count(name, &vals, 2, 2)?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Int(match vals[0].to_string().to_lowercase().cmp(&vals[1].to_string().to_lowercase()) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            }))
+        }
+        "CHAR" => {
+            let mut s = String::new();
+            for v in &vals {
+                if let Some(c) = bits(v)?.and_then(|x| char::from_u32(x as u32)) {
+                    s.push(c);
+                }
+            }
+            Ok(Value::Text(s))
+        }
+        "FORMAT" => {
+            arg_count(name, &vals, 2, 3)?;
+            if vals[0].is_null() || vals[1].is_null() {
+                return Ok(Value::Null);
+            }
+            let d = int_arg(name, &vals[1])?.clamp(0, 30) as i32;
+            let x = match to_num(vals[0].clone())? {
+                Value::Decimal(x) => x,
+                Value::Int(i) => Decimal::from_i64(i),
+                Value::Real(r) => Decimal::from_f64(r).ok_or_else(overflow)?,
+                _ => Decimal::from_i64(0),
+            };
+            let r = x.round_to(d, false).ok_or_else(overflow)?.rescale(d as u8).ok_or_else(overflow)?;
+            let s = r.abs().to_string();
+            let (ip, fp) = match s.split_once('.') {
+                Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                None => (s, None),
+            };
+            let mut grouped = String::new();
+            for (i, ch) in ip.chars().enumerate() {
+                if i > 0 && (ip.len() - i) % 3 == 0 {
+                    grouped.push(',');
+                }
+                grouped.push(ch);
+            }
+            Ok(Value::Text(format!(
+                "{}{}{}",
+                if r.m < 0 { "-" } else { "" },
+                grouped,
+                fp.map(|f| format!(".{f}")).unwrap_or_default()
+            )))
+        }
+        "REGEXP_LIKE" => {
+            arg_count(name, &vals, 2, 3)?;
+            if vals[0].is_null() || vals[1].is_null() {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Bool(regex_of(name, &vals[1], vals.get(2))?.is_match(&vals[0].to_string())))
+        }
+        "REGEXP_INSTR" | "REGEXP_SUBSTR" => {
+            arg_count(name, &vals, 2, 2)?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let cs: Vec<char> = vals[0].to_string().chars().collect();
+            let found = regex_of(name, &vals[1], None)?.find(&cs, 0);
+            Ok(match (name, found) {
+                ("REGEXP_INSTR", Some((a, _))) => Value::Int(a as i64 + 1),
+                ("REGEXP_INSTR", None) => Value::Int(0),
+                (_, Some((a, b))) => Value::Text(cs[a..b].iter().collect()),
+                (_, None) => Value::Null,
+            })
+        }
+        "REGEXP_REPLACE" => {
+            arg_count(name, &vals, 3, 3)?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let cs: Vec<char> = vals[0].to_string().chars().collect();
+            let re = regex_of(name, &vals[1], None)?;
+            let rep = vals[2].to_string();
+            let mut out = String::new();
+            let mut pos = 0;
+            while let Some((a, b)) = re.find(&cs, pos) {
+                out.extend(&cs[pos..a]);
+                out.push_str(&rep);
+                if b == a {
+                    if a < cs.len() {
+                        out.push(cs[a]);
+                    }
+                    pos = a + 1;
+                } else {
+                    pos = b;
+                }
+                if pos > cs.len() {
+                    break;
+                }
+            }
+            if pos <= cs.len() {
+                out.extend(&cs[pos..]);
+            }
+            Ok(Value::Text(out))
+        }
         "NULLIF" => {
             arg_count(name, &vals, 2, 2)?;
             if is_true(&binary(BinaryOp::Eq, vals[0].clone(), vals[1].clone())?) {
@@ -787,39 +1530,72 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 Ok(vals[0].clone())
             }
         }
-        "ABS" | "SIGN" | "FLOOR" | "CEIL" | "CEILING" | "SQRT" | "EXP" | "LN" | "LOG10" | "LOG2" => {
+        "ISNULL" => {
             arg_count(name, &vals, 1, 1)?;
-            let v = &vals[0];
-            if v.is_null() {
+            Ok(Value::Int(vals[0].is_null() as i64))
+        }
+        "ABS" | "SIGN" | "FLOOR" | "CEIL" | "CEILING" => {
+            arg_count(name, &vals, 1, 1)?;
+            let v = to_num(vals[0].clone())?;
+            Ok(match v {
+                Value::Null => Value::Null,
+                Value::Int(i) => match name {
+                    "ABS" => Value::Int(i.checked_abs().ok_or_else(overflow)?),
+                    "SIGN" => Value::Int(i.signum()),
+                    _ => Value::Int(i),
+                },
+                Value::Decimal(d) => match name {
+                    "ABS" => Value::Decimal(d.abs()),
+                    "SIGN" => Value::Int(d.m.signum() as i64),
+                    "FLOOR" => Value::Int(i64::try_from(d.floor()).map_err(|_| overflow())?),
+                    _ => Value::Int(i64::try_from(d.ceil()).map_err(|_| overflow())?),
+                },
+                Value::Real(x) => match name {
+                    "ABS" => Value::Real(x.abs()),
+                    "SIGN" => Value::Int(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
+                    "FLOOR" => Value::Real(x.floor()),
+                    _ => Value::Real(x.ceil()),
+                },
+                _ => unreachable!(),
+            })
+        }
+        "SQRT" | "EXP" | "LN" | "LOG10" | "LOG2" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
+        | "DEGREES" | "RADIANS" | "LOG" => {
+            arg_count(name, &vals, 1, 2)?;
+            if any_null {
                 return Ok(Value::Null);
             }
-            if let Value::Int(i) = v {
-                match name {
-                    "ABS" => {
-                        return i
-                            .checked_abs()
-                            .map(Value::Int)
-                            .ok_or_else(|| DbError::Exec("整数の範囲を超えました".into()));
-                    }
-                    "SIGN" => return Ok(Value::Int(i.signum())),
-                    "FLOOR" | "CEIL" | "CEILING" => return Ok(Value::Int(*i)),
-                    _ => {}
+            let f = |v: &Value| -> Result<f64> {
+                match to_num(v.clone())?.coerce(DataType::Real) {
+                    Some(Value::Real(r)) => Ok(r),
+                    _ => exec_err(format!("{name} は数に使います")),
                 }
-            }
-            let x = num(v)?;
-            Ok(match name {
-                "ABS" => Value::Real(x.abs()),
-                "SIGN" => Value::Int(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
-                "FLOOR" => Value::Int(x.floor() as i64),
-                "CEIL" | "CEILING" => Value::Int(x.ceil() as i64),
-                "SQRT" if x < 0.0 => Value::Null,
-                "SQRT" => Value::Real(x.sqrt()),
-                "EXP" => Value::Real(x.exp()),
-                _ if x <= 0.0 => Value::Null,
-                "LN" => Value::Real(x.ln()),
-                "LOG10" => Value::Real(x.log10()),
-                _ => Value::Real(x.log2()),
-            })
+            };
+            let x = f(&vals[0])?;
+            let r = match name {
+                "SQRT" => x.sqrt(),
+                "EXP" => x.exp(),
+                "LN" => x.ln(),
+                "LOG10" => x.log10(),
+                "LOG2" => x.log2(),
+                "LOG" => match vals.get(1) {
+                    Some(b) => f(b)?.ln() / x.ln(),
+                    None => x.ln(),
+                },
+                "SIN" => x.sin(),
+                "COS" => x.cos(),
+                "TAN" => x.tan(),
+                "ASIN" => x.asin(),
+                "ACOS" => x.acos(),
+                "ATAN" => match vals.get(1) {
+                    Some(b) => x.atan2(f(b)?),
+                    None => x.atan(),
+                },
+                "COT" => 1.0 / x.tan(),
+                "DEGREES" => x.to_degrees(),
+                _ => x.to_radians(),
+            };
+            Ok(if r.is_finite() { Value::Real(r) } else { Value::Null })
         }
         "ROUND" | "TRUNCATE" => {
             arg_count(name, &vals, if name == "ROUND" { 1 } else { 2 }, 2)?;
@@ -828,16 +1604,22 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             }
             let d = match vals.get(1) {
                 None => 0,
-                Some(v) => int_arg(name, v)? as i32,
+                Some(v) => int_arg(name, v)?.clamp(-38, 30) as i32,
             };
-            match &vals[0] {
-                Value::Int(i) if d >= 0 => Ok(Value::Int(*i)),
-                v => {
-                    let m = 10f64.powi(d);
-                    let x = num(v)? * m;
-                    let r = if name == "ROUND" { x.round() } else { x.trunc() } / m;
-                    Ok(if d <= 0 { Value::Int(r as i64) } else { Value::Real(r) })
+            let trunc = name == "TRUNCATE";
+            match to_num(vals[0].clone())? {
+                Value::Int(i) if d >= 0 => Ok(Value::Int(i)),
+                Value::Int(i) => {
+                    let r = Decimal::from_i64(i).round_to(d, trunc).ok_or_else(overflow)?;
+                    Ok(Value::Int(r.round_i64().ok_or_else(overflow)?))
                 }
+                Value::Decimal(x) => Ok(Value::Decimal(x.round_to(d, trunc).ok_or_else(overflow)?)),
+                Value::Real(x) => {
+                    let m = 10f64.powi(d);
+                    let y = x * m;
+                    Ok(Value::Real(if trunc { y.trunc() } else { y.round() } / m))
+                }
+                _ => unreachable!(),
             }
         }
         "MOD" => {
@@ -849,11 +1631,30 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             if any_null {
                 return Ok(Value::Null);
             }
-            Ok(Value::Real(num(&vals[0])?.powf(num(&vals[1])?)))
+            let f = |v: &Value| match to_num(v.clone()).ok().and_then(|x| x.coerce(DataType::Real)) {
+                Some(Value::Real(r)) => Ok(r),
+                _ => exec_err("POW は数に使います"),
+            };
+            Ok(Value::Real(f(&vals[0])?.powf(f(&vals[1])?)))
         }
         "PI" => {
             arg_count(name, &vals, 0, 0)?;
             Ok(Value::Real(std::f64::consts::PI))
+        }
+        "RAND" => Ok(Value::Real((rand_u64() >> 11) as f64 / (1u64 << 53) as f64)),
+        "UUID" => {
+            let a = rand_u64();
+            let b = rand_u64();
+            let h = format!("{a:016x}{b:016x}");
+            Ok(Value::Text(format!(
+                "{}-{}-4{}-{:x}{}-{}",
+                &h[0..8],
+                &h[8..12],
+                &h[13..16],
+                8 | (b & 3),
+                &h[17..20],
+                &h[20..32]
+            )))
         }
         "GREATEST" | "LEAST" => {
             if vals.is_empty() {
@@ -864,19 +1665,51 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             }
             let mut best = vals[0].clone();
             for v in &vals[1..] {
-                let o = v
-                    .compare(&best)
-                    .ok_or_else(|| DbError::Exec(format!("{name}: 型の違う値は比べられません")))?;
+                let o = v.compare(&best).ok_or_else(|| DbError::Exec(format!("{name}: 型の違う値は比べられません")))?;
                 if (name == "GREATEST" && o == Ordering::Greater) || (name == "LEAST" && o == Ordering::Less) {
                     best = v.clone();
                 }
             }
             Ok(best)
         }
-        "NOW" | "CURRENT_TIMESTAMP" | "SYSDATE" => {
-            arg_count(name, &vals, 0, 0)?;
-            Ok(Value::Text(crate::time::format(crate::time::now_micros())))
-        }
+        "DATABASE" | "SCHEMA" => Ok(Value::Text("hakodb".into())),
+        "VERSION" => Ok(Value::Text(format!("8.0.0-hakodb-{}", env!("CARGO_PKG_VERSION")))),
+        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => Ok(Value::Text("root@localhost".into())),
+        "CONNECTION_ID" => Ok(Value::Int(1)),
+        "LAST_INSERT_ID" => Ok(Value::Int(0)),
         _ => exec_err(format!("関数 {name} はありません")),
     }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(b: &[u8]) -> String {
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(B64[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        let v = B64.iter().position(|x| *x == c)? as u32;
+        buf = buf << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }

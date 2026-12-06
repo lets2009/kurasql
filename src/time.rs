@@ -1,5 +1,12 @@
-//! 時刻：内部は UTC のマイクロ秒。読み書きはこのマシンの現地時間。
+//! 時刻と日付。
+//!
+//! - 履歴の時刻は UTC のマイクロ秒で持つ
+//! - DATE は 1970-01-01 からの日数、DATETIME は「現地時間をそのまま」のマイクロ秒、
+//!   TIME は 0 時からのマイクロ秒（マイナスや 24 時間超えもある）
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SEC_US: i64 = 1_000_000;
+pub const DAY_US: i64 = 86_400 * SEC_US;
 
 pub fn now_micros() -> i64 {
     SystemTime::now()
@@ -22,7 +29,7 @@ fn local_offset(utc_secs: i64) -> i64 {
     }
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -32,7 +39,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -45,25 +52,70 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// 現地時間で "2026-12-07 10:15:30"（端数があれば .123456 も）
-pub fn format(micros: i64) -> String {
-    let secs = micros.div_euclid(1_000_000);
-    let us = micros.rem_euclid(1_000_000);
-    let local = secs + local_offset(secs);
-    let (y, m, d) = civil_from_days(local.div_euclid(86400));
-    let s = local.rem_euclid(86400);
-    let base = format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)
+}
+
+/// UTC → 現地時間（そのままの値）
+pub fn utc_to_local(utc_us: i64) -> i64 {
+    utc_us + local_offset(utc_us.div_euclid(SEC_US)) * SEC_US
+}
+
+/// 現地時間（そのままの値）→ UTC
+pub fn local_to_utc(naive_us: i64) -> i64 {
+    let secs = naive_us.div_euclid(SEC_US);
+    let us = naive_us.rem_euclid(SEC_US);
+    let o1 = local_offset(secs);
+    let t = secs - o1;
+    let o2 = local_offset(t);
+    (if o2 != o1 { secs - o2 } else { t }) * SEC_US + us
+}
+
+/// 今の現地時間
+pub fn now_local() -> i64 {
+    utc_to_local(now_micros())
+}
+
+// ---------- 表示 ----------
+
+pub fn format_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn frac(us: i64) -> String {
+    if us == 0 { String::new() } else { format!(".{us:06}") }
+}
+
+/// 現地時間のそのままの値を "2026-12-07 10:15:30" に
+pub fn format_datetime(naive_us: i64) -> String {
+    let days = naive_us.div_euclid(DAY_US);
+    let rest = naive_us.rem_euclid(DAY_US);
+    let s = rest / SEC_US;
+    format!(
+        "{} {:02}:{:02}:{:02}{}",
+        format_date(days),
         s / 3600,
         s / 60 % 60,
-        s % 60
-    );
-    if us == 0 {
-        base
-    } else {
-        format!("{base}.{us:06}")
-    }
+        s % 60,
+        frac(rest % SEC_US)
+    )
 }
+
+pub fn format_time(us: i64) -> String {
+    let sign = if us < 0 { "-" } else { "" };
+    let a = us.unsigned_abs() as i64;
+    let s = a / SEC_US;
+    format!("{sign}{:02}:{:02}:{:02}{}", s / 3600, s / 60 % 60, s % 60, frac(a % SEC_US))
+}
+
+/// 履歴の時刻（UTC）を現地時間で表示する
+pub fn format(utc_us: i64) -> String {
+    format_datetime(utc_to_local(utc_us))
+}
+
+// ---------- 読み取り ----------
 
 fn num(s: &str) -> Option<i64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -72,20 +124,24 @@ fn num(s: &str) -> Option<i64> {
     s.parse().ok()
 }
 
-/// "2026-12-01"、"2026-12-01 10:00"、"2026-12-01 10:00:00.5"、"2026-12-01T10:00:00+09:00" などを読む。
-/// ずれ（+09:00 や Z）が無ければ現地時間とみなす。
-pub fn parse(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if !s.is_ascii() || s.len() < 10 {
+fn parse_frac(f: &str) -> Option<i64> {
+    if f.is_empty() || f.len() > 9 {
         return None;
     }
-    let date = &s[..10];
-    let mut rest = &s[10..];
-    let ds: Vec<&str> = date.split(['-', '/']).collect();
-    if ds.len() != 3 {
-        return None;
-    }
-    let (y, mo, d) = (num(ds[0])?, num(ds[1])?, num(ds[2])?);
+    let f = &f[..f.len().min(6)];
+    Some(num(f)? * 10i64.pow(6 - f.len() as u32))
+}
+
+fn parse_date_part(date: &str) -> Option<i64> {
+    let (y, mo, d) = if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+        (num(&date[..4])?, num(&date[4..6])?, num(&date[6..])?)
+    } else {
+        let ds: Vec<&str> = date.split(['-', '/', '.']).collect();
+        if ds.len() != 3 {
+            return None;
+        }
+        (num(ds[0])?, num(ds[1])?, num(ds[2])?)
+    };
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
@@ -93,9 +149,38 @@ pub fn parse(s: &str) -> Option<i64> {
     if civil_from_days(days) != (y, mo, d) {
         return None; // 2 月 30 日など
     }
+    Some(days)
+}
 
-    // 時刻のずれ指定
-    let mut offset: Option<i64> = None;
+/// "HH:MM[:SS[.ffffff]]" を 0 時からのマイクロ秒に
+fn parse_clock(t: &str, max_hour: i64) -> Option<i64> {
+    let (hms, fr) = match t.split_once('.') {
+        Some((a, b)) => (a, parse_frac(b)?),
+        None => (t, 0),
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let h = num(parts[0])?;
+    let mi = num(parts[1])?;
+    let sec = if parts.len() == 3 { num(parts[2])? } else { 0 };
+    if h > max_hour || mi > 59 || sec > 59 {
+        return None;
+    }
+    Some((h * 3600 + mi * 60 + sec) * SEC_US + fr)
+}
+
+/// 日時を読む。(現地時間のそのままの値, 書かれていた時差（秒）)
+fn parse_naive(s: &str) -> Option<(i64, Option<i64>)> {
+    let s = s.trim();
+    if !s.is_ascii() || s.len() < 8 {
+        return None;
+    }
+    let split = s.find([' ', 'T']).unwrap_or(s.len());
+    let days = parse_date_part(&s[..split])?;
+    let mut rest = s[split..].trim_start_matches([' ', 'T']);
+    let mut offset = None;
     if let Some(r) = rest.strip_suffix('Z') {
         offset = Some(0);
         rest = r;
@@ -111,44 +196,63 @@ pub fn parse(s: &str) -> Option<i64> {
             rest = &rest[..rest.len() - 6];
         }
     }
+    let clock = if rest.is_empty() { 0 } else { parse_clock(rest, 23)? };
+    Some((days * DAY_US + clock, offset))
+}
 
-    let (mut h, mut mi, mut sec, mut us) = (0, 0, 0, 0);
-    if !rest.is_empty() {
-        let t = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('T'))?;
-        let (hms, frac) = match t.split_once('.') {
-            Some((a, b)) => (a, Some(b)),
-            None => (t, None),
-        };
-        let parts: Vec<&str> = hms.split(':').collect();
-        if parts.len() < 2 || parts.len() > 3 {
-            return None;
-        }
-        h = num(parts[0])?;
-        mi = num(parts[1])?;
-        if parts.len() == 3 {
-            sec = num(parts[2])?;
-        }
-        if h > 23 || mi > 59 || sec > 59 {
-            return None;
-        }
-        if let Some(f) = frac {
-            if f.is_empty() || f.len() > 6 {
-                return None;
-            }
-            us = num(f)? * 10i64.pow(6 - f.len() as u32);
-        }
-    }
-    let naive = days * 86400 + h * 3600 + mi * 60 + sec;
-    let secs = match offset {
-        Some(o) => naive - o,
-        None => {
-            let o1 = local_offset(naive);
-            let t = naive - o1;
-            let o2 = local_offset(t);
-            if o2 != o1 { naive - o2 } else { t }
-        }
+/// 履歴の AS OF 用：時差が無ければ現地時間とみなし、UTC にする
+pub fn parse(s: &str) -> Option<i64> {
+    let (naive, off) = parse_naive(s)?;
+    Some(match off {
+        Some(o) => naive - o * SEC_US,
+        None => local_to_utc(naive),
+    })
+}
+
+/// DATETIME として読む（時差が書いてあれば現地時間に直す）
+pub fn parse_datetime(s: &str) -> Option<i64> {
+    let (naive, off) = parse_naive(s)?;
+    Some(match off {
+        Some(o) => utc_to_local(naive - o * SEC_US),
+        None => naive,
+    })
+}
+
+/// DATE として読む（時刻が付いていたら切り捨てる）
+pub fn parse_date(s: &str) -> Option<i64> {
+    Some(parse_datetime(s)?.div_euclid(DAY_US))
+}
+
+/// TIME として読む："10:15"、"-01:30:00"、"838:59:59"、"2 10:00:00"（2 日と 10 時間）
+pub fn parse_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
     };
-    Some(secs * 1_000_000 + us)
+    let (days, clock) = match s.split_once(' ') {
+        Some((d, c)) => (num(d)?, c),
+        None => (0, s),
+    };
+    let v = if clock.contains(':') {
+        days * DAY_US + parse_clock(clock, 838)?
+    } else {
+        // 101530 → 10:15:30
+        let (body, fr) = match clock.split_once('.') {
+            Some((a, b)) => (a, parse_frac(b)?),
+            None => (clock, 0),
+        };
+        let n = num(body)?;
+        let (h, mi, sec) = (n / 10000, n / 100 % 100, n % 100);
+        if mi > 59 || sec > 59 {
+            return None;
+        }
+        (h * 3600 + mi * 60 + sec) * SEC_US + fr
+    };
+    if v > 838 * 3600 * SEC_US + 59 * 60 * SEC_US + 59 * SEC_US + 999_999 {
+        return None;
+    }
+    Some(if neg { -v } else { v })
 }
 
 #[cfg(test)]
@@ -164,5 +268,11 @@ mod tests {
         assert_eq!(parse("2026-12-07T01:00:00Z"), parse("2026-12-07T10:00:00+09:00"));
         assert_eq!(parse("2026-02-30"), None);
         assert_eq!(parse("きのう"), None);
+        assert_eq!(format_date(parse_date("2026-12-07 23:59").unwrap()), "2026-12-07");
+        assert_eq!(format_date(parse_date("20240229").unwrap()), "2024-02-29");
+        assert_eq!(format_time(parse_time("-01:30").unwrap()), "-01:30:00");
+        assert_eq!(format_time(parse_time("2 10:00:00").unwrap()), "58:00:00");
+        assert_eq!(format_time(parse_time("101530").unwrap()), "10:15:30");
+        assert_eq!(days_in_month(2024, 2), 29);
     }
 }

@@ -3,7 +3,7 @@
 //! カタログページの形：0..4 次のページ / 4..8 このページのデータ長 / 8.. データ
 use crate::error::{DbError, Result};
 use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
-use crate::value::DataType;
+use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
 
@@ -13,6 +13,7 @@ pub struct Column {
     pub ty: DataType,
     pub primary_key: bool,
     pub not_null: bool,
+    pub info: TypeInfo,
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +119,7 @@ impl Catalog {
 
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        put_str(&mut out, "hakodb-catalog-v2");
+        put_str(&mut out, "hakodb-catalog-v3");
         out.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
         for t in &self.tables {
             put_str(&mut out, &t.name);
@@ -129,6 +130,14 @@ impl Catalog {
                 put_str(&mut out, &c.name);
                 out.push(c.ty.to_u8());
                 out.push((c.primary_key as u8) | ((c.not_null as u8) << 1));
+                let i = &c.info;
+                put_str(&mut out, &i.display);
+                out.extend_from_slice(&i.len.unwrap_or(u32::MAX).to_le_bytes());
+                out.extend_from_slice(&[i.prec, i.scale, i.fsp, i.int_bits, i.unsigned as u8]);
+                out.extend_from_slice(&(i.enums.len() as u32).to_le_bytes());
+                for e in &i.enums {
+                    put_str(&mut out, e);
+                }
             }
             out.extend_from_slice(&(t.indexes.len() as u32).to_le_bytes());
             for ix in &t.indexes {
@@ -143,8 +152,8 @@ impl Catalog {
 
     fn decode(bytes: &[u8]) -> Result<Catalog> {
         let mut r = Reader { b: bytes, p: 0 };
-        if r.str()? != "hakodb-catalog-v2" {
-            return Err(DbError::Corrupt("カタログの版が違います".into()));
+        if r.str()? != "hakodb-catalog-v3" {
+            return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
         let mut tables = Vec::new();
@@ -159,11 +168,29 @@ impl Catalog {
                 let ty = DataType::from_u8(r.u8()?)
                     .ok_or_else(|| DbError::Corrupt("列の型が不明です".into()))?;
                 let flags = r.u8()?;
+                let display = r.str()?;
+                let len = r.u32()?;
+                let (prec, scale, fsp, int_bits, unsigned) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()? != 0);
+                let ne = r.u32()?;
+                let mut enums = Vec::new();
+                for _ in 0..ne {
+                    enums.push(r.str()?);
+                }
                 columns.push(Column {
                     name: cname,
                     ty,
                     primary_key: flags & 1 != 0,
                     not_null: flags & 2 != 0,
+                    info: TypeInfo {
+                        len: (len != u32::MAX).then_some(len),
+                        prec,
+                        scale,
+                        fsp,
+                        int_bits,
+                        unsigned,
+                        enums,
+                        display,
+                    },
                 });
             }
             let ni = r.u32()?;

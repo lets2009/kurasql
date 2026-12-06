@@ -94,13 +94,24 @@ pub(crate) fn table_scope(t: &TableMeta, history: bool) -> Scope {
 
 pub(crate) fn ext_values(r: &VRow) -> Vec<Value> {
     let mut v = r.vals.clone();
-    v.push(Value::Text(time::format(r.since)));
+    v.push(Value::DateTime(time::utc_to_local(r.since)));
     v.push(if r.until == CURRENT {
         Value::Null
     } else {
-        Value::Text(time::format(r.until))
+        Value::DateTime(time::utc_to_local(r.until))
     });
     v
+}
+
+/// AS OF・PURGE HISTORY BEFORE の時刻を UTC にする
+pub(crate) fn history_time(v: &Value) -> Result<i64> {
+    let parsed = match v {
+        Value::Text(x) => time::parse(x),
+        Value::DateTime(n) => Some(time::local_to_utc(*n)),
+        Value::Date(d) => Some(time::local_to_utc(d * time::DAY_US)),
+        _ => None,
+    };
+    parsed.ok_or_else(|| DbError::Exec(format!("時刻 {} を読めません（例：'2026-12-01 10:00:00'）", v.to_sql())))
 }
 
 fn mentions_history(e: &Expr) -> bool {
@@ -113,10 +124,7 @@ fn check_row(t: &TableMeta, vals: Vec<Value>) -> Result<Vec<Value>> {
         .iter()
         .zip(vals)
         .map(|(c, v)| {
-            let shown = v.to_sql();
-            let v = v.coerce(c.ty).ok_or_else(|| {
-                DbError::Exec(format!("列 {} は {} 型です。{} は入れられません", c.name, c.ty, shown))
-            })?;
+            let v = v.fit(c.ty, &c.info).map_err(|m| DbError::Exec(format!("列 {}：{m}", c.name)))?;
             if v.is_null() && c.not_null {
                 return exec_err(format!("列 {} は NULL にできません", c.name));
             }
@@ -192,31 +200,49 @@ fn split_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// 列の型と比べて、インデックスで正しく探せる値に直す
-fn compatible(v: Value, ty: DataType) -> Option<Value> {
-    match (v, ty) {
-        (Value::Int(i), DataType::Int) => Some(Value::Int(i)),
-        (Value::Real(r), DataType::Int)
-            if r.fract() == 0.0 && r >= i64::MIN as f64 && r <= i64::MAX as f64 =>
-        {
-            Some(Value::Int(r as i64))
+/// 列の型と比べて、インデックスで正しく探せる値に直す（比べ方が変わるなら None）
+fn compatible(v: Value, c: &Column) -> Option<Value> {
+    let v = match v {
+        Value::Text(t) if matches!(c.ty, DataType::Int | DataType::Decimal) => crate::value::parse_number(&t)?,
+        v => v,
+    };
+    match (c.ty, v) {
+        (DataType::Int, Value::Int(i)) => Some(Value::Int(i)),
+        (DataType::Int, Value::Real(r)) if r.fract() == 0.0 && r.abs() < 9.0e18 => Some(Value::Int(r as i64)),
+        (DataType::Int, Value::Decimal(d)) if d.is_integral() => d.round_i64().map(Value::Int),
+        (DataType::Real, Value::Int(i)) => Some(Value::Real(i as f64)),
+        (DataType::Real, Value::Real(r)) if !r.is_nan() => Some(Value::Real(r)),
+        (DataType::Real, Value::Decimal(d)) => Some(Value::Real(d.to_f64())),
+        (DataType::Decimal, Value::Int(i)) => crate::decimal::Decimal::from_i64(i).rescale_exact(c.info.scale).map(Value::Decimal),
+        (DataType::Decimal, Value::Decimal(d)) => d.rescale_exact(c.info.scale).map(Value::Decimal),
+        (DataType::Text, Value::Text(s)) => Some(Value::Text(s)),
+        (DataType::Bool, Value::Bool(b)) => Some(Value::Bool(b)),
+        (DataType::Date, Value::Date(d)) => Some(Value::Date(d)),
+        (DataType::Date, Value::DateTime(n)) if n % time::DAY_US == 0 => Some(Value::Date(n / time::DAY_US)),
+        (DataType::Date, Value::Text(t)) => {
+            let n = time::parse_datetime(&t)?;
+            (n.rem_euclid(time::DAY_US) == 0).then(|| Value::Date(n.div_euclid(time::DAY_US)))
         }
-        (Value::Int(i), DataType::Real) => Some(Value::Real(i as f64)),
-        (Value::Real(r), DataType::Real) if !r.is_nan() => Some(Value::Real(r)),
-        (Value::Text(s), DataType::Text) => Some(Value::Text(s)),
-        (Value::Bool(b), DataType::Bool) => Some(Value::Bool(b)),
+        (DataType::DateTime, Value::DateTime(n)) => Some(Value::DateTime(n)),
+        (DataType::DateTime, Value::Date(d)) => Some(Value::DateTime(d * time::DAY_US)),
+        (DataType::DateTime, Value::Text(t)) => time::parse_datetime(&t).map(Value::DateTime),
+        (DataType::Time, Value::Time(n)) => Some(Value::Time(n)),
+        (DataType::Time, Value::Text(t)) => time::parse_time(&t).map(Value::Time),
+        (DataType::Blob, Value::Blob(b)) => Some(Value::Blob(b)),
+        (DataType::Blob, Value::Text(t)) => Some(Value::Blob(t.into_bytes())),
         _ => None,
     }
 }
 
 /// 「列 比較 定数」の形なら (比較, 値) を返す
-fn match_cond(e: &Expr, col: &str, ty: DataType) -> Option<(BinaryOp, Value)> {
+fn match_cond(e: &Expr, c: &Column) -> Option<(BinaryOp, Value)> {
+    let col = c.name.as_str();
     let Expr::Binary { op, left, right } = e else {
         return None;
     };
     let is_col = |x: &Expr| matches!(x, Expr::Column { name, .. } if name.eq_ignore_ascii_case(col));
     let is_const = |x: &Expr| !x.refers(None) && !x.has_aggregate() && !x.has_subquery();
-    let (op, c) = if is_col(left) && is_const(right) {
+    let (op, x) = if is_col(left) && is_const(right) {
         (*op, right)
     } else if is_col(right) && is_const(left) {
         let flipped = match op {
@@ -233,7 +259,7 @@ fn match_cond(e: &Expr, col: &str, ty: DataType) -> Option<(BinaryOp, Value)> {
     if !matches!(op, BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
         return None;
     }
-    let v = compatible(eval(c, &Ctx::none()).ok()?, ty)?;
+    let v = compatible(eval(x, &Ctx::none()).ok()?, c)?;
     Some((op, v))
 }
 
@@ -257,7 +283,7 @@ pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
         let col = &t.columns[ix.column];
         let (mut lo, mut hi, mut eq): (Bound, Bound, bool) = (None, None, false);
         for c in &conj {
-            if let Some((op, v)) = match_cond(c, &col.name, col.ty) {
+            if let Some((op, v)) = match_cond(c, col) {
                 match op {
                     BinaryOp::Eq => {
                         lo = tighten(lo, (v.clone(), true), true);
@@ -441,7 +467,7 @@ impl Database {
                 };
                 vec![
                     Value::Text(c.name.clone()),
-                    Value::Text(c.ty.to_string()),
+                    Value::Text(c.info.display.clone()),
                     Value::Text(if c.not_null { "不可" } else { "可" }.into()),
                     Value::Text(key),
                 ]
@@ -487,6 +513,7 @@ impl Database {
                 ty: d.ty,
                 primary_key: d.primary_key,
                 not_null: d.not_null,
+                info: d.info,
             })
             .collect();
         self.catalog.tables.push(TableMeta {
@@ -751,16 +778,7 @@ impl Database {
         let ti = self.table_index(table)?;
         let limit = match before {
             None => CURRENT,
-            Some(e) => {
-                let v = eval(&e, &Ctx::none())?;
-                let parsed = match &v {
-                    Value::Text(x) => time::parse(x),
-                    _ => None,
-                };
-                parsed.ok_or_else(|| {
-                    DbError::Exec(format!("時刻 {} を読めません（例：'2026-12-01 10:00:00'）", v.to_sql()))
-                })?
-            }
+            Some(e) => history_time(&eval(&e, &Ctx::none())?)?,
         };
         let t = &self.catalog.tables[ti];
         let old: Vec<RowId> = scan_versions(&mut self.pager, t, &Version::All)?

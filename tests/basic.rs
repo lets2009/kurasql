@@ -64,7 +64,7 @@ fn create_insert_select() {
         vec![vec![int(2)]]
     );
     assert_eq!(one(&mut db, "SELECT 1 + 2 * 3"), int(7));
-    assert_eq!(one(&mut db, "SELECT 7 / 2"), Value::Real(3.5));
+    assert_eq!(one(&mut db, "SELECT 7 / 2").to_string(), "3.5000");
 }
 
 #[test]

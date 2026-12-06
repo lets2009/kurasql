@@ -1,5 +1,5 @@
 //! 構文木：パーサが作り、実行部が読む。
-use crate::value::{DataType, Value};
+use crate::value::{DataType, TypeInfo, Value};
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -75,6 +75,7 @@ pub struct ColumnDef {
     pub ty: DataType,
     pub primary_key: bool,
     pub not_null: bool,
+    pub info: TypeInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +152,7 @@ pub enum SelectItem {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +170,17 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    Xor,
     Concat,
+    /// 整数の割り算（DIV）
+    IntDiv,
+    /// NULL どうしも等しいとみなす =（<=>）
+    NullSafeEq,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 impl fmt::Display for BinaryOp {
@@ -188,6 +200,14 @@ impl fmt::Display for BinaryOp {
             BinaryOp::And => "AND",
             BinaryOp::Or => "OR",
             BinaryOp::Concat => "||",
+            BinaryOp::Xor => "XOR",
+            BinaryOp::IntDiv => "DIV",
+            BinaryOp::NullSafeEq => "<=>",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
         };
         f.write_str(s)
     }
@@ -244,7 +264,10 @@ pub enum Expr {
     Exists(Box<Select>),
 }
 
-pub const AGGREGATES: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT"];
+pub const AGGREGATES: &[&str] = &[
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT", "JSON_ARRAYAGG", "JSON_OBJECTAGG", "BIT_AND",
+    "BIT_OR", "BIT_XOR", "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
+];
 
 impl Expr {
     pub fn col(name: &str) -> Expr {
@@ -433,6 +456,7 @@ impl fmt::Display for Expr {
             Expr::Column { table: None, name } => f.write_str(name),
             Expr::Unary { op: UnaryOp::Neg, expr } => write!(f, "-{}", sub(expr)),
             Expr::Unary { op: UnaryOp::Not, expr } => write!(f, "NOT {}", sub(expr)),
+            Expr::Unary { op: UnaryOp::BitNot, expr } => write!(f, "~{}", sub(expr)),
             Expr::Binary { op, left, right } => write!(f, "{} {op} {}", sub(left), sub(right)),
             Expr::IsNull { expr, negated } => write!(f, "{} IS {}NULL", sub(expr), not(negated)),
             Expr::Like {
@@ -473,6 +497,8 @@ impl fmt::Display for Expr {
             } => {
                 if *star {
                     write!(f, "{name}(*)")
+                } else if name == "INTERVAL" && args.len() == 2 {
+                    write!(f, "INTERVAL {} {}", args[0], args[1].to_string().trim_matches('\''))
                 } else if name == "CAST" && args.len() == 2 {
                     write!(f, "CAST({} AS {})", args[0], args[1].to_string().trim_matches('\''))
                 } else {
