@@ -3,17 +3,15 @@
 //! 行は「版」として保存する：[有効になった時刻 8][終わった時刻 8][値...]
 //! 終わった時刻が CURRENT の版が今の行。UPDATE・DELETE は古い版を消さずに終わらせる。
 //! インデックスには今の版だけを入れる。
-use crate::ast::{
-    BinaryOp, ColumnDef, Expr, InsertSource, Select, SelectItem, Statement, VersionSpec,
-};
+use crate::ast::{BinaryOp, ColumnDef, Expr, InsertSource, Statement};
 use crate::btree;
 use crate::catalog::{Column, IndexMeta, TableMeta, PRIMARY};
 use crate::error::{exec_err, DbError, Result};
-use crate::eval::{eval, is_true, Ctx};
+use crate::eval::{eval, is_true, Ctx, Scope, ScopeCol};
 use crate::heap::{self, RowId};
 use crate::pager::Pager;
 use crate::time;
-use crate::value::{decode_row, encode_row, sort_cmp, DataType, Value};
+use crate::value::{decode_row, encode_row, DataType, Value};
 use crate::{Database, Output};
 use std::cmp::Ordering;
 
@@ -24,11 +22,11 @@ pub const SINCE: &str = "_since";
 pub const UNTIL: &str = "_until";
 
 /// 1 つの版
-struct VRow {
-    rid: RowId,
-    since: i64,
-    until: i64,
-    vals: Vec<Value>,
+pub(crate) struct VRow {
+    pub rid: RowId,
+    pub since: i64,
+    pub until: i64,
+    pub vals: Vec<Value>,
 }
 
 fn encode_version(since: i64, until: i64, vals: &[Value]) -> Vec<u8> {
@@ -51,7 +49,7 @@ fn decode_version(rid: RowId, b: &[u8], ncols: usize) -> Result<VRow> {
     })
 }
 
-enum Version {
+pub(crate) enum Version {
     Current,
     AsOf(i64),
     All,
@@ -67,7 +65,7 @@ impl Version {
     }
 }
 
-fn scan_versions(pager: &mut Pager, t: &TableMeta, ver: &Version) -> Result<Vec<VRow>> {
+pub(crate) fn scan_versions(pager: &mut Pager, t: &TableMeta, ver: &Version) -> Result<Vec<VRow>> {
     let mut out = Vec::new();
     for (rid, bytes) in heap::scan(pager, t.first_page)? {
         let r = decode_version(rid, &bytes, t.columns.len())?;
@@ -78,21 +76,23 @@ fn scan_versions(pager: &mut Pager, t: &TableMeta, ver: &Version) -> Result<Vec<
     Ok(out)
 }
 
-/// 見えない列（_since・_until）も付けた列の一覧
-fn ext_columns(t: &TableMeta) -> Vec<Column> {
-    let mut cols = t.columns.clone();
-    for n in [SINCE, UNTIL] {
-        cols.push(Column {
-            name: n.into(),
-            ty: DataType::Text,
-            primary_key: false,
-            not_null: false,
-        });
+/// 1 つの表の列（history なら見えない列 _since・_until も付ける）
+pub(crate) fn table_scope(t: &TableMeta, history: bool) -> Scope {
+    let mut scope = Scope::named(Some(&t.name), t.columns.iter().map(|c| c.name.clone()));
+    if history {
+        for n in [SINCE, UNTIL] {
+            scope.cols.push(ScopeCol {
+                table: Some(t.name.clone()),
+                name: n.into(),
+                hidden: true,
+                using_dup: false,
+            });
+        }
     }
-    cols
+    scope
 }
 
-fn ext_values(r: &VRow) -> Vec<Value> {
+pub(crate) fn ext_values(r: &VRow) -> Vec<Value> {
     let mut v = r.vals.clone();
     v.push(Value::Text(time::format(r.since)));
     v.push(if r.until == CURRENT {
@@ -123,14 +123,6 @@ fn check_row(t: &TableMeta, vals: Vec<Value>) -> Result<Vec<Value>> {
             Ok(v)
         })
         .collect()
-}
-
-fn apply_limit<T>(v: Vec<T>, offset: u64, limit: Option<u64>) -> Vec<T> {
-    let it = v.into_iter().skip(offset as usize);
-    match limit {
-        Some(n) => it.take(n as usize).collect(),
-        None => it.collect(),
-    }
 }
 
 // ---------- インデックスの更新 ----------
@@ -177,7 +169,7 @@ fn close_version(pager: &mut Pager, t: &TableMeta, r: &VRow, ts: i64) -> Result<
 
 type Bound = Option<(Value, bool)>; // (値, その値を含むか)
 
-enum Plan {
+pub(crate) enum Plan {
     Full,
     Index {
         ix: usize,
@@ -222,8 +214,8 @@ fn match_cond(e: &Expr, col: &str, ty: DataType) -> Option<(BinaryOp, Value)> {
     let Expr::Binary { op, left, right } = e else {
         return None;
     };
-    let is_col = |x: &Expr| matches!(x, Expr::Column(c) if c.eq_ignore_ascii_case(col));
-    let is_const = |x: &Expr| !x.refers(None) && !x.has_aggregate();
+    let is_col = |x: &Expr| matches!(x, Expr::Column { name, .. } if name.eq_ignore_ascii_case(col));
+    let is_const = |x: &Expr| !x.refers(None) && !x.has_aggregate() && !x.has_subquery();
     let (op, c) = if is_col(left) && is_const(right) {
         (*op, right)
     } else if is_col(right) && is_const(left) {
@@ -241,7 +233,7 @@ fn match_cond(e: &Expr, col: &str, ty: DataType) -> Option<(BinaryOp, Value)> {
     if !matches!(op, BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
         return None;
     }
-    let v = compatible(eval(c, &Ctx::None).ok()?, ty)?;
+    let v = compatible(eval(c, &Ctx::none()).ok()?, ty)?;
     Some((op, v))
 }
 
@@ -256,7 +248,7 @@ fn tighten(cur: Bound, new: (Value, bool), lower: bool) -> Bound {
     }
 }
 
-fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
+pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
     let Some(w) = where_ else { return Plan::Full };
     let mut conj = Vec::new();
     split_and(w, &mut conj);
@@ -293,7 +285,7 @@ fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
     best.map(|(_, p)| p).unwrap_or(Plan::Full)
 }
 
-fn describe_plan(t: &TableMeta, p: &Plan) -> String {
+pub(crate) fn describe_plan(t: &TableMeta, p: &Plan) -> String {
     match p {
         Plan::Full => format!("テーブル {} を全件読む", t.name),
         Plan::Index { ix, lo, hi } => {
@@ -320,7 +312,7 @@ fn describe_plan(t: &TableMeta, p: &Plan) -> String {
 }
 
 /// 計画に従って今の版を集める（WHERE の残りの条件は呼び出し側で確かめる）
-fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VRow>> {
+pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VRow>> {
     let Plan::Index { ix, lo, hi } = p else {
         return scan_versions(pager, t, &Version::Current);
     };
@@ -389,7 +381,10 @@ impl Database {
                 columns,
                 source,
             } => self.insert(&table, columns, source),
-            Statement::Select(s) => self.select(s),
+            Statement::Select(s) => {
+                let (columns, rows) = self.query(*s)?;
+                Ok(Output::Rows { columns, rows })
+            }
             Statement::Update {
                 table,
                 assignments,
@@ -578,24 +573,27 @@ impl Database {
     }
 
     fn explain(&mut self, stmt: Statement) -> Result<Output> {
-        let text = match &stmt {
-            Statement::Select(s) => match (&s.from, &s.version) {
-                (None, _) => "テーブルを読まない".to_string(),
-                (Some(n), VersionSpec::Current) => {
-                    let t = &self.catalog.tables[self.table_index(n)?];
-                    describe_plan(t, &plan(t, s.where_.as_ref()))
+        let notes: Vec<String> = match stmt {
+            Statement::Select(s) => {
+                self.notes = Some(Vec::new());
+                let r = self.query(*s);
+                let notes = self.notes.take().unwrap_or_default();
+                r?;
+                if notes.is_empty() {
+                    vec!["テーブルを読まない".to_string()]
+                } else {
+                    notes
                 }
-                (Some(n), _) => format!("テーブル {} を履歴も含めて全件読む", self.catalog.tables[self.table_index(n)?].name),
-            },
+            }
             Statement::Update { table, where_, .. } | Statement::Delete { table, where_ } => {
-                let t = &self.catalog.tables[self.table_index(table)?];
-                describe_plan(t, &plan(t, where_.as_ref()))
+                let t = &self.catalog.tables[self.table_index(&table)?];
+                vec![describe_plan(t, &plan(t, where_.as_ref()))]
             }
             _ => return exec_err("EXPLAIN は SELECT・UPDATE・DELETE に使えます"),
         };
         Ok(Output::Rows {
             columns: vec!["計画".into()],
-            rows: vec![vec![Value::Text(text)]],
+            rows: notes.into_iter().map(|n| vec![Value::Text(n)]).collect(),
         })
     }
 
@@ -603,14 +601,19 @@ impl Database {
         let ti = self.table_index(table)?;
         // 値を先に計算する
         let rows: Vec<Vec<Value>> = match source {
-            InsertSource::Values(rows) => rows
-                .iter()
-                .map(|r| r.iter().map(|e| eval(e, &Ctx::None)).collect::<Result<Vec<_>>>())
-                .collect::<Result<_>>()?,
-            InsertSource::Select(s) => match self.select(*s)? {
-                Output::Rows { rows, .. } => rows,
-                _ => unreachable!(),
-            },
+            InsertSource::Values(mut rows) => {
+                let mut out = Vec::with_capacity(rows.len());
+                for r in &mut rows {
+                    let mut vals = Vec::with_capacity(r.len());
+                    for e in r.iter_mut() {
+                        self.resolve_subqueries(e, &Scope::default())?;
+                        vals.push(eval(e, &Ctx::none())?);
+                    }
+                    out.push(vals);
+                }
+                out
+            }
+            InsertSource::Select(s) => self.query(*s)?.1,
         };
         let ts = self.write_ts();
         let t = &self.catalog.tables[ti];
@@ -657,156 +660,43 @@ impl Database {
         Ok(Output::Affected(n))
     }
 
-    fn select(&mut self, s: Select) -> Result<Output> {
-        let history = s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if mentions_history(expr)))
-            || s.where_.as_ref().is_some_and(mentions_history)
-            || s.order_by.iter().any(|(e, _)| mentions_history(e))
-            || matches!(s.version, VersionSpec::All);
-
-        let (cols, mut rows, table_cols): (Vec<Column>, Vec<Vec<Value>>, Vec<Column>) = match &s.from {
-            Some(name) => {
-                let ver = match &s.version {
-                    VersionSpec::Current => Version::Current,
-                    VersionSpec::All => Version::All,
-                    VersionSpec::AsOf(e) => {
-                        let v = eval(e, &Ctx::None)?;
-                        let parsed = match &v {
-                            Value::Text(x) => time::parse(x),
-                            _ => None,
-                        };
-                        Version::AsOf(parsed.ok_or_else(|| {
-                            DbError::Exec(format!(
-                                "時刻 {} を読めません（例：'2026-12-01 10:00:00'）",
-                                v.to_sql()
-                            ))
-                        })?)
-                    }
-                };
-                let t = &self.catalog.tables[self.table_index(name)?];
-                let vrows = match ver {
-                    Version::Current => fetch(&mut self.pager, t, &plan(t, s.where_.as_ref()))?,
-                    v => scan_versions(&mut self.pager, t, &v)?,
-                };
-                if history {
-                    (ext_columns(t), vrows.iter().map(ext_values).collect(), t.columns.clone())
-                } else {
-                    (t.columns.clone(), vrows.into_iter().map(|r| r.vals).collect(), t.columns.clone())
-                }
-            }
-            None => (Vec::new(), vec![Vec::new()], Vec::new()),
-        };
-
-        if let Some(w) = &s.where_ {
-            let mut kept = Vec::new();
+    /// UPDATE・DELETE の対象の行と、UPDATE なら新しい値を計算する
+    fn plan_changes(
+        &mut self,
+        ti: usize,
+        mut where_: Option<Expr>,
+        mut assigns: Vec<(usize, Expr)>,
+    ) -> Result<Vec<(VRow, Vec<Value>)>> {
+        let t = self.catalog.tables[ti].clone();
+        let history = where_.as_ref().is_some_and(mentions_history) || assigns.iter().any(|(_, e)| mentions_history(e));
+        let scope = table_scope(&t, history);
+        if let Some(w) = &mut where_ {
+            self.resolve_subqueries(w, &scope)?;
+        }
+        for (_, e) in &mut assigns {
+            self.resolve_subqueries(e, &scope)?;
+        }
+        let rows = fetch(&mut self.pager, &t, &plan(&t, where_.as_ref()))?;
+        let needs_sub = where_.as_ref().is_some_and(|w| w.has_subquery()) || assigns.iter().any(|(_, e)| e.has_subquery());
+        self.with_sub(needs_sub, |sub| {
+            let mut out = Vec::new();
             for r in rows {
-                if is_true(&eval(w, &Ctx::Row(&cols, &r))?) {
-                    kept.push(r);
+                let vals = if history { ext_values(&r) } else { r.vals.clone() };
+                let ctx = Ctx::row(&scope, &vals, sub);
+                if let Some(w) = &where_
+                    && !is_true(&eval(w, &ctx)?)
+                {
+                    continue;
                 }
+                let mut nr = r.vals.clone();
+                for (ci, e) in &assigns {
+                    nr[*ci] = eval(e, &ctx)?;
+                }
+                let nr = check_row(&t, nr)?;
+                out.push((r, nr));
             }
-            rows = kept;
-        }
-
-        // 表示する列を (見出し, 式) に展開する。* はテーブルの列（ALL VERSIONS なら履歴の列も）
-        let mut outs: Vec<(String, Expr)> = Vec::new();
-        for it in &s.items {
-            match it {
-                SelectItem::Wildcard => {
-                    if s.from.is_none() {
-                        return exec_err("* を使うには FROM でテーブルを指定してください");
-                    }
-                    let star = if matches!(s.version, VersionSpec::All) { &cols } else { &table_cols };
-                    for c in star {
-                        outs.push((c.name.clone(), Expr::Column(c.name.clone())));
-                    }
-                }
-                SelectItem::Expr { expr, alias } => {
-                    outs.push((alias.clone().unwrap_or_else(|| expr.to_string()), expr.clone()));
-                }
-            }
-        }
-        let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
-
-        if outs.iter().any(|(_, e)| e.has_aggregate()) {
-            let ctx = Ctx::Agg(&cols, &rows);
-            let row = outs.iter().map(|(_, e)| eval(e, &ctx)).collect::<Result<Vec<_>>>()?;
-            return Ok(Output::Rows {
-                columns: headers,
-                rows: apply_limit(vec![row], s.offset, s.limit),
-            });
-        }
-
-        if !s.order_by.is_empty() {
-            // ORDER BY 2 や ORDER BY 別名 も使えるようにする
-            let order: Vec<(Expr, bool)> = s
-                .order_by
-                .iter()
-                .map(|(e, desc)| {
-                    let e = match e {
-                        Expr::Literal(Value::Int(n)) if *n >= 1 && (*n as usize) <= outs.len() => {
-                            outs[*n as usize - 1].1.clone()
-                        }
-                        Expr::Column(name) if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(name)) => outs
-                            .iter()
-                            .find(|(h, _)| h.eq_ignore_ascii_case(name))
-                            .map(|(_, e)| e.clone())
-                            .unwrap_or_else(|| e.clone()),
-                        _ => e.clone(),
-                    };
-                    (e, *desc)
-                })
-                .collect();
-            let mut keyed = Vec::with_capacity(rows.len());
-            for r in rows {
-                let k = order
-                    .iter()
-                    .map(|(e, _)| eval(e, &Ctx::Row(&cols, &r)))
-                    .collect::<Result<Vec<_>>>()?;
-                keyed.push((k, r));
-            }
-            keyed.sort_by(|a, b| {
-                for (i, (_, desc)) in order.iter().enumerate() {
-                    let o = sort_cmp(&a.0[i], &b.0[i]);
-                    let o = if *desc { o.reverse() } else { o };
-                    if o != Ordering::Equal {
-                        return o;
-                    }
-                }
-                Ordering::Equal
-            });
-            rows = keyed.into_iter().map(|(_, r)| r).collect();
-        }
-
-        let rows = apply_limit(rows, s.offset, s.limit);
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            let ctx = if s.from.is_some() { Ctx::Row(&cols, r) } else { Ctx::None };
-            out.push(outs.iter().map(|(_, e)| eval(e, &ctx)).collect::<Result<Vec<_>>>()?);
-        }
-        Ok(Output::Rows {
-            columns: headers,
-            rows: out,
+            Ok(out)
         })
-    }
-
-    /// WHERE に当たる今の版を集める
-    fn matching_rows(&mut self, ti: usize, where_: Option<&Expr>) -> Result<Vec<VRow>> {
-        let t = &self.catalog.tables[ti];
-        let rows = fetch(&mut self.pager, t, &plan(t, where_))?;
-        let Some(w) = where_ else { return Ok(rows) };
-        let history = mentions_history(w);
-        let cols = if history { ext_columns(t) } else { t.columns.clone() };
-        let mut hits = Vec::new();
-        for r in rows {
-            let hit = if history {
-                is_true(&eval(w, &Ctx::Row(&cols, &ext_values(&r)))?)
-            } else {
-                is_true(&eval(w, &Ctx::Row(&cols, &r.vals))?)
-            };
-            if hit {
-                hits.push(r);
-            }
-        }
-        Ok(hits)
     }
 
     fn update(&mut self, table: &str, assignments: Vec<(String, Expr)>, where_: Option<Expr>) -> Result<Output> {
@@ -821,19 +711,11 @@ impl Database {
                 assigns.push((i, e));
             }
         }
-        let hits = self.matching_rows(ti, where_.as_ref())?;
-        let t = &self.catalog.tables[ti];
-        let mut changes: Vec<(VRow, Vec<Value>)> = Vec::new();
-        for r in hits {
-            let mut nr = r.vals.clone();
-            for (ci, e) in &assigns {
-                nr[*ci] = eval(e, &Ctx::Row(&t.columns, &r.vals))?;
-            }
-            let nr = check_row(t, nr)?;
-            if nr != r.vals {
-                changes.push((r, nr));
-            }
-        }
+        let changes: Vec<(VRow, Vec<Value>)> = self
+            .plan_changes(ti, where_, assigns)?
+            .into_iter()
+            .filter(|(r, nr)| *nr != r.vals)
+            .collect();
         if changes.is_empty() {
             return Ok(Output::Affected(0));
         }
@@ -853,13 +735,13 @@ impl Database {
 
     fn delete(&mut self, table: &str, where_: Option<Expr>) -> Result<Output> {
         let ti = self.table_index(table)?;
-        let hits = self.matching_rows(ti, where_.as_ref())?;
+        let hits = self.plan_changes(ti, where_, Vec::new())?;
         if hits.is_empty() {
             return Ok(Output::Affected(0));
         }
         let ts = self.write_ts();
         let t = &self.catalog.tables[ti];
-        for r in &hits {
+        for (r, _) in &hits {
             close_version(&mut self.pager, t, r, ts)?;
         }
         Ok(Output::Affected(hits.len()))
@@ -870,7 +752,7 @@ impl Database {
         let limit = match before {
             None => CURRENT,
             Some(e) => {
-                let v = eval(&e, &Ctx::None)?;
+                let v = eval(&e, &Ctx::none())?;
                 let parsed = match &v {
                     Value::Text(x) => time::parse(x),
                     _ => None,

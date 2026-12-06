@@ -1,0 +1,1219 @@
+//! SELECT の実行：結合・絞り込み・集計・並べ替え・UNION・WITH・サブクエリ。
+//!
+//! 流れ：
+//!   1. FROM の各表（またはサブクエリ・WITH）を用意する
+//!   2. 外側の列を参照しないサブクエリは先に 1 回だけ実行して値に置き換える
+//!   3. WHERE のうち 1 つの表だけに関わる条件は、結合の前に絞り込む（インデックスも使う）
+//!   4. 左から順に結合する（等号の条件があればハッシュ結合）
+//!   5. 残りの WHERE → GROUP BY → HAVING → ORDER BY → 列を作る → DISTINCT → LIMIT
+use crate::ast::*;
+use crate::error::{exec_err, DbError, Result};
+use crate::eval::{eval, first_column, is_true, scalar, value_key, Ctx, Scope, ScopeCol, Sub, SubRunner};
+use crate::executor::{ext_values, fetch, plan, describe_plan, scan_versions, Version, SINCE, UNTIL};
+use crate::value::{sort_cmp, Value};
+use crate::Database;
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+/// WITH で作った一時的な表
+pub(crate) struct CteData {
+    pub name: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+pub(crate) type Rows = Vec<Vec<Value>>;
+
+/// 外側の列を参照するサブクエリを、外側の値を埋め込んで実行する
+pub(crate) struct Runner<'d> {
+    db: &'d mut Database,
+    cache: HashMap<(usize, Vec<u8>), Rows>,
+    /// サブクエリごとの「まとめて 1 回で済ませる」準備（None = できない）
+    decor: HashMap<usize, Option<Decor>>,
+}
+
+/// 外側との条件が「内側の式 = 外側の式」だけのサブクエリは、
+/// 条件を外して 1 回だけ実行し、内側の式の値で引ける表にしておく（準結合）
+struct Decor {
+    outer_keys: Vec<Expr>,
+    map: HashMap<Vec<u8>, Rows>,
+    /// 当たる行が無いときの結果（集計なら COUNT = 0 などの 1 行）
+    empty: Rows,
+}
+
+impl SubRunner for Runner<'_> {
+    fn run(&mut self, q: &Select, scope: &Scope, row: &[Value]) -> Result<Rows> {
+        let id = q as *const Select as usize;
+        if !self.decor.contains_key(&id) {
+            let d = self.db.decorrelate(q, scope).map_err(wrap_sub)?;
+            self.decor.insert(id, d);
+        }
+        if let Some(Some(d)) = self.decor.get(&id) {
+            let vals = d
+                .outer_keys
+                .iter()
+                .map(|e| eval(e, &Ctx::row(scope, row, None)))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(match join_key(&vals).and_then(|k| d.map.get(&k)) {
+                Some(r) => r.clone(),
+                None => d.empty.clone(),
+            });
+        }
+        let mut q2 = q.clone();
+        let mut used = Vec::new();
+        self.db.bind_outer(&mut q2, scope, row, &mut Vec::new(), &mut used)?;
+        let key = (q as *const Select as usize, key_of(&used));
+        if let Some(r) = self.cache.get(&key) {
+            return Ok(r.clone());
+        }
+        // 行ごとの実行で EXPLAIN のメモが増えないようにする
+        let notes = self.db.notes.take();
+        let res = self.db.query(q2);
+        self.db.notes = notes;
+        let (_, rows) = res.map_err(wrap_sub)?;
+        self.cache.insert(key, rows.clone());
+        Ok(rows)
+    }
+}
+
+fn wrap_sub(e: DbError) -> DbError {
+    match e {
+        DbError::Exec(m) if !m.starts_with("サブクエリ") => DbError::Exec(format!("サブクエリ：{m}")),
+        e => e,
+    }
+}
+
+pub(crate) fn key_of(vals: &[Value]) -> Vec<u8> {
+    let mut k = Vec::new();
+    for v in vals {
+        k.extend(value_key(v));
+    }
+    k
+}
+
+/// 結合用のキー（NULL があれば一致しない）
+fn join_key(vals: &[Value]) -> Option<Vec<u8>> {
+    if vals.iter().any(|v| v.is_null()) {
+        None
+    } else {
+        Some(key_of(vals))
+    }
+}
+
+fn split_and(e: Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            split_and(*left, out);
+            split_and(*right, out);
+        }
+        e => out.push(e),
+    }
+}
+
+fn and_all(v: Vec<Expr>) -> Option<Expr> {
+    v.into_iter().reduce(|a, b| Expr::binary(BinaryOp::And, a, b))
+}
+
+fn col_refs(e: &Expr, scope: &Scope, out: &mut Vec<usize>) -> Result<()> {
+    if let Expr::Column { table, name } = e {
+        out.push(scope.find(table.as_deref(), name)?);
+    }
+    for c in e.children() {
+        col_refs(c, scope, out)?;
+    }
+    Ok(())
+}
+
+/// 見出し：列そのものなら列名だけ（e.name → name）
+fn header_of(e: &Expr) -> String {
+    match e {
+        Expr::Column { name, .. } => name.clone(),
+        e => e.to_string(),
+    }
+}
+
+/// 式の列がすべてその範囲にあるか（列が 1 つも無ければ false）
+fn refs_only(e: &Expr, scope: &Scope) -> bool {
+    let mut any = false;
+    fn walk(e: &Expr, scope: &Scope, any: &mut bool) -> bool {
+        if let Expr::Column { table, name } = e {
+            *any = true;
+            return scope.has(table.as_deref(), name);
+        }
+        e.children().into_iter().all(|c| walk(c, scope, any))
+    }
+    walk(e, scope, &mut any) && any
+}
+
+fn mentions_history(e: &Expr) -> bool {
+    e.refers(Some(SINCE)) || e.refers(Some(UNTIL))
+}
+
+fn dedupe(rows: Rows) -> Rows {
+    let mut seen = HashSet::new();
+    rows.into_iter().filter(|r| seen.insert(key_of(r))).collect()
+}
+
+/// UNION・INTERSECT・EXCEPT（ALL なら重複も数える）
+fn set_op(op: SetOp, all: bool, a: Rows, b: Rows) -> Rows {
+    match op {
+        SetOp::Union => {
+            let mut v = a;
+            v.extend(b);
+            if all { v } else { dedupe(v) }
+        }
+        SetOp::Intersect | SetOp::Except => {
+            let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+            for r in &b {
+                *counts.entry(key_of(r)).or_default() += 1;
+            }
+            let mut out = Vec::new();
+            for r in a {
+                let k = key_of(&r);
+                let c = counts.get_mut(&k);
+                let in_b = c.as_ref().is_some_and(|c| **c > 0);
+                if all
+                    && in_b
+                    && let Some(c) = c
+                {
+                    *c -= 1;
+                }
+                if (op == SetOp::Intersect) == in_b {
+                    out.push(r);
+                }
+            }
+            if all { out } else { dedupe(out) }
+        }
+    }
+}
+
+fn apply_limit<T>(v: Vec<T>, offset: u64, limit: Option<u64>) -> Vec<T> {
+    let it = v.into_iter().skip(offset as usize);
+    match limit {
+        Some(n) => it.take(n as usize).collect(),
+        None => it.collect(),
+    }
+}
+
+fn sort_by_keys<T>(items: Vec<T>, keys: Vec<Vec<Value>>, desc: &[bool]) -> Vec<T> {
+    let mut pairs: Vec<(Vec<Value>, T)> = keys.into_iter().zip(items).collect();
+    pairs.sort_by(|a, b| {
+        for (i, d) in desc.iter().enumerate() {
+            let o = sort_cmp(&a.0[i], &b.0[i]);
+            let o = if *d { o.reverse() } else { o };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
+    });
+    pairs.into_iter().map(|(_, t)| t).collect()
+}
+
+/// ORDER BY 2・ORDER BY 別名・GROUP BY 別名 を元の式に直す
+fn resolve_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Expr {
+    match e {
+        Expr::Literal(Value::Int(n)) if *n >= 1 && (*n as usize) <= outs.len() => outs[*n as usize - 1].1.clone(),
+        Expr::Column { table: None, name } if !scope.has(None, name) => outs
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(name))
+            .map(|(_, e)| e.clone())
+            .unwrap_or_else(|| e.clone()),
+        _ => e.clone(),
+    }
+}
+
+/// HAVING の中の別名を元の式に直す
+fn subst_alias(e: &mut Expr, outs: &[(String, Expr)], scope: &Scope) {
+    if let Expr::Column { table: None, name } = e
+        && !scope.has(None, name)
+        && let Some((_, x)) = outs.iter().find(|(h, _)| h.eq_ignore_ascii_case(name))
+    {
+        *e = x.clone();
+        return;
+    }
+    for c in e.children_mut() {
+        subst_alias(c, outs, scope);
+    }
+}
+
+/// GROUP BY のとき、集計関数の外の列が GROUP BY に入っているか確かめる
+fn check_grouped(e: &Expr, scope: &Scope, gidx: &[usize], gstr: &[String]) -> Result<()> {
+    if gstr.contains(&e.to_string()) {
+        return Ok(());
+    }
+    match e {
+        Expr::Function { name, .. } if AGGREGATES.contains(&name.as_str()) => Ok(()),
+        Expr::Column { table, name } => {
+            let i = scope.find(table.as_deref(), name)?;
+            if gidx.contains(&i) {
+                Ok(())
+            } else {
+                exec_err(format!(
+                    "列 {e} は GROUP BY に入れるか、集計関数（COUNT・SUM など）の中で使ってください"
+                ))
+            }
+        }
+        _ => {
+            for c in e.children() {
+                check_grouped(c, scope, gidx, gstr)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+struct Src {
+    alias: String,
+    scope: Scope,
+    data: SrcData,
+    join: JoinKind,
+    on: Option<Expr>,
+}
+
+enum SrcData {
+    Table { ti: usize, ver: Version },
+    Rows(Rows),
+}
+
+/// 2 つの表を結合する
+fn join(
+    lscope: &Scope,
+    left: Rows,
+    rscope: &Scope,
+    right: Rows,
+    kind: JoinKind,
+    on: Option<Expr>,
+    note: &mut String,
+) -> Result<Rows> {
+    let combined = lscope.concat(rscope);
+    let (ln, rn) = (lscope.cols.len(), rscope.cols.len());
+    let mut conj = Vec::new();
+    if let Some(on) = on {
+        split_and(on, &mut conj);
+    }
+    // 左だけ = 右だけ の形の条件を探す
+    let (mut lkeys, mut rkeys, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for c in conj {
+        if let Expr::Binary {
+            op: BinaryOp::Eq,
+            left: a,
+            right: b,
+        } = &c
+            && !c.has_subquery()
+        {
+            let (mut ai, mut bi) = (Vec::new(), Vec::new());
+            col_refs(a, &combined, &mut ai)?;
+            col_refs(b, &combined, &mut bi)?;
+            let only_left = |v: &[usize]| !v.is_empty() && v.iter().all(|&i| i < ln);
+            let only_right = |v: &[usize]| !v.is_empty() && v.iter().all(|&i| i >= ln);
+            if only_left(&ai) && only_right(&bi) {
+                lkeys.push((**a).clone());
+                rkeys.push((**b).clone());
+                continue;
+            }
+            if only_right(&ai) && only_left(&bi) {
+                lkeys.push((**b).clone());
+                rkeys.push((**a).clone());
+                continue;
+            }
+        }
+        rest.push(c);
+    }
+    let check_rest = |row: &[Value]| -> Result<bool> {
+        for c in &rest {
+            if !is_true(&eval(c, &Ctx::row(&combined, row, None))?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let concat = |l: &[Value], r: &[Value]| -> Vec<Value> {
+        let mut v = Vec::with_capacity(ln + rn);
+        v.extend_from_slice(l);
+        v.extend_from_slice(r);
+        v
+    };
+    let mut out = Vec::new();
+    let mut rmatched = vec![false; right.len()];
+    let outer_left = matches!(kind, JoinKind::Left | JoinKind::Full);
+    if !lkeys.is_empty() {
+        *note = format!("ハッシュ結合（{}）", lkeys.iter().zip(&rkeys).map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join(" AND "));
+        let mut map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, r) in right.iter().enumerate() {
+            let vals = rkeys.iter().map(|e| eval(e, &Ctx::row(rscope, r, None))).collect::<Result<Vec<_>>>()?;
+            if let Some(k) = join_key(&vals) {
+                map.entry(k).or_default().push(i);
+            }
+        }
+        for l in &left {
+            let mut matched = false;
+            let vals = lkeys.iter().map(|e| eval(e, &Ctx::row(lscope, l, None))).collect::<Result<Vec<_>>>()?;
+            if let Some(k) = join_key(&vals)
+                && let Some(is) = map.get(&k)
+            {
+                for &i in is {
+                    let row = concat(l, &right[i]);
+                    if check_rest(&row)? {
+                        matched = true;
+                        rmatched[i] = true;
+                        out.push(row);
+                    }
+                }
+            }
+            if !matched && outer_left {
+                out.push(concat(l, &vec![Value::Null; rn]));
+            }
+        }
+    } else {
+        *note = if rest.is_empty() { "総当たり（条件なし）".into() } else { "入れ子ループ結合".into() };
+        for l in &left {
+            let mut matched = false;
+            for (i, r) in right.iter().enumerate() {
+                let row = concat(l, r);
+                if check_rest(&row)? {
+                    matched = true;
+                    rmatched[i] = true;
+                    out.push(row);
+                }
+            }
+            if !matched && outer_left {
+                out.push(concat(l, &vec![Value::Null; rn]));
+            }
+        }
+    }
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        for (i, r) in right.iter().enumerate() {
+            if !rmatched[i] {
+                out.push(concat(&vec![Value::Null; ln], r));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 残りの WHERE から LIMIT まで
+fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Sub) -> Result<(Vec<String>, Rows)> {
+    if let Some(w) = &rest {
+        let mut kept = Vec::new();
+        for r in rows {
+            if is_true(&eval(w, &Ctx::row(scope, &r, sub))?) {
+                kept.push(r);
+            }
+        }
+        rows = kept;
+    }
+
+    // 表示する列を (見出し, 式) に展開する
+    let mut outs: Vec<(String, Expr)> = Vec::new();
+    for it in &s.items {
+        match it {
+            SelectItem::Wildcard => {
+                if scope.cols.is_empty() {
+                    return exec_err("* を使うには FROM でテーブルを指定してください");
+                }
+                for c in scope.cols.iter().filter(|c| !c.hidden) {
+                    outs.push((c.name.clone(), Expr::Column { table: c.table.clone(), name: c.name.clone() }));
+                }
+            }
+            SelectItem::TableWildcard(t) => {
+                let cols: Vec<&ScopeCol> = scope
+                    .cols
+                    .iter()
+                    .filter(|c| !c.hidden && c.table.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(t)))
+                    .collect();
+                if cols.is_empty() {
+                    return exec_err(format!("表 {t} がありません（{t}.*）"));
+                }
+                for c in cols {
+                    outs.push((c.name.clone(), Expr::Column { table: c.table.clone(), name: c.name.clone() }));
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                outs.push((alias.clone().unwrap_or_else(|| header_of(expr)), expr.clone()));
+            }
+        }
+    }
+    let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
+    let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| resolve_ref(e, &outs, scope)).collect();
+    let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
+    let having = s.having.clone().map(|mut h| {
+        subst_alias(&mut h, &outs, scope);
+        h
+    });
+
+    let grouped = !s.group_by.is_empty()
+        || having.is_some()
+        || outs.iter().any(|(_, e)| e.has_aggregate())
+        || order.iter().any(|e| e.has_aggregate());
+
+    let mut out: Rows;
+    if grouped {
+        let gexprs: Vec<Expr> = s.group_by.iter().map(|g| resolve_ref(g, &outs, scope)).collect();
+        if gexprs.iter().any(|g| g.has_aggregate()) {
+            return exec_err("GROUP BY に集計関数は使えません");
+        }
+        let gidx: Vec<usize> = gexprs
+            .iter()
+            .filter_map(|g| match g {
+                Expr::Column { table, name } => scope.find(table.as_deref(), name).ok(),
+                _ => None,
+            })
+            .collect();
+        let gstr: Vec<String> = gexprs.iter().map(|g| g.to_string()).collect();
+        for (_, e) in &outs {
+            check_grouped(e, scope, &gidx, &gstr)?;
+        }
+        if let Some(h) = &having {
+            check_grouped(h, scope, &gidx, &gstr)?;
+        }
+        for e in &order {
+            check_grouped(e, scope, &gidx, &gstr)?;
+        }
+
+        let mut groups: Vec<Rows> = Vec::new();
+        if gexprs.is_empty() {
+            groups.push(rows);
+        } else {
+            let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+            for r in rows {
+                let vals = gexprs.iter().map(|g| eval(g, &Ctx::row(scope, &r, sub))).collect::<Result<Vec<_>>>()?;
+                let k = key_of(&vals);
+                match index.get(&k) {
+                    Some(&i) => groups[i].push(r),
+                    None => {
+                        index.insert(k, groups.len());
+                        groups.push(vec![r]);
+                    }
+                }
+            }
+        }
+        if let Some(h) = &having {
+            let mut kept = Vec::new();
+            for g in groups {
+                if is_true(&eval(h, &Ctx::group(scope, &g, sub))?) {
+                    kept.push(g);
+                }
+            }
+            groups = kept;
+        }
+        if !order.is_empty() {
+            let keys = groups
+                .iter()
+                .map(|g| order.iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
+                .collect::<Result<Vec<_>>>()?;
+            groups = sort_by_keys(groups, keys, &desc);
+        }
+        out = Vec::with_capacity(groups.len());
+        for g in &groups {
+            out.push(outs.iter().map(|(_, e)| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>()?);
+        }
+    } else {
+        if !order.is_empty() {
+            let keys = rows
+                .iter()
+                .map(|r| order.iter().map(|e| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>())
+                .collect::<Result<Vec<_>>>()?;
+            rows = sort_by_keys(rows, keys, &desc);
+        }
+        if !s.distinct {
+            rows = apply_limit(rows, s.offset, s.limit);
+        }
+        out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(outs.iter().map(|(_, e)| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>()?);
+        }
+        if !s.distinct {
+            return Ok((headers, out));
+        }
+    }
+    if s.distinct {
+        out = dedupe(out);
+    }
+    Ok((headers, apply_limit(out, s.offset, s.limit)))
+}
+
+impl Database {
+    /// サブクエリを動かす役を用意して f を呼ぶ（要らなければ None）
+    pub(crate) fn with_sub<R>(&mut self, needed: bool, f: impl for<'s> FnOnce(Sub<'s>) -> R) -> R {
+        if needed {
+            let r = RefCell::new(Runner {
+                db: self,
+                cache: HashMap::new(),
+                decor: HashMap::new(),
+            });
+            f(Some(&r))
+        } else {
+            f(None)
+        }
+    }
+
+    /// SELECT を実行して (見出し, 行) を返す
+    pub(crate) fn query(&mut self, mut s: Select) -> Result<(Vec<String>, Rows)> {
+        let base = self.ctes.len();
+        let with = std::mem::take(&mut s.with);
+        let recursive = s.recursive;
+        let res = self.query_inner(&with, recursive, s);
+        self.ctes.truncate(base);
+        res
+    }
+
+    fn query_inner(&mut self, with: &[Cte], recursive: bool, s: Select) -> Result<(Vec<String>, Rows)> {
+        for c in with {
+            self.materialize_cte(c, recursive)?;
+        }
+        if s.compound.is_empty() {
+            self.select_core(s)
+        } else {
+            self.compound(s)
+        }
+    }
+
+    fn materialize_cte(&mut self, c: &Cte, recursive: bool) -> Result<()> {
+        let q = (*c.query).clone();
+        let rename = |h: Vec<String>| -> Result<Vec<String>> {
+            match &c.columns {
+                Some(cols) if cols.len() != h.len() => exec_err(format!(
+                    "WITH {} の列名の数（{}）が SELECT の列の数（{}）と合いません",
+                    c.name,
+                    cols.len(),
+                    h.len()
+                )),
+                Some(cols) => Ok(cols.clone()),
+                None => Ok(h),
+            }
+        };
+        let refers_self = q.compound.iter().any(|(_, _, p)| {
+            p.from
+                .iter()
+                .any(|f| matches!(&f.source, Source::Table { name, .. } if name.eq_ignore_ascii_case(&c.name)))
+        });
+        if !(recursive && refers_self) {
+            let (h, rows) = self.query(q)?;
+            let headers = rename(h)?;
+            self.ctes.push(CteData {
+                name: c.name.clone(),
+                headers,
+                rows,
+            });
+            return Ok(());
+        }
+
+        // 再帰：最初の SELECT を出発点に、増えなくなるまで残りを繰り返す
+        if q.compound.iter().any(|(op, _, _)| *op != SetOp::Union) {
+            return exec_err("再帰する WITH は UNION でつないでください");
+        }
+        let all = q.compound.iter().all(|(_, a, _)| *a);
+        let mut anchor = q.clone();
+        anchor.compound.clear();
+        anchor.order_by.clear();
+        anchor.limit = None;
+        anchor.offset = 0;
+        let (h, mut result) = self.query(anchor)?;
+        let headers = rename(h)?;
+        let width = headers.len();
+        let mut seen = HashSet::new();
+        if !all {
+            result.retain(|r| seen.insert(key_of(r)));
+        }
+        self.ctes.push(CteData {
+            name: c.name.clone(),
+            headers,
+            rows: Vec::new(),
+        });
+        let idx = self.ctes.len() - 1;
+        let mut working = result.clone();
+        for round in 0.. {
+            if round >= 10000 {
+                return exec_err(format!("WITH RECURSIVE {} の繰り返しが 10000 回を超えました", c.name));
+            }
+            self.ctes[idx].rows = working;
+            let mut new = Vec::new();
+            for (_, _, part) in &q.compound {
+                let (_, r) = self.query((**part).clone())?;
+                if r.first().is_some_and(|x| x.len() != width) {
+                    return exec_err("WITH RECURSIVE の各 SELECT の列の数が合いません");
+                }
+                new.extend(r);
+            }
+            if !all {
+                new.retain(|r| seen.insert(key_of(r)));
+            }
+            if new.is_empty() {
+                break;
+            }
+            result.extend(new.iter().cloned());
+            if result.len() > 10_000_000 {
+                return exec_err("WITH RECURSIVE の結果が大きすぎます");
+            }
+            working = new;
+        }
+        self.ctes[idx].rows = result;
+        Ok(())
+    }
+
+    /// UNION・INTERSECT・EXCEPT
+    fn compound(&mut self, s: Select) -> Result<(Vec<String>, Rows)> {
+        let mut first = s.clone();
+        first.compound.clear();
+        first.order_by.clear();
+        first.limit = None;
+        first.offset = 0;
+        let (headers, rows0) = self.select_core(first)?;
+        let mut stage: Vec<(Option<(SetOp, bool)>, Rows)> = vec![(None, rows0)];
+        for (op, all, q) in &s.compound {
+            let (h, rows) = self.query((**q).clone())?;
+            if h.len() != headers.len() {
+                return exec_err(format!(
+                    "UNION などでつなぐ SELECT の列の数が合いません（{} と {}）",
+                    headers.len(),
+                    h.len()
+                ));
+            }
+            // INTERSECT は先に計算する（UNION・EXCEPT より強く結びつく）
+            if *op == SetOp::Intersect {
+                let prev = std::mem::take(&mut stage.last_mut().unwrap().1);
+                stage.last_mut().unwrap().1 = set_op(SetOp::Intersect, *all, prev, rows);
+            } else {
+                stage.push((Some((*op, *all)), rows));
+            }
+        }
+        let mut it = stage.into_iter();
+        let (_, mut acc) = it.next().unwrap();
+        for (op, rows) in it {
+            let (op, all) = op.unwrap();
+            acc = set_op(op, all, acc, rows);
+        }
+        if !s.order_by.is_empty() {
+            let hscope = Scope::named(None, headers.clone());
+            let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
+            let mut keys = Vec::with_capacity(acc.len());
+            for r in &acc {
+                let mut k = Vec::new();
+                for (e, _) in &s.order_by {
+                    k.push(match e {
+                        Expr::Literal(Value::Int(n)) if *n >= 1 && (*n as usize) <= r.len() => r[*n as usize - 1].clone(),
+                        e => eval(e, &Ctx::row(&hscope, r, None))?,
+                    });
+                }
+                keys.push(k);
+            }
+            acc = sort_by_keys(acc, keys, &desc);
+        }
+        Ok((headers, apply_limit(acc, s.offset, s.limit)))
+    }
+
+    fn version_of(&self, spec: &VersionSpec) -> Result<Version> {
+        Ok(match spec {
+            VersionSpec::Current => Version::Current,
+            VersionSpec::All => Version::All,
+            VersionSpec::AsOf(e) => {
+                let v = eval(e, &Ctx::none())?;
+                let parsed = match &v {
+                    Value::Text(x) => crate::time::parse(x),
+                    _ => None,
+                };
+                Version::AsOf(parsed.ok_or_else(|| {
+                    DbError::Exec(format!("時刻 {} を読めません（例：'2026-12-01 10:00:00'）", v.to_sql()))
+                })?)
+            }
+        })
+    }
+
+    fn make_source(&mut self, f: FromItem, history: bool) -> Result<Src> {
+        let (alias, scope, data) = match f.source {
+            Source::Table { name, version } => {
+                if let Some(c) = self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    if !matches!(version, VersionSpec::Current) {
+                        return exec_err(format!("WITH の表 {name} に履歴の指定は使えません"));
+                    }
+                    let alias = f.alias.unwrap_or(name);
+                    let scope = Scope::named(Some(&alias), c.headers.clone());
+                    (alias, scope, SrcData::Rows(c.rows.clone()))
+                } else {
+                    let ti = self
+                        .catalog
+                        .find(&name)
+                        .ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))?;
+                    let ver = self.version_of(&version)?;
+                    let t = &self.catalog.tables[ti];
+                    let alias = f.alias.unwrap_or_else(|| t.name.clone());
+                    let mut scope = Scope::named(Some(&alias), t.columns.iter().map(|c| c.name.clone()));
+                    if history {
+                        for n in [SINCE, UNTIL] {
+                            scope.cols.push(ScopeCol {
+                                table: Some(alias.clone()),
+                                name: n.into(),
+                                hidden: !matches!(ver, Version::All),
+                                using_dup: false,
+                            });
+                        }
+                    }
+                    (alias, scope, SrcData::Table { ti, ver })
+                }
+            }
+            Source::Subquery(q) => {
+                let alias = f.alias.unwrap_or_else(|| "サブクエリ".into());
+                let (h, rows) = self.query(*q).map_err(wrap_sub)?;
+                let scope = Scope::named(Some(&alias), h);
+                (alias, scope, SrcData::Rows(rows))
+            }
+        };
+        Ok(Src {
+            alias,
+            scope,
+            data,
+            join: f.join,
+            on: f.on,
+        })
+    }
+
+    /// USING・NATURAL を ON の条件に直す
+    fn expand_using(&self, srcs: &mut [Src], usings: &[(Vec<String>, bool)]) -> Result<()> {
+        for j in 1..srcs.len() {
+            let (using, natural) = &usings[j];
+            if using.is_empty() && !natural {
+                continue;
+            }
+            let left = srcs[..j].iter().fold(Scope::default(), |a, s| a.concat(&s.scope));
+            let names: Vec<String> = if *natural {
+                srcs[j]
+                    .scope
+                    .cols
+                    .iter()
+                    .filter(|c| !c.hidden && left.cols.iter().any(|l| !l.hidden && l.name.eq_ignore_ascii_case(&c.name)))
+                    .map(|c| c.name.clone())
+                    .collect()
+            } else {
+                using.clone()
+            };
+            let mut conds = Vec::new();
+            for n in &names {
+                let li = left.find(None, n)?;
+                let ri = srcs[j].scope.find(None, n)?;
+                let rc = &mut srcs[j].scope.cols[ri];
+                rc.hidden = true;
+                rc.using_dup = true;
+                conds.push(Expr::binary(
+                    BinaryOp::Eq,
+                    Expr::Column {
+                        table: left.cols[li].table.clone(),
+                        name: n.clone(),
+                    },
+                    Expr::Column {
+                        table: Some(srcs[j].alias.clone()),
+                        name: n.clone(),
+                    },
+                ));
+            }
+            if let Some(on) = srcs[j].on.take() {
+                conds.push(on);
+            }
+            srcs[j].on = and_all(conds);
+        }
+        Ok(())
+    }
+
+    fn select_core(&mut self, mut s: Select) -> Result<(Vec<String>, Rows)> {
+        let history = s.exprs().iter().any(|e| mentions_history(e))
+            || s.from.iter().any(|f| matches!(f.source, Source::Table { version: VersionSpec::All, .. }));
+
+        // 1. FROM の各表
+        let mut srcs: Vec<Src> = Vec::new();
+        let mut usings = Vec::new();
+        for f in std::mem::take(&mut s.from) {
+            usings.push((f.using.clone(), f.natural));
+            let src = self.make_source(f, history)?;
+            if srcs.iter().any(|x| x.alias.eq_ignore_ascii_case(&src.alias)) {
+                return exec_err(format!("表の名前 {} が 2 回使われています（別名を付けてください）", src.alias));
+            }
+            srcs.push(src);
+        }
+        self.expand_using(&mut srcs, &usings)?;
+        let full = srcs.iter().fold(Scope::default(), |a, s| a.concat(&s.scope));
+
+        // 2. 外側の列を参照しないサブクエリを先に実行する
+        for e in s.exprs_mut() {
+            self.resolve_subqueries(e, &full)?;
+        }
+        for src in &mut srcs {
+            if let Some(on) = &mut src.on {
+                self.resolve_subqueries(on, &full)?;
+            }
+        }
+
+        // 3. 1 つの表だけに関わる条件を、その表に先に当てる
+        let n = srcs.len();
+        let mut nullable = vec![false; n];
+        for j in 0..n {
+            match srcs[j].join {
+                JoinKind::Left => nullable[j] = true,
+                JoinKind::Right => nullable[..j].iter_mut().for_each(|x| *x = true),
+                JoinKind::Full => nullable[..=j].iter_mut().for_each(|x| *x = true),
+                _ => {}
+            }
+        }
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut acc = 0;
+        for src in &srcs {
+            offsets.push(acc);
+            acc += src.scope.cols.len();
+        }
+        offsets.push(acc);
+        let owner = |i: usize| (0..n).find(|&j| i >= offsets[j] && i < offsets[j + 1]).unwrap();
+        let mut pushed: Vec<Vec<Expr>> = vec![Vec::new(); n];
+        let mut rest = Vec::new();
+        if let Some(w) = s.where_.take() {
+            let mut conj = Vec::new();
+            split_and(w, &mut conj);
+            for c in conj {
+                if c.has_subquery() || c.has_aggregate() {
+                    rest.push(c);
+                    continue;
+                }
+                let mut refs = Vec::new();
+                col_refs(&c, &full, &mut refs)?;
+                if refs.is_empty() {
+                    rest.push(c);
+                    continue;
+                }
+                let j = owner(refs[0]);
+                if refs.iter().all(|&i| owner(i) == j) && !nullable[j] {
+                    pushed[j].push(c);
+                } else {
+                    rest.push(c);
+                }
+            }
+        }
+
+        // 4. 各表を読んで、先に当てる条件で絞る
+        let mut notes = Vec::new();
+        let mut loaded: Vec<Rows> = Vec::with_capacity(n);
+        for (j, src) in srcs.iter_mut().enumerate() {
+            let cond = and_all(std::mem::take(&mut pushed[j]));
+            let rows: Rows = match &mut src.data {
+                SrcData::Table { ti, ver } => {
+                    let t = &self.catalog.tables[*ti];
+                    let vrows = match ver {
+                        Version::Current => {
+                            let p = plan(t, cond.as_ref());
+                            notes.push(describe_plan(t, &p));
+                            fetch(&mut self.pager, t, &p)?
+                        }
+                        v => {
+                            notes.push(format!("テーブル {} を履歴も含めて全件読む", t.name));
+                            scan_versions(&mut self.pager, t, v)?
+                        }
+                    };
+                    vrows
+                        .into_iter()
+                        .map(|r| if history { ext_values(&r) } else { r.vals })
+                        .collect()
+                }
+                SrcData::Rows(r) => {
+                    notes.push(format!("{} を読む（サブクエリ・WITH）", src.alias));
+                    std::mem::take(r)
+                }
+            };
+            let rows = match &cond {
+                None => rows,
+                Some(c) => {
+                    let mut kept = Vec::new();
+                    for r in rows {
+                        if is_true(&eval(c, &Ctx::row(&src.scope, &r, None))?) {
+                            kept.push(r);
+                        }
+                    }
+                    kept
+                }
+            };
+            loaded.push(rows);
+        }
+
+        // 5. 結合
+        let mut loaded = loaded.into_iter();
+        let (mut scope, mut rows) = match loaded.next() {
+            Some(r) => (srcs[0].scope.clone(), r),
+            None => (Scope::default(), vec![Vec::new()]),
+        };
+        for (j, right) in loaded.enumerate() {
+            let src = &mut srcs[j + 1];
+            let kind = if src.join == JoinKind::Inner && src.on.is_none() { JoinKind::Cross } else { src.join };
+            let mut note = String::new();
+            rows = join(&scope, rows, &src.scope, right, kind, src.on.take(), &mut note)?;
+            notes.push(format!("{} と結合：{note}", src.alias));
+            scope = scope.concat(&src.scope);
+        }
+        if let Some(ns) = &mut self.notes {
+            ns.extend(notes);
+        }
+
+        // 6. 残り（外側の列を参照するサブクエリはここで行ごとに動かす）
+        let rest = and_all(rest);
+        let needs_sub = s.exprs().iter().any(|e| e.has_subquery()) || rest.as_ref().is_some_and(|e| e.has_subquery());
+        self.with_sub(needs_sub, |sub| finish(&s, &scope, rows, rest, sub))
+    }
+
+    // ---------- サブクエリ ----------
+
+    /// 外側の列を参照しないサブクエリを実行して値に置き換える
+    pub(crate) fn resolve_subqueries(&mut self, e: &mut Expr, scope: &Scope) -> Result<()> {
+        let q = match e {
+            Expr::Subquery(q) | Expr::Exists(q) => q,
+            Expr::InSubquery { query, .. } => query,
+            _ => {
+                for c in e.children_mut() {
+                    self.resolve_subqueries(c, scope)?;
+                }
+                return Ok(());
+            }
+        };
+        let mut probe = (**q).clone();
+        let mut used = Vec::new();
+        let dummy = vec![Value::Null; scope.cols.len()];
+        self.bind_outer(&mut probe, scope, &dummy, &mut Vec::new(), &mut used)?;
+        if !used.is_empty() {
+            // 外側の列を参照している → 行ごとに実行する
+            if let Expr::InSubquery { expr, .. } = e {
+                self.resolve_subqueries(expr, scope)?;
+            }
+            return Ok(());
+        }
+        let old = std::mem::replace(e, Expr::Literal(Value::Null));
+        *e = match old {
+            Expr::Subquery(q) => Expr::Literal(scalar(self.sub_rows(*q)?)?),
+            Expr::Exists(q) => Expr::Literal(Value::Bool(!self.sub_rows(*q)?.is_empty())),
+            Expr::InSubquery {
+                expr,
+                query,
+                negated,
+            } => {
+                let mut ex = *expr;
+                self.resolve_subqueries(&mut ex, scope)?;
+                let list = first_column(self.sub_rows(*query)?)?;
+                Expr::InList {
+                    expr: Box::new(ex),
+                    list: list.into_iter().map(Expr::Literal).collect(),
+                    negated,
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(())
+    }
+
+    /// 外側の列を参照するサブクエリを、1 回の実行で済む形に直せるか調べて準備する
+    fn decorrelate(&mut self, q: &Select, outer: &Scope) -> Result<Option<Decor>> {
+        if !q.compound.is_empty()
+            || !q.with.is_empty()
+            || q.limit.is_some()
+            || q.offset > 0
+            || q.having.is_some()
+            || !q.group_by.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(w) = q.where_.clone() else { return Ok(None) };
+        let inner = self.scope_of_from(&q.from, &[]);
+        let dummy = vec![Value::Null; outer.cols.len()];
+        let refs_outer = |db: &Database, e: &Expr| -> Result<bool> {
+            let mut e = e.clone();
+            let mut used = Vec::new();
+            db.bind_expr(&mut e, outer, &dummy, &mut vec![inner.clone()], &mut used)?;
+            Ok(!used.is_empty())
+        };
+        let mut conj = Vec::new();
+        split_and(w, &mut conj);
+        let (mut inner_keys, mut outer_keys, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for c in conj {
+            if !refs_outer(self, &c)? {
+                rest.push(c);
+                continue;
+            }
+            let Expr::Binary { op: BinaryOp::Eq, left, right } = &c else { return Ok(None) };
+            let (lo, ro) = (refs_outer(self, left)?, refs_outer(self, right)?);
+            let only_inner = |e: &Expr| refs_only(e, &inner);
+            if !lo && ro && only_inner(left) && !left.has_subquery() {
+                inner_keys.push((**left).clone());
+                outer_keys.push((**right).clone());
+            } else if lo && !ro && only_inner(right) && !right.has_subquery() {
+                inner_keys.push((**right).clone());
+                outer_keys.push((**left).clone());
+            } else {
+                return Ok(None);
+            }
+        }
+        // 外側の式は外側の列だけでできていること
+        if outer_keys.iter().any(|e| !refs_only(e, outer) || e.has_subquery()) {
+            return Ok(None);
+        }
+        let mut q2 = q.clone();
+        q2.where_ = and_all(rest);
+        // ほかの場所（列・ON・ORDER BY・入れ子のサブクエリ）で外側を参照していたら諦める
+        let mut probe = q2.clone();
+        let mut used = Vec::new();
+        self.bind_outer(&mut probe, outer, &dummy, &mut Vec::new(), &mut used)?;
+        if !used.is_empty() {
+            return Ok(None);
+        }
+        let aggregate = q2.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr.has_aggregate()));
+        let nk = inner_keys.len();
+        let mut keyed = q2.clone();
+        let mut items: Vec<SelectItem> = inner_keys
+            .iter()
+            .map(|e| SelectItem::Expr { expr: e.clone(), alias: None })
+            .collect();
+        items.append(&mut keyed.items);
+        keyed.items = items;
+        let empty = if aggregate {
+            keyed.group_by = inner_keys.clone();
+            // 当たる行が無いときの集計結果（COUNT は 0、SUM は NULL など）
+            let mut none = q2.clone();
+            none.where_ = Some(Expr::Literal(Value::Bool(false)));
+            self.query(none)?.1
+        } else {
+            Vec::new()
+        };
+        let notes = self.notes.take();
+        let res = self.query(keyed);
+        self.notes = notes;
+        let (_, rows) = res?;
+        let mut map: HashMap<Vec<u8>, Rows> = HashMap::new();
+        for mut r in rows {
+            let rest = r.split_off(nk);
+            if let Some(k) = join_key(&r) {
+                map.entry(k).or_default().push(rest);
+            }
+        }
+        if let Some(ns) = &mut self.notes {
+            ns.push(format!(
+                "外側の列を参照するサブクエリを準結合に直した（{}）",
+                inner_keys.iter().zip(&outer_keys).map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join(" AND ")
+            ));
+        }
+        Ok(Some(Decor { outer_keys, map, empty }))
+    }
+
+    fn sub_rows(&mut self, q: Select) -> Result<Rows> {
+        self.query(q).map(|(_, r)| r).map_err(wrap_sub)
+    }
+
+    /// サブクエリの中の「外側の列」を値に置き換える。置き換えた値は used に入る。
+    pub(crate) fn bind_outer(
+        &self,
+        q: &mut Select,
+        outer: &Scope,
+        row: &[Value],
+        inner: &mut Vec<Scope>,
+        used: &mut Vec<Value>,
+    ) -> Result<()> {
+        let local: Vec<(String, Vec<String>)> = q
+            .with
+            .iter()
+            .map(|c| (c.name.clone(), c.columns.clone().unwrap_or_else(|| self.headers_of(&c.query, &[]))))
+            .collect();
+        for c in &mut q.with {
+            self.bind_outer(&mut c.query, outer, row, inner, used)?;
+        }
+        for f in &mut q.from {
+            if let Source::Subquery(sq) = &mut f.source {
+                self.bind_outer(sq, outer, row, inner, used)?;
+            }
+        }
+        inner.push(self.scope_of_from(&q.from, &local));
+        for e in q.exprs_mut() {
+            self.bind_expr(e, outer, row, inner, used)?;
+        }
+        inner.pop();
+        for (_, _, p) in &mut q.compound {
+            self.bind_outer(p, outer, row, inner, used)?;
+        }
+        Ok(())
+    }
+
+    fn bind_expr(
+        &self,
+        e: &mut Expr,
+        outer: &Scope,
+        row: &[Value],
+        inner: &mut Vec<Scope>,
+        used: &mut Vec<Value>,
+    ) -> Result<()> {
+        match e {
+            Expr::Column { table, name } => {
+                if inner.iter().any(|s| s.has(table.as_deref(), name)) {
+                    return Ok(());
+                }
+                if let Ok(i) = outer.find(table.as_deref(), name) {
+                    used.push(row[i].clone());
+                    *e = Expr::Literal(row[i].clone());
+                }
+                Ok(())
+            }
+            Expr::Subquery(q) | Expr::Exists(q) => self.bind_outer(q, outer, row, inner, used),
+            Expr::InSubquery { expr, query, .. } => {
+                self.bind_expr(expr, outer, row, inner, used)?;
+                self.bind_outer(query, outer, row, inner, used)
+            }
+            _ => {
+                for c in e.children_mut() {
+                    self.bind_expr(c, outer, row, inner, used)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// FROM に並んだ表の列（実行せずに分かる範囲で）
+    fn scope_of_from(&self, from: &[FromItem], local: &[(String, Vec<String>)]) -> Scope {
+        let mut scope = Scope::default();
+        for f in from {
+            let (alias, names): (String, Vec<String>) = match &f.source {
+                Source::Table { name, .. } => {
+                    let alias = f.alias.clone().unwrap_or_else(|| name.clone());
+                    let names = if let Some((_, h)) = local.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                        h.clone()
+                    } else if let Some(c) = self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                        c.headers.clone()
+                    } else if let Some(ti) = self.catalog.find(name) {
+                        let mut v: Vec<String> = self.catalog.tables[ti].columns.iter().map(|c| c.name.clone()).collect();
+                        v.push(SINCE.into());
+                        v.push(UNTIL.into());
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    (alias, names)
+                }
+                Source::Subquery(q) => (f.alias.clone().unwrap_or_default(), self.headers_of(q, local)),
+            };
+            scope = scope.concat(&Scope::named(Some(&alias), names));
+        }
+        scope
+    }
+
+    fn headers_of(&self, q: &Select, local: &[(String, Vec<String>)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for it in &q.items {
+            match it {
+                SelectItem::Expr { expr, alias } => out.push(alias.clone().unwrap_or_else(|| header_of(expr))),
+                SelectItem::Wildcard => {
+                    out.extend(self.scope_of_from(&q.from, local).cols.into_iter().map(|c| c.name))
+                }
+                SelectItem::TableWildcard(t) => out.extend(
+                    self.scope_of_from(&q.from, local)
+                        .cols
+                        .into_iter()
+                        .filter(|c| c.table.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(t)))
+                        .map(|c| c.name),
+                ),
+            }
+        }
+        out
+    }
+}

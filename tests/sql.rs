@@ -1,0 +1,348 @@
+//! JOIN・GROUP BY・サブクエリ・UNION・WITH・関数のテスト
+use hakodb::{Database, Output, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+struct TempFile(PathBuf);
+impl TempFile {
+    fn new() -> TempFile {
+        let p = std::env::temp_dir().join(format!(
+            "hakodb-sql-{}-{}.hdb",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let t = TempFile(p);
+        t.clean();
+        t
+    }
+    fn clean(&self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+    }
+}
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+fn table(db: &mut Database, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+    match db.execute(sql).unwrap_or_else(|e| panic!("{sql}\n→ {e}")).pop().unwrap() {
+        Output::Rows { columns, rows } => (columns, rows),
+        o => panic!("表が返りませんでした: {o:?}"),
+    }
+}
+fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    table(db, sql).1
+}
+fn one(db: &mut Database, sql: &str) -> Value {
+    rows(db, sql).remove(0).remove(0)
+}
+/// 1 列目だけを文字にして並べる
+fn col(db: &mut Database, sql: &str) -> Vec<String> {
+    rows(db, sql).into_iter().map(|r| r[0].to_string()).collect()
+}
+fn err(db: &mut Database, sql: &str) -> String {
+    db.execute(sql).unwrap_err().to_string()
+}
+fn int(i: i64) -> Value {
+    Value::Int(i)
+}
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+
+fn setup() -> (TempFile, Database) {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE emp (id INT PRIMARY KEY, name TEXT, dept_id INT, salary INT, boss_id INT);
+         INSERT INTO emp VALUES
+           (1, '山田', 10, 500, NULL), (2, '佐藤', 10, 400, 1), (3, '鈴木', 20, 300, 1),
+           (4, '高橋', 20, 350, 3), (5, '田中', NULL, 200, NULL);
+         CREATE TABLE dept (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO dept VALUES (10, '営業'), (20, '開発'), (30, '総務');
+         CREATE TABLE dept2 (dept_id INT, dname TEXT);
+         INSERT INTO dept2 VALUES (10, '営業'), (20, '開発');",
+    )
+    .unwrap();
+    (f, db)
+}
+
+#[test]
+fn joins() {
+    let (_f, mut db) = setup();
+    let on = "ON e.dept_id = d.id";
+    assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM emp e JOIN dept d {on}")), int(4));
+    assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM emp e INNER JOIN dept d {on}")), int(4));
+    assert_eq!(
+        rows(&mut db, &format!("SELECT e.name, d.name FROM emp e LEFT JOIN dept d {on} WHERE e.id = 5")),
+        vec![vec![text("田中"), Value::Null]]
+    );
+    assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM emp e LEFT JOIN dept d {on}")), int(5));
+    assert_eq!(
+        col(&mut db, &format!("SELECT d.name FROM emp e RIGHT JOIN dept d {on} WHERE e.id IS NULL")),
+        vec!["総務"]
+    );
+    assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM emp e FULL OUTER JOIN dept d {on}")), int(6));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM emp CROSS JOIN dept"), int(15));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM emp, dept WHERE emp.dept_id = dept.id"), int(4));
+    // LEFT JOIN の右側への WHERE は結合の後で当てる
+    assert_eq!(
+        one(&mut db, &format!("SELECT COUNT(*) FROM emp e LEFT JOIN dept d {on} WHERE d.name IS NULL")),
+        int(1)
+    );
+    // 自分自身との結合
+    assert_eq!(
+        col(&mut db, "SELECT b.name FROM emp e LEFT JOIN emp b ON e.boss_id = b.id ORDER BY e.id"),
+        vec!["NULL", "山田", "山田", "鈴木", "NULL"]
+    );
+    // USING・NATURAL では重なった列を 1 つにする
+    let (h, r) = table(&mut db, "SELECT * FROM emp JOIN dept2 USING (dept_id)");
+    assert_eq!(h, vec!["id", "name", "dept_id", "salary", "boss_id", "dname"]);
+    assert_eq!(r.len(), 4);
+    assert_eq!(table(&mut db, "SELECT * FROM emp NATURAL JOIN dept2").0.len(), 6);
+    assert_eq!(one(&mut db, "SELECT dept_id FROM emp JOIN dept2 USING (dept_id) WHERE id = 3"), int(20));
+    // t.*
+    assert_eq!(table(&mut db, &format!("SELECT d.* FROM emp e JOIN dept d {on}")).0, vec!["id", "name"]);
+    // どの表の列か分からない
+    assert!(err(&mut db, "SELECT id FROM emp JOIN dept ON emp.dept_id = dept.id").contains("どの表"));
+    assert!(err(&mut db, "SELECT * FROM emp JOIN emp ON 1 = 1").contains("2 回"));
+}
+
+#[test]
+fn join_plan_uses_hash_and_index() {
+    let (_f, mut db) = setup();
+    let plan = col(
+        &mut db,
+        "EXPLAIN SELECT * FROM emp e JOIN dept d ON e.dept_id = d.id WHERE d.id = 10 AND e.salary > 100",
+    )
+    .join(" / ");
+    assert!(plan.contains("ハッシュ結合"), "{plan}");
+    assert!(plan.contains("インデックス PRIMARY で id = 10"), "{plan}");
+}
+
+#[test]
+fn group_by_and_having() {
+    let (_f, mut db) = setup();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT d.name, COUNT(*), SUM(e.salary) FROM emp e JOIN dept d ON e.dept_id = d.id
+             GROUP BY d.name ORDER BY d.name"
+        ),
+        vec![vec![text("営業"), int(2), int(900)], vec![text("開発"), int(2), int(650)]]
+    );
+    assert_eq!(
+        col(&mut db, "SELECT dept_id FROM emp GROUP BY dept_id HAVING SUM(salary) > 700"),
+        vec!["10"]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT dept_id AS d, COUNT(*) AS n FROM emp GROUP BY d ORDER BY 1"),
+        vec![vec![Value::Null, int(1)], vec![int(10), int(2)], vec![int(20), int(2)]]
+    );
+    // HAVING で別名を使える。n が無ければエラー
+    assert_eq!(
+        col(&mut db, "SELECT dept_id, COUNT(*) AS n FROM emp GROUP BY dept_id HAVING n >= 2 ORDER BY dept_id DESC"),
+        vec!["20", "10"]
+    );
+    assert!(err(&mut db, "SELECT dept_id FROM emp GROUP BY dept_id HAVING n >= 2").contains("列 n"));
+}
+
+#[test]
+fn group_by_errors_and_distinct() {
+    let (_f, mut db) = setup();
+    assert!(err(&mut db, "SELECT name, COUNT(*) FROM emp GROUP BY dept_id").contains("GROUP BY"));
+    assert_eq!(one(&mut db, "SELECT COUNT(DISTINCT dept_id) FROM emp"), int(2));
+    assert_eq!(
+        one(&mut db, "SELECT GROUP_CONCAT(name SEPARATOR '/') FROM emp WHERE dept_id = 10"),
+        text("山田/佐藤")
+    );
+    assert_eq!(rows(&mut db, "SELECT DISTINCT dept_id FROM emp").len(), 3);
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM emp WHERE id > 100"), int(0));
+    assert_eq!(rows(&mut db, "SELECT dept_id, COUNT(*) FROM emp WHERE id > 100 GROUP BY dept_id").len(), 0);
+}
+
+#[test]
+fn functions() {
+    let (_f, mut db) = setup();
+    let cases: &[(&str, Value)] = &[
+        ("CASE WHEN 400 >= 400 THEN '高' ELSE '低' END", text("高")),
+        ("CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END", text("b")),
+        ("CAST('42' AS INT)", int(42)),
+        ("CAST(3.7 AS SIGNED)", int(4)),
+        ("CAST(12 AS CHAR)", text("12")),
+        ("SUBSTRING('こんにちは', 2, 3)", text("んにち")),
+        ("SUBSTR('abcdef', -2)", text("ef")),
+        ("LEFT('あいう', 2)", text("あい")),
+        ("RIGHT('あいう', 1)", text("う")),
+        ("LPAD('7', 3, '0')", text("007")),
+        ("CONCAT_WS('-', 'a', NULL, 'b')", text("a-b")),
+        ("IF(1 > 2, 'x', 'y')", text("y")),
+        ("NULLIF(1, 1)", Value::Null),
+        ("COALESCE(NULL, 3)", int(3)),
+        ("ROUND(2.567, 2)", Value::Real(2.57)),
+        ("FLOOR(-1.5)", int(-2)),
+        ("GREATEST(3, 9, 2)", int(9)),
+        ("INSTR('abcabc', 'ca')", int(3)),
+        ("LOCATE('c', 'abcabc', 4)", int(6)),
+        ("REPLACE('aXbX', 'X', '-')", text("a-b-")),
+        ("TRIM('  x  ')", text("x")),
+        ("LENGTH('日本語')", int(3)),
+        ("OCTET_LENGTH('日本語')", int(9)),
+        ("UPPER('abc') || LOWER('DEF')", text("ABCdef")),
+        ("MOD(7, 3)", int(1)),
+        ("ABS(-5)", int(5)),
+        ("1 IN (1, NULL)", Value::Bool(true)),
+        ("2 IN (1, NULL)", Value::Null),
+    ];
+    for (e, want) in cases {
+        assert_eq!(&one(&mut db, &format!("SELECT {e}")), want, "{e}");
+    }
+    assert_eq!(one(&mut db, "SELECT 1 FROM DUAL"), int(1));
+}
+
+#[test]
+fn subqueries() {
+    let (_f, mut db) = setup();
+    assert_eq!(col(&mut db, "SELECT name FROM emp WHERE salary = (SELECT MAX(salary) FROM emp)"), vec!["山田"]);
+    assert_eq!(
+        one(&mut db, "SELECT COUNT(*) FROM emp WHERE dept_id IN (SELECT id FROM dept WHERE name = '開発')"),
+        int(2)
+    );
+    // NOT IN の中に NULL があると何も当たらない（SQL の決まり）
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM dept WHERE id NOT IN (SELECT dept_id FROM emp)"), int(0));
+    // 外側の列を参照するサブクエリ
+    assert_eq!(
+        col(&mut db, "SELECT name FROM dept d WHERE NOT EXISTS (SELECT 1 FROM emp e WHERE e.dept_id = d.id)"),
+        vec!["総務"]
+    );
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT e.name FROM emp e
+             WHERE e.salary > (SELECT AVG(salary) FROM emp x WHERE x.dept_id = e.dept_id) ORDER BY e.id"
+        ),
+        vec!["山田", "高橋"]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT d.name, (SELECT COUNT(*) FROM emp e WHERE e.dept_id = d.id) FROM dept d ORDER BY d.id")
+            .into_iter()
+            .map(|r| r[1].clone())
+            .collect::<Vec<_>>(),
+        vec![int(2), int(2), int(0)]
+    );
+    // FROM のサブクエリ
+    assert_eq!(
+        one(&mut db, "SELECT MAX(t) FROM (SELECT dept_id, SUM(salary) AS t FROM emp GROUP BY dept_id) AS s"),
+        int(900)
+    );
+    assert!(err(&mut db, "SELECT (SELECT id FROM emp)").contains("2 行以上"));
+}
+
+#[test]
+fn subqueries_in_update_delete_insert() {
+    let (_f, mut db) = setup();
+    db.execute("UPDATE emp SET salary = salary + (SELECT COUNT(*) FROM dept WHERE dept.id = emp.dept_id)")
+        .unwrap();
+    assert_eq!(one(&mut db, "SELECT SUM(salary) FROM emp"), int(1750 + 4));
+    db.execute("INSERT INTO dept VALUES ((SELECT MAX(id) FROM dept) + 10, '新規')").unwrap();
+    assert_eq!(one(&mut db, "SELECT name FROM dept WHERE id = 40"), text("新規"));
+    assert_eq!(
+        db.execute("DELETE FROM dept WHERE NOT EXISTS (SELECT 1 FROM emp WHERE emp.dept_id = dept.id)")
+            .unwrap(),
+        vec![Output::Affected(2)]
+    );
+    assert_eq!(col(&mut db, "SELECT name FROM dept ORDER BY id"), vec!["営業", "開発"]);
+}
+
+#[test]
+fn set_operations() {
+    let (_f, mut db) = setup();
+    assert_eq!(rows(&mut db, "SELECT dept_id FROM emp UNION SELECT id FROM dept").len(), 4);
+    assert_eq!(rows(&mut db, "SELECT dept_id FROM emp UNION ALL SELECT id FROM dept").len(), 8);
+    assert_eq!(rows(&mut db, "SELECT dept_id FROM emp INTERSECT SELECT id FROM dept").len(), 2);
+    assert_eq!(col(&mut db, "SELECT id FROM dept EXCEPT SELECT dept_id FROM emp"), vec!["30"]);
+    assert_eq!(
+        col(&mut db, "SELECT id FROM dept UNION SELECT 99 ORDER BY 1 DESC LIMIT 2"),
+        vec!["99", "30"]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT dept_id FROM emp INTERSECT ALL SELECT 10 UNION ALL SELECT 10").len(),
+        2
+    );
+    assert!(err(&mut db, "SELECT id, name FROM dept UNION SELECT id FROM emp").contains("列の数"));
+}
+
+#[test]
+fn with_and_recursive() {
+    let (_f, mut db) = setup();
+    assert_eq!(
+        one(&mut db, "WITH big AS (SELECT * FROM emp WHERE salary >= 400) SELECT COUNT(*) FROM big"),
+        int(2)
+    );
+    assert_eq!(
+        one(&mut db, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 10) SELECT SUM(x) FROM n"),
+        int(55)
+    );
+    // 部下をたどる
+    assert_eq!(
+        col(
+            &mut db,
+            "WITH RECURSIVE sub(id) AS (
+               SELECT id FROM emp WHERE id = 1
+               UNION SELECT e.id FROM emp e JOIN sub s ON e.boss_id = s.id)
+             SELECT e.name FROM sub JOIN emp e ON e.id = sub.id ORDER BY e.id"
+        ),
+        vec!["山田", "佐藤", "鈴木", "高橋"]
+    );
+    // サブクエリから WITH の表を使う
+    assert_eq!(
+        one(
+            &mut db,
+            "WITH d10 AS (SELECT id FROM emp WHERE dept_id = 10)
+             SELECT COUNT(*) FROM emp WHERE id IN (SELECT id FROM d10)"
+        ),
+        int(2)
+    );
+}
+
+#[test]
+fn history_in_joins() {
+    let (_f, mut db) = setup();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let t = one(&mut db, "SELECT NOW()").to_string();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    db.execute("UPDATE dept SET name = '営業部' WHERE id = 10").unwrap();
+    let q = |when: &str| {
+        format!("SELECT d.name FROM emp e JOIN dept {when} d ON e.dept_id = d.id WHERE e.id = 1")
+    };
+    assert_eq!(one(&mut db, &q("")), text("営業部"));
+    assert_eq!(one(&mut db, &q(&format!("AS OF '{t}'"))), text("営業"));
+    assert_eq!(
+        one(&mut db, "SELECT COUNT(*) FROM dept ALL VERSIONS d WHERE d._until IS NOT NULL"),
+        int(1)
+    );
+}
+
+#[test]
+fn decorrelated_matches_row_by_row() {
+    let (_f, mut db) = setup();
+    // LIMIT を付けると準結合に直さず行ごとに実行する。結果は同じはず
+    for (q, lim) in [
+        ("SELECT name FROM dept d WHERE EXISTS (SELECT 1 FROM emp e WHERE e.dept_id = d.id{L}) ORDER BY id", ""),
+        ("SELECT d.id, (SELECT COUNT(*) FROM emp e WHERE e.dept_id = d.id{L}) FROM dept d ORDER BY 1", ""),
+        ("SELECT d.id, (SELECT SUM(salary) FROM emp e WHERE e.dept_id = d.id AND e.salary > 300{L}) FROM dept d ORDER BY 1", ""),
+        ("SELECT e.id FROM emp e WHERE e.salary >= (SELECT MAX(x.salary) FROM emp x WHERE x.dept_id = e.dept_id{L}) ORDER BY 1", ""),
+        ("SELECT e.id FROM emp e WHERE e.id IN (SELECT b.boss_id FROM emp b WHERE b.dept_id = e.dept_id{L}) ORDER BY 1", ""),
+    ] {
+        let _ = lim;
+        let fast = rows(&mut db, &q.replace("{L}", ""));
+        let slow = rows(&mut db, &q.replace("{L}", " LIMIT 1000000"));
+        assert_eq!(fast, slow, "{q}");
+        let plan = col(&mut db, &format!("EXPLAIN {}", q.replace("{L}", ""))).join(" / ");
+        assert!(plan.contains("準結合"), "{plan}");
+    }
+}

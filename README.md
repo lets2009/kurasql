@@ -13,37 +13,63 @@ cargo build --release
 
 対話画面で `help` と打つと使える SQL が出る。終了は `exit`。
 
-## いま使えるもの（段階 1〜4 と履歴）
+## SQL の対応状況
 
-**基本**
-- `CREATE TABLE`（`IF NOT EXISTS`、`PRIMARY KEY`、`NOT NULL`、`VARCHAR(50)` などの書き方も可）・`DROP TABLE`
-- `INSERT`（複数行・`INSERT ... SELECT`）・`SELECT`・`UPDATE`・`DELETE`・`SHOW TABLES`・`DESCRIBE`
-- `WHERE`（`AND OR NOT`、`= <> < <= > >=`、`IS NULL`、`LIKE`、`IN`、`BETWEEN`）
-- `ORDER BY`（列・別名・位置、`DESC`）、`LIMIT n OFFSET m`
-- 集計 `COUNT SUM AVG MIN MAX`（GROUP BY はまだ）、関数 `UPPER LOWER LENGTH ABS ROUND COALESCE CONCAT NOW`
-- 型は `INT` `REAL` `TEXT` `BOOL`。型は厳密（INT の列に文字列は入らない）
-- テーブル名・列名に日本語が使える。結果の表は全角の幅を考えてそろえる。エラーは日本語
+方針：**MySQL 8 の SQL をおおむね全部使えるようにする**。この表で、済んだもの・まだのものを管理する。
 
-**インデックス（B+木）**
-- 主キーには自動で付く（名前は `PRIMARY`）
-- `CREATE [UNIQUE] INDEX 名前 ON t (列)`・`DROP INDEX 名前`
-- `WHERE 列 = 値`、`列 > 値`、`BETWEEN` などで自動的に使う。`EXPLAIN SELECT ...` で確かめられる
+### 済み
 
-**履歴（hakodb の独自機能）**
+| 分類 | 内容 |
+|---|---|
+| 表の定義 | `CREATE TABLE`（`IF NOT EXISTS`・`PRIMARY KEY`・`NOT NULL`・`VARCHAR(50)` などの長さ）、`DROP TABLE [IF EXISTS]`、`SHOW TABLES`、`DESCRIBE` |
+| インデックス | `CREATE [UNIQUE] INDEX`、`DROP INDEX`、主キーは自動。`EXPLAIN` |
+| 追加・更新・削除 | `INSERT ... VALUES`（複数行）、`INSERT ... SELECT`、`UPDATE`、`DELETE`（どれもサブクエリ可） |
+| SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
+| 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合 |
+| 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`、`COUNT(DISTINCT ...)` |
+| サブクエリ | `(SELECT ...)`、`IN (SELECT ...)`、`EXISTS`、`FROM (SELECT ...) AS x`、外側の列を参照するもの（相関サブクエリ） |
+| 集合 | `UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（`MINUS`） |
+| WITH | `WITH`、`WITH RECURSIVE` |
+| 式 | `AND OR NOT`、比較、`IS [NOT] NULL`、`[NOT] LIKE`、`[NOT] IN`、`[NOT] BETWEEN`、`CASE`、`+ - * / %`、`\|\|` |
+| 関数 | 文字：`CONCAT CONCAT_WS SUBSTRING LEFT RIGHT LPAD RPAD TRIM LTRIM RTRIM REPLACE INSTR LOCATE REPEAT REVERSE UPPER LOWER LENGTH CHAR_LENGTH OCTET_LENGTH`<br>数：`ABS SIGN ROUND TRUNCATE FLOOR CEIL MOD POW SQRT EXP LN LOG10 LOG2 PI GREATEST LEAST`<br>その他：`CAST IF IFNULL NULLIF COALESCE NOW` |
+| トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK` |
+| hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
+
+### まだ（この順で入れる予定）
+
+| 分類 | 内容 |
+|---|---|
+| 型 | `DATE` `DATETIME` `TIMESTAMP` `TIME` `DECIMAL`（正確な小数） `BLOB` `JSON` `ENUM`、日付の関数（`DATE_FORMAT` `DATE_ADD` `DATEDIFF` など） |
+| 表の定義 | `ALTER TABLE`（列の追加・削除・変更、名前の変更）、`DEFAULT`、`AUTO_INCREMENT`、`UNIQUE`・`CHECK`・`FOREIGN KEY` 制約、複数列の主キー・インデックス、`TRUNCATE`、`RENAME TABLE` |
+| 追加・更新 | `INSERT ... ON DUPLICATE KEY UPDATE`、`REPLACE`、`INSERT IGNORE`、`UPDATE`・`DELETE` の `ORDER BY`・`LIMIT`・複数表 |
+| 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
+| その他 | ビュー（`CREATE VIEW`）、`SAVEPOINT`、`SHOW CREATE TABLE`・`SHOW COLUMNS` など、`INFORMATION_SCHEMA` |
+| 接続 | MySQL の通信方式（`mysql` コマンド・PHP・Laravel から接続）、同時接続、ユーザーと権限 |
+| 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
+
+### MySQL と違うところ（わざと）
+
+- 型が厳密（INT の列に `'abc'` は入らない。MySQL は 0 にして警告）
+- `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
+- 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割るとエラー（MySQL は NULL）
+- `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ）
+- `USING`・`NATURAL` で重なった列は左の表の値を使う（`RIGHT`・`FULL` では右の値にならない）
+
+## 履歴の使い方（hakodb 独自）
+
 - 書き換え・削除した行は消えずに「版」として残る
-- `SELECT * FROM t AS OF '2026-12-01 10:00'` … その時点の内容（`FOR SYSTEM_TIME AS OF` も可）
+- `SELECT * FROM t AS OF '2026-12-01 10:00'` … その時点の内容（`FOR SYSTEM_TIME AS OF` も可）。結合する表ごとに指定できる
 - `SELECT * FROM t ALL VERSIONS WHERE id = 1` … すべての版。`_since`（有効になった時刻）・`_until`（終わった時刻、今の版は NULL）が付く
 - `INSERT INTO t SELECT * FROM t AS OF '...' WHERE id = 1` … 消した行を戻す
 - `PURGE HISTORY t [BEFORE '2026-11-01']` … 古い履歴を消す
 - 同じトランザクションの中での途中の値は残さない。値が変わらない UPDATE は版を作らない
-- 時刻はこのマシンの現地時間で読み書きする（`Z` や `+09:00` も書ける）
 
-**トランザクション**
-- `BEGIN`（`START TRANSACTION`）・`COMMIT`・`ROLLBACK`。対話画面ではプロンプトが `hakodb*>` になる
-- `BEGIN` の外では 1 文ごとに確定する
-- トランザクションの途中で 1 文が失敗したら、その文だけ取り消す（MySQL と同じ）
-- 確定は WAL（`<データファイル>-wal`）を通す。確定の途中で落ちても、次に開いたときに直る
-- 開いている間はファイルをロックする（ほかのプログラムからは開けない）
+## 速さの工夫
+
+- 主キー・インデックスのある列の `=`・範囲の条件はインデックスで探す
+- 結合は等号の条件があればハッシュ結合。1 つの表だけに関わる条件は結合の前に当てる
+- 外側の列を参照するサブクエリ（`EXISTS`・`IN`・集計）は、`内側 = 外側` の形なら準結合に直して 1 回で済ませる（10 万行で 36 秒 → 0.03 秒）
+- 確定は WAL を通す。大量に入れるときは `BEGIN`〜`COMMIT` で囲むと速い
 
 ## 中身の構成
 
@@ -51,7 +77,9 @@ cargo build --release
 |---|---|
 | `src/lexer.rs` | SQL をトークンに分ける |
 | `src/parser.rs` / `src/ast.rs` | トークンから構文木を作る（再帰下降） |
-| `src/executor.rs` / `src/eval.rs` | 構文木を実行する・検索の計画を立てる・式を計算する |
+| `src/executor.rs` | 表の定義・追加・更新・削除、インデックスを使う計画 |
+| `src/query.rs` | SELECT（結合・集計・サブクエリ・UNION・WITH） |
+| `src/eval.rs` | 式と関数の計算、列の見つけ方 |
 | `src/btree.rs` | B+木インデックス |
 | `src/catalog.rs` | テーブル・インデックスの定義をファイルに保存する |
 | `src/heap.rs` | 行をページ（スロット方式）に入れる |
@@ -68,15 +96,13 @@ cargo build --release
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
 - 接続は 1 つだけ（同時に複数から使う仕組みは段階 5）
-- JOIN・GROUP BY・サブクエリはまだ
 
 ## これからの段階
 
 | 段階 | 中身 |
 |---|---|
-| 5 | MySQL の通信方式（`mysql` コマンドや PHP・Laravel から接続）と同時接続 |
-| 6 | JOIN・GROUP BY・サブクエリ |
-| 7 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
+| 次 | 上の「まだ」の表を順に。並行して MySQL の通信方式 |
+| その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）
 

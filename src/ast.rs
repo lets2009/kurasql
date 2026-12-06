@@ -18,7 +18,7 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         source: InsertSource,
     },
-    Select(Select),
+    Select(Box<Select>),
     Update {
         table: String,
         assignments: Vec<(String, Expr)>,
@@ -77,12 +77,62 @@ pub struct ColumnDef {
     pub not_null: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    /// FROM a, b / CROSS JOIN（最初の表もこれ）
+    Cross,
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+#[derive(Debug, Clone)]
+pub enum Source {
+    Table { name: String, version: VersionSpec },
+    Subquery(Box<Select>),
+}
+
+#[derive(Debug, Clone)]
+pub struct FromItem {
+    pub source: Source,
+    pub alias: Option<String>,
+    pub join: JoinKind,
+    pub on: Option<Expr>,
+    /// JOIN ... USING (列, ...)
+    pub using: Vec<String>,
+    /// NATURAL JOIN
+    pub natural: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// WITH 名前 (列, ...) AS (SELECT ...)
+#[derive(Debug, Clone)]
+pub struct Cte {
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    pub query: Box<Select>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Select {
+    pub with: Vec<Cte>,
+    pub recursive: bool,
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
-    pub from: Option<String>,
-    pub version: VersionSpec,
+    /// 空なら FROM なし
+    pub from: Vec<FromItem>,
     pub where_: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+    /// UNION などで続く SELECT（ORDER BY・LIMIT は全体にかかる）
+    pub compound: Vec<(SetOp, bool, Box<Select>)>,
     /// (式, 降順か)
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
@@ -92,6 +142,8 @@ pub struct Select {
 #[derive(Debug, Clone)]
 pub enum SelectItem {
     Wildcard,
+    /// t.*
+    TableWildcard(String),
     Expr { expr: Expr, alias: Option<String> },
 }
 
@@ -144,7 +196,10 @@ impl fmt::Display for BinaryOp {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Literal(Value),
-    Column(String),
+    Column {
+        table: Option<String>,
+        name: String,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -163,16 +218,42 @@ pub enum Expr {
         pattern: Box<Expr>,
         negated: bool,
     },
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        else_: Option<Box<Expr>>,
+    },
     Function {
         name: String,
         args: Vec<Expr>,
         star: bool,
+        distinct: bool,
     },
+    /// (SELECT ...) … 値 1 つ
+    Subquery(Box<Select>),
+    InSubquery {
+        expr: Box<Expr>,
+        query: Box<Select>,
+        negated: bool,
+    },
+    Exists(Box<Select>),
 }
 
-pub const AGGREGATES: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX"];
+pub const AGGREGATES: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT"];
 
 impl Expr {
+    pub fn col(name: &str) -> Expr {
+        Expr::Column {
+            table: None,
+            name: name.into(),
+        }
+    }
+
     pub fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
         Expr::Binary {
             op,
@@ -188,29 +269,151 @@ impl Expr {
         }
     }
 
+    /// 直接の子の式（サブクエリの中には入らない）
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists(_) => vec![],
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::InSubquery { expr, .. } => {
+                vec![expr]
+            }
+            Expr::Binary { left, right, .. } => vec![left, right],
+            Expr::Like { expr, pattern, .. } => vec![expr, pattern],
+            Expr::InList { expr, list, .. } => {
+                let mut v: Vec<&Expr> = vec![expr];
+                v.extend(list.iter());
+                v
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                let mut v: Vec<&Expr> = Vec::new();
+                if let Some(o) = operand {
+                    v.push(o);
+                }
+                for (a, b) in whens {
+                    v.push(a);
+                    v.push(b);
+                }
+                if let Some(e) = else_ {
+                    v.push(e);
+                }
+                v
+            }
+            Expr::Function { args, .. } => args.iter().collect(),
+        }
+    }
+
+    /// 直接の子の式（書き換え用）
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists(_) => vec![],
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::InSubquery { expr, .. } => {
+                vec![expr]
+            }
+            Expr::Binary { left, right, .. } => vec![left, right],
+            Expr::Like { expr, pattern, .. } => vec![expr, pattern],
+            Expr::InList { expr, list, .. } => {
+                let mut v: Vec<&mut Expr> = vec![expr];
+                v.extend(list.iter_mut());
+                v
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                let mut v: Vec<&mut Expr> = Vec::new();
+                if let Some(o) = operand {
+                    v.push(o);
+                }
+                for (a, b) in whens {
+                    v.push(a);
+                    v.push(b);
+                }
+                if let Some(e) = else_ {
+                    v.push(e);
+                }
+                v
+            }
+            Expr::Function { args, .. } => args.iter_mut().collect(),
+        }
+    }
+
     /// 列を参照しているか（name が None なら、どれか 1 つでも）
     pub fn refers(&self, name: Option<&str>) -> bool {
-        match self {
-            Expr::Literal(_) => false,
-            Expr::Column(c) => name.is_none_or(|n| c.eq_ignore_ascii_case(n)),
-            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => expr.refers(name),
-            Expr::Binary { left, right, .. } => left.refers(name) || right.refers(name),
-            Expr::Like { expr, pattern, .. } => expr.refers(name) || pattern.refers(name),
-            Expr::Function { args, .. } => args.iter().any(|a| a.refers(name)),
+        if let Expr::Column { name: c, .. } = self {
+            return name.is_none_or(|n| c.eq_ignore_ascii_case(n));
         }
+        self.children().into_iter().any(|e| e.refers(name))
+    }
+
+    /// サブクエリを含むか
+    pub fn has_subquery(&self) -> bool {
+        matches!(
+            self,
+            Expr::Subquery(_) | Expr::Exists(_) | Expr::InSubquery { .. }
+        ) || self.children().into_iter().any(|e| e.has_subquery())
     }
 
     /// 集計関数（COUNT など）を含むか
     pub fn has_aggregate(&self) -> bool {
-        match self {
-            Expr::Literal(_) | Expr::Column(_) => false,
-            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => expr.has_aggregate(),
-            Expr::Binary { left, right, .. } => left.has_aggregate() || right.has_aggregate(),
-            Expr::Like { expr, pattern, .. } => expr.has_aggregate() || pattern.has_aggregate(),
-            Expr::Function { name, args, .. } => {
-                AGGREGATES.contains(&name.as_str()) || args.iter().any(|a| a.has_aggregate())
+        if let Expr::Function { name, .. } = self
+            && AGGREGATES.contains(&name.as_str())
+        {
+            return true;
+        }
+        self.children().into_iter().any(|e| e.has_aggregate())
+    }
+}
+
+impl Select {
+    /// この SELECT の中の式（FROM の副問い合わせや UNION の先は含まない）
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        let mut v: Vec<&mut Expr> = Vec::new();
+        for it in &mut self.items {
+            if let SelectItem::Expr { expr, .. } = it {
+                v.push(expr);
             }
         }
+        for f in &mut self.from {
+            if let Some(on) = &mut f.on {
+                v.push(on);
+            }
+        }
+        if let Some(w) = &mut self.where_ {
+            v.push(w);
+        }
+        v.extend(self.group_by.iter_mut());
+        if let Some(h) = &mut self.having {
+            v.push(h);
+        }
+        v.extend(self.order_by.iter_mut().map(|(e, _)| e));
+        v
+    }
+
+    pub fn exprs(&self) -> Vec<&Expr> {
+        let mut v: Vec<&Expr> = Vec::new();
+        for it in &self.items {
+            if let SelectItem::Expr { expr, .. } = it {
+                v.push(expr);
+            }
+        }
+        for f in &self.from {
+            if let Some(on) = &f.on {
+                v.push(on);
+            }
+        }
+        if let Some(w) = &self.where_ {
+            v.push(w);
+        }
+        v.extend(self.group_by.iter());
+        if let Some(h) = &self.having {
+            v.push(h);
+        }
+        v.extend(self.order_by.iter().map(|(e, _)| e));
+        v
     }
 }
 
@@ -223,34 +426,66 @@ impl fmt::Display for Expr {
                 _ => e.to_string(),
             }
         }
+        let not = |n: &bool| if *n { "NOT " } else { "" };
         match self {
             Expr::Literal(v) => f.write_str(&v.to_sql()),
-            Expr::Column(c) => f.write_str(c),
+            Expr::Column { table: Some(t), name } => write!(f, "{t}.{name}"),
+            Expr::Column { table: None, name } => f.write_str(name),
             Expr::Unary { op: UnaryOp::Neg, expr } => write!(f, "-{}", sub(expr)),
             Expr::Unary { op: UnaryOp::Not, expr } => write!(f, "NOT {}", sub(expr)),
             Expr::Binary { op, left, right } => write!(f, "{} {op} {}", sub(left), sub(right)),
-            Expr::IsNull { expr, negated } => {
-                write!(f, "{} IS {}NULL", sub(expr), if *negated { "NOT " } else { "" })
-            }
+            Expr::IsNull { expr, negated } => write!(f, "{} IS {}NULL", sub(expr), not(negated)),
             Expr::Like {
                 expr,
                 pattern,
                 negated,
-            } => write!(
-                f,
-                "{} {}LIKE {}",
-                sub(expr),
-                if *negated { "NOT " } else { "" },
-                sub(pattern)
-            ),
-            Expr::Function { name, args, star } => {
+            } => write!(f, "{} {}LIKE {}", sub(expr), not(negated), sub(pattern)),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let l: Vec<String> = list.iter().map(|e| e.to_string()).collect();
+                write!(f, "{} {}IN ({})", sub(expr), not(negated), l.join(", "))
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                f.write_str("CASE")?;
+                if let Some(o) = operand {
+                    write!(f, " {o}")?;
+                }
+                for (a, b) in whens {
+                    write!(f, " WHEN {a} THEN {b}")?;
+                }
+                if let Some(e) = else_ {
+                    write!(f, " ELSE {e}")?;
+                }
+                f.write_str(" END")
+            }
+            Expr::Function {
+                name,
+                args,
+                star,
+                distinct,
+            } => {
                 if *star {
                     write!(f, "{name}(*)")
+                } else if name == "CAST" && args.len() == 2 {
+                    write!(f, "CAST({} AS {})", args[0], args[1].to_string().trim_matches('\''))
                 } else {
                     let a: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-                    write!(f, "{name}({})", a.join(", "))
+                    let d = if *distinct { "DISTINCT " } else { "" };
+                    write!(f, "{name}({d}{})", a.join(", "))
                 }
             }
+            Expr::Subquery(_) => f.write_str("(SELECT ...)"),
+            Expr::InSubquery { expr, negated, .. } => {
+                write!(f, "{} {}IN (SELECT ...)", sub(expr), not(negated))
+            }
+            Expr::Exists(_) => f.write_str("EXISTS (SELECT ...)"),
         }
     }
 }

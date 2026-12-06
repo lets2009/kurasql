@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod error;
 mod eval;
 mod executor;
+mod query;
 pub mod format;
 pub mod heap;
 pub mod lexer;
@@ -47,6 +48,10 @@ pub struct Database {
     in_txn: bool,
     /// このトランザクションで書き込む時刻（履歴用）
     txn_ts: Option<i64>,
+    /// 実行中の WITH の表
+    ctes: Vec<query::CteData>,
+    /// EXPLAIN のときだけ、検索の計画のメモを集める
+    notes: Option<Vec<String>>,
 }
 
 impl Database {
@@ -59,6 +64,8 @@ impl Database {
             catalog,
             in_txn: false,
             txn_ts: None,
+            ctes: Vec::new(),
+            notes: None,
         })
     }
 

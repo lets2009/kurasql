@@ -8,7 +8,9 @@ use crate::value::{DataType, Value};
 const RESERVED: &[&str] = &[
     "FROM", "WHERE", "ORDER", "BY", "LIMIT", "OFFSET", "AS", "AND", "OR", "NOT", "ASC", "DESC",
     "GROUP", "HAVING", "ON", "JOIN", "LIKE", "IS", "NULL", "IN", "BETWEEN", "SET", "VALUES",
-    "ALL", "FOR", "BEFORE",
+    "ALL", "FOR", "BEFORE", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
+    "USING", "UNION", "INTERSECT", "EXCEPT", "MINUS", "DISTINCT", "CASE", "WHEN", "THEN", "ELSE",
+    "END", "WITH", "SELECT",
 ];
 
 /// SQL（; 区切りで複数可）を解析する
@@ -157,8 +159,8 @@ impl Parser {
             self.expect_kw("INTO")?;
             return self.insert();
         }
-        if self.is_kw("SELECT") {
-            return Ok(Statement::Select(self.select()?));
+        if self.at_query() || (self.peek() == &Token::LParen && matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("SELECT") || s.eq_ignore_ascii_case("WITH"))) {
+            return Ok(Statement::Select(Box::new(self.select()?)));
         }
         if self.eat_kw("UPDATE") {
             return self.update();
@@ -335,7 +337,7 @@ impl Parser {
         } else {
             None
         };
-        if self.is_kw("SELECT") {
+        if self.at_query() || self.peek() == &Token::LParen && self.columns_then_select() {
             return Ok(Statement::Insert {
                 table,
                 columns,
@@ -368,105 +370,306 @@ impl Parser {
         })
     }
 
+    fn at_query(&self) -> bool {
+        self.is_kw("SELECT") || self.is_kw("WITH")
+    }
+
+    /// SELECT 文全体（WITH・UNION・ORDER BY・LIMIT を含む）
     fn select(&mut self) -> Result<Select> {
-        self.expect_kw("SELECT")?;
-        let mut items = Vec::new();
-        loop {
-            if self.eat(&Token::Star) {
-                items.push(SelectItem::Wildcard);
-            } else {
-                let expr = self.expr()?;
-                let alias = if self.eat_kw("AS") {
-                    match self.peek().clone() {
-                        Token::Str(s) => {
-                            self.advance();
-                            Some(s)
-                        }
-                        _ => Some(self.ident()?),
-                    }
-                } else if self.at_plain_name() {
-                    Some(self.ident()?)
+        let mut with = Vec::new();
+        let mut recursive = false;
+        if self.eat_kw("WITH") {
+            recursive = self.eat_kw("RECURSIVE");
+            loop {
+                let name = self.ident()?;
+                let columns = if self.eat(&Token::LParen) {
+                    let cs = self.ident_list()?;
+                    self.expect(&Token::RParen)?;
+                    Some(cs)
                 } else {
                     None
                 };
+                self.expect_kw("AS")?;
+                self.expect(&Token::LParen)?;
+                let query = Box::new(self.select()?);
+                self.expect(&Token::RParen)?;
+                with.push(Cte {
+                    name,
+                    columns,
+                    query,
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let mut first = self.select_core()?;
+        loop {
+            let op = if self.eat_kw("UNION") {
+                SetOp::Union
+            } else if self.eat_kw("INTERSECT") {
+                SetOp::Intersect
+            } else if self.eat_kw("EXCEPT") || self.eat_kw("MINUS") {
+                SetOp::Except
+            } else {
+                break;
+            };
+            let all = self.eat_kw("ALL");
+            if !all {
+                self.eat_kw("DISTINCT");
+            }
+            let core = self.select_core()?;
+            first.compound.push((op, all, Box::new(core)));
+        }
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            first.order_by = self.order_list()?;
+        }
+        if self.eat_kw("LIMIT") {
+            let a = self.uint()?;
+            if self.eat(&Token::Comma) {
+                // LIMIT 飛ばす数, 件数
+                first.offset = a;
+                first.limit = Some(self.uint()?);
+            } else {
+                first.limit = Some(a);
+                if self.eat_kw("OFFSET") {
+                    first.offset = self.uint()?;
+                }
+            }
+        }
+        first.with = with;
+        first.recursive = recursive;
+        Ok(first)
+    }
+
+    fn order_list(&mut self) -> Result<Vec<(Expr, bool)>> {
+        let mut v = Vec::new();
+        loop {
+            let e = self.expr()?;
+            let desc = if self.eat_kw("DESC") {
+                true
+            } else {
+                self.eat_kw("ASC");
+                false
+            };
+            v.push((e, desc));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn ident_list(&mut self) -> Result<Vec<String>> {
+        let mut v = Vec::new();
+        loop {
+            v.push(self.ident()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    /// SELECT ... FROM ... WHERE ... GROUP BY ... HAVING ...（かっこで囲んだ SELECT も可）
+    fn select_core(&mut self) -> Result<Select> {
+        if self.peek() == &Token::LParen {
+            self.advance();
+            let s = self.select()?;
+            self.expect(&Token::RParen)?;
+            return Ok(s);
+        }
+        self.expect_kw("SELECT")?;
+        let distinct = if self.eat_kw("DISTINCT") {
+            true
+        } else {
+            self.eat_kw("ALL");
+            false
+        };
+        let mut items = Vec::new();
+        loop {
+            let qualified_star = matches!(self.peek(), Token::Ident(_) | Token::QIdent(_))
+                && self.peek_at(1) == &Token::Dot
+                && self.peek_at(2) == &Token::Star;
+            if self.eat(&Token::Star) {
+                items.push(SelectItem::Wildcard);
+            } else if qualified_star {
+                let t = self.ident()?;
+                self.advance();
+                self.advance();
+                items.push(SelectItem::TableWildcard(t));
+            } else {
+                let expr = self.expr()?;
+                let alias = self.opt_alias()?;
                 items.push(SelectItem::Expr { expr, alias });
             }
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
-        let mut version = VersionSpec::Current;
-        let from = if self.eat_kw("FROM") {
-            let t = self.ident()?;
-            // 履歴：AS OF 時刻 / ALL VERSIONS / FOR SYSTEM_TIME ...
-            if self.is_kw("AS") && self.is_kw_at(1, "OF") {
-                self.advance();
-                self.advance();
-                version = VersionSpec::AsOf(self.add_expr()?);
-            } else if self.is_kw("ALL") && self.is_kw_at(1, "VERSIONS") {
-                self.advance();
-                self.advance();
-                version = VersionSpec::All;
-            } else if self.eat_kw("FOR") {
-                self.expect_kw("SYSTEM_TIME")?;
-                if self.eat_kw("ALL") {
-                    version = VersionSpec::All;
-                } else {
-                    self.expect_kw("AS")?;
-                    self.expect_kw("OF")?;
-                    version = VersionSpec::AsOf(self.add_expr()?);
-                }
+        let mut from = Vec::new();
+        if self.eat_kw("FROM") {
+            if self.eat_kw("DUAL") {
+                // FROM DUAL は FROM なしと同じ
+            } else {
+                from = self.parse_from_list()?;
             }
-            // テーブルの別名は受け取って捨てる（テーブル 1 つだけなので）
-            if self.eat_kw("AS") || self.at_plain_name() {
-                self.ident()?;
-            }
-            Some(t)
-        } else {
-            None
-        };
+        }
         let where_ = self.opt_where()?;
-        let mut order_by = Vec::new();
-        if self.eat_kw("ORDER") {
+        let mut group_by = Vec::new();
+        if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                let e = self.expr()?;
-                let desc = if self.eat_kw("DESC") {
-                    true
-                } else {
-                    self.eat_kw("ASC");
-                    false
-                };
-                order_by.push((e, desc));
+                group_by.push(self.expr()?);
                 if !self.eat(&Token::Comma) {
                     break;
                 }
             }
         }
-        let mut limit = None;
-        let mut offset = 0;
-        if self.eat_kw("LIMIT") {
-            let a = self.uint()?;
-            if self.eat(&Token::Comma) {
-                // LIMIT 飛ばす数, 件数
-                offset = a;
-                limit = Some(self.uint()?);
-            } else {
-                limit = Some(a);
-                if self.eat_kw("OFFSET") {
-                    offset = self.uint()?;
-                }
-            }
-        }
+        let having = if self.eat_kw("HAVING") { Some(self.expr()?) } else { None };
         Ok(Select {
+            with: Vec::new(),
+            recursive: false,
+            distinct,
             items,
             from,
-            version,
             where_,
-            order_by,
-            limit,
-            offset,
+            group_by,
+            having,
+            compound: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
         })
+    }
+
+    fn opt_alias(&mut self) -> Result<Option<String>> {
+        if self.eat_kw("AS") {
+            return match self.peek().clone() {
+                Token::Str(s) => {
+                    self.advance();
+                    Ok(Some(s))
+                }
+                _ => Ok(Some(self.ident()?)),
+            };
+        }
+        if let Token::Str(s) = self.peek().clone() {
+            self.advance();
+            return Ok(Some(s));
+        }
+        if self.at_plain_name() {
+            return Ok(Some(self.ident()?));
+        }
+        Ok(None)
+    }
+
+    fn parse_from_list(&mut self) -> Result<Vec<FromItem>> {
+        let mut items = vec![self.parse_from_source(JoinKind::Cross)?];
+        loop {
+            if self.eat(&Token::Comma) {
+                items.push(self.parse_from_source(JoinKind::Cross)?);
+                continue;
+            }
+            let natural = self.eat_kw("NATURAL");
+            let kind = if self.eat_kw("JOIN") {
+                JoinKind::Inner
+            } else if self.eat_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Inner
+            } else if self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Cross
+            } else if self.eat_kw("LEFT") {
+                self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                JoinKind::Left
+            } else if self.eat_kw("RIGHT") {
+                self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                JoinKind::Right
+            } else if self.eat_kw("FULL") {
+                self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                JoinKind::Full
+            } else if natural {
+                return self.err("JOIN");
+            } else {
+                break;
+            };
+            let mut it = self.parse_from_source(kind)?;
+            if natural {
+                it.natural = true;
+                if kind == JoinKind::Cross {
+                    it.join = JoinKind::Inner;
+                }
+            } else if kind != JoinKind::Cross {
+                if self.eat_kw("ON") {
+                    it.on = Some(self.expr()?);
+                } else if self.eat_kw("USING") {
+                    self.expect(&Token::LParen)?;
+                    it.using = self.ident_list()?;
+                    self.expect(&Token::RParen)?;
+                } else {
+                    return self.err("ON か USING");
+                }
+            }
+            items.push(it);
+        }
+        Ok(items)
+    }
+
+    fn parse_from_source(&mut self, join: JoinKind) -> Result<FromItem> {
+        let mut item = FromItem {
+            source: Source::Table {
+                name: String::new(),
+                version: VersionSpec::Current,
+            },
+            alias: None,
+            join,
+            on: None,
+            using: Vec::new(),
+            natural: false,
+        };
+        if self.peek() == &Token::LParen {
+            self.advance();
+            if !self.at_query() {
+                return self.err("SELECT（かっこの中で JOIN を組むことはまだできません）");
+            }
+            let q = self.select()?;
+            self.expect(&Token::RParen)?;
+            item.source = Source::Subquery(Box::new(q));
+            item.alias = self.opt_alias()?;
+            if item.alias.is_none() {
+                return syntax_err("FROM のサブクエリには別名が必要です（例：(SELECT ...) AS x）");
+            }
+            return Ok(item);
+        }
+        let name = self.ident()?;
+        // 履歴：AS OF 時刻 / ALL VERSIONS / FOR SYSTEM_TIME ...
+        let mut version = VersionSpec::Current;
+        if self.is_kw("AS") && self.is_kw_at(1, "OF") {
+            self.advance();
+            self.advance();
+            version = VersionSpec::AsOf(self.add_expr()?);
+        } else if self.is_kw("ALL") && self.is_kw_at(1, "VERSIONS") {
+            self.advance();
+            self.advance();
+            version = VersionSpec::All;
+        } else if self.is_kw("FOR") && self.is_kw_at(1, "SYSTEM_TIME") {
+            self.advance();
+            self.advance();
+            if self.eat_kw("ALL") {
+                version = VersionSpec::All;
+            } else {
+                self.expect_kw("AS")?;
+                self.expect_kw("OF")?;
+                version = VersionSpec::AsOf(self.add_expr()?);
+            }
+        }
+        item.source = Source::Table { name, version };
+        item.alias = self.opt_alias()?;
+        Ok(item)
     }
 
     fn uint(&mut self) -> Result<u64> {
@@ -581,23 +784,30 @@ impl Parser {
                 continue;
             }
             if self.eat_kw("IN") {
-                // x IN (a, b) → x = a OR x = b
                 self.expect(&Token::LParen)?;
-                let mut e: Option<Expr> = None;
+                if self.at_query() {
+                    let q = self.select()?;
+                    self.expect(&Token::RParen)?;
+                    l = Expr::InSubquery {
+                        expr: Box::new(l),
+                        query: Box::new(q),
+                        negated,
+                    };
+                    continue;
+                }
+                let mut list = Vec::new();
                 loop {
-                    let v = self.expr()?;
-                    let eq = Expr::binary(BinaryOp::Eq, l.clone(), v);
-                    e = Some(match e {
-                        None => eq,
-                        Some(prev) => Expr::binary(BinaryOp::Or, prev, eq),
-                    });
+                    list.push(self.expr()?);
                     if !self.eat(&Token::Comma) {
                         break;
                     }
                 }
                 self.expect(&Token::RParen)?;
-                let e = e.unwrap();
-                l = if negated { Expr::negate(e) } else { e };
+                l = Expr::InList {
+                    expr: Box::new(l),
+                    list,
+                    negated,
+                };
                 continue;
             }
             if self.eat_kw("BETWEEN") {
@@ -687,6 +897,11 @@ impl Parser {
             }
             Token::LParen => {
                 self.advance();
+                if self.at_query() {
+                    let q = self.select()?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Subquery(Box::new(q)));
+                }
                 let e = self.expr()?;
                 self.expect(&Token::RParen)?;
                 Ok(e)
@@ -698,32 +913,17 @@ impl Parser {
                     "NULL" => return Ok(Expr::Literal(Value::Null)),
                     "TRUE" => return Ok(Expr::Literal(Value::Bool(true))),
                     "FALSE" => return Ok(Expr::Literal(Value::Bool(false))),
+                    "EXISTS" if self.peek() == &Token::LParen => {
+                        self.advance();
+                        let q = self.select()?;
+                        self.expect(&Token::RParen)?;
+                        return Ok(Expr::Exists(Box::new(q)));
+                    }
+                    "CASE" => return self.case_expr(),
                     _ => {}
                 }
                 if self.eat(&Token::LParen) {
-                    if self.eat(&Token::Star) {
-                        self.expect(&Token::RParen)?;
-                        return Ok(Expr::Function {
-                            name: up,
-                            args: vec![],
-                            star: true,
-                        });
-                    }
-                    let mut args = Vec::new();
-                    if !self.eat(&Token::RParen) {
-                        loop {
-                            args.push(self.expr()?);
-                            if !self.eat(&Token::Comma) {
-                                break;
-                            }
-                        }
-                        self.expect(&Token::RParen)?;
-                    }
-                    return Ok(Expr::Function {
-                        name: up,
-                        args,
-                        star: false,
-                    });
+                    return self.function(up);
                 }
                 self.column_rest(s)
             }
@@ -735,12 +935,104 @@ impl Parser {
         }
     }
 
-    /// テーブル名.列名 の「.列名」部分（テーブル名は今は捨てる）
+    fn case_expr(&mut self) -> Result<Expr> {
+        let operand = if self.is_kw("WHEN") { None } else { Some(Box::new(self.expr()?)) };
+        let mut whens = Vec::new();
+        while self.eat_kw("WHEN") {
+            let c = self.expr()?;
+            self.expect_kw("THEN")?;
+            whens.push((c, self.expr()?));
+        }
+        if whens.is_empty() {
+            return self.err("WHEN");
+        }
+        let else_ = if self.eat_kw("ELSE") { Some(Box::new(self.expr()?)) } else { None };
+        self.expect_kw("END")?;
+        Ok(Expr::Case {
+            operand,
+            whens,
+            else_,
+        })
+    }
+
+    /// 関数名( の後
+    fn function(&mut self, name: String) -> Result<Expr> {
+        let f = |args: Vec<Expr>, star: bool, distinct: bool| Expr::Function {
+            name: name.clone(),
+            args,
+            star,
+            distinct,
+        };
+        if self.eat(&Token::Star) {
+            self.expect(&Token::RParen)?;
+            return Ok(f(vec![], true, false));
+        }
+        if self.eat(&Token::RParen) {
+            return Ok(f(vec![], false, false));
+        }
+        if name == "CAST" {
+            // CAST(式 AS 型)
+            let e = self.expr()?;
+            self.expect_kw("AS")?;
+            let ty = self.ident()?.to_ascii_uppercase();
+            if self.eat(&Token::LParen) {
+                while !self.eat(&Token::RParen) {
+                    self.advance();
+                    if self.peek() == &Token::Eof {
+                        return self.err("')'");
+                    }
+                }
+            }
+            if ty == "SIGNED" || ty == "UNSIGNED" {
+                self.eat_kw("INTEGER");
+                self.eat_kw("INT");
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(f(vec![e, Expr::Literal(Value::Text(ty))], false, false));
+        }
+        let distinct = self.eat_kw("DISTINCT");
+        let mut args = Vec::new();
+        loop {
+            args.push(self.expr()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        if name == "GROUP_CONCAT" {
+            if self.is_kw("ORDER") {
+                return syntax_err("GROUP_CONCAT の中の ORDER BY はまだ使えません");
+            }
+            let sep = if self.eat_kw("SEPARATOR") {
+                match self.advance() {
+                    Token::Str(s) => s,
+                    t => return syntax_err(format!("SEPARATOR の後は文字列です（'{t}'）")),
+                }
+            } else {
+                ",".into()
+            };
+            args.push(Expr::Literal(Value::Text(sep)));
+        }
+        self.expect(&Token::RParen)?;
+        Ok(f(args, false, distinct))
+    }
+
+    /// 列名、または テーブル名.列名
     fn column_rest(&mut self, first: String) -> Result<Expr> {
         if self.eat(&Token::Dot) {
-            Ok(Expr::Column(self.ident()?))
+            Ok(Expr::Column {
+                table: Some(first),
+                name: self.ident()?,
+            })
         } else {
-            Ok(Expr::Column(first))
+            Ok(Expr::Column {
+                table: None,
+                name: first,
+            })
         }
+    }
+
+    /// INSERT INTO t (SELECT ...) の形か
+    fn columns_then_select(&self) -> bool {
+        self.is_kw_at(1, "SELECT") || self.is_kw_at(1, "WITH")
     }
 }
