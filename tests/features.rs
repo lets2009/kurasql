@@ -1,0 +1,291 @@
+//! インデックス・履歴・トランザクションのテスト
+use hakodb::{Database, Output, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+struct TempFile(PathBuf);
+impl TempFile {
+    fn new() -> TempFile {
+        let p = std::env::temp_dir().join(format!(
+            "hakodb-ftest-{}-{}.hdb",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let t = TempFile(p);
+        t.clean();
+        t
+    }
+    fn wal(&self) -> PathBuf {
+        PathBuf::from(format!("{}-wal", self.0.display()))
+    }
+    fn clean(&self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.wal());
+    }
+}
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    match db.execute(sql).unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows,
+        o => panic!("表が返りませんでした: {o:?}"),
+    }
+}
+fn one(db: &mut Database, sql: &str) -> Value {
+    rows(db, sql).remove(0).remove(0)
+}
+fn int(i: i64) -> Value {
+    Value::Int(i)
+}
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+fn plan(db: &mut Database, sql: &str) -> String {
+    one(db, &format!("EXPLAIN {sql}")).to_string()
+}
+fn pause() {
+    std::thread::sleep(std::time::Duration::from_millis(3));
+}
+
+// ---------- インデックス ----------
+
+#[test]
+fn primary_key_uses_index() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").unwrap();
+    assert!(plan(&mut db, "SELECT * FROM t WHERE id = 3").contains("インデックス PRIMARY で id = 3"));
+    assert!(plan(&mut db, "SELECT * FROM t WHERE 3 < id AND id <= 9").contains("id > 3 AND id <= 9"));
+    assert!(plan(&mut db, "SELECT * FROM t WHERE name = 'a'").contains("全件"));
+    // 型が合わない値（2.5）は全件読みにする
+    assert!(plan(&mut db, "SELECT * FROM t WHERE id = 2.5").contains("全件"));
+}
+
+#[test]
+fn index_results_match_full_scan() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    // n と m は同じ値。n にだけインデックスを付けて、結果を比べる
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, s TEXT, s2 TEXT); BEGIN")
+        .unwrap();
+    let mut x: u64 = 12345;
+    for chunk in 0..20 {
+        let vals: Vec<String> = (0..100)
+            .map(|i| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = (x >> 33) % 500;
+                let v = if v == 7 { "NULL".to_string() } else { v.to_string() };
+                let s = format!("'k{:03}'", (x >> 20) % 300);
+                format!("({}, {v}, {v}, {s}, {s})", chunk * 100 + i)
+            })
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    }
+    db.execute("COMMIT; CREATE INDEX ix_n ON t (n); CREATE INDEX ix_s ON t (s)").unwrap();
+    db.execute("UPDATE t SET n = n + 1000, m = m + 1000 WHERE id % 7 = 0").unwrap();
+    db.execute("DELETE FROM t WHERE id % 11 = 0").unwrap();
+
+    for cond in [
+        "= 42", "> 450", ">= 450", "< 30", "<= 30", "> 1200", "= 7", "BETWEEN 100 AND 200",
+    ] {
+        let q = |c: &str| format!("SELECT COUNT(*), SUM(id) FROM t WHERE {c} {cond}");
+        assert!(plan(&mut db, &q("n")).contains("ix_n"), "{cond}");
+        assert_eq!(rows(&mut db, &q("n")), rows(&mut db, &q("m")), "条件 {cond}");
+    }
+    for cond in ["= 'k100'", "> 'k250'", "< 'k010'"] {
+        let q = |c: &str| format!("SELECT COUNT(*), SUM(id) FROM t WHERE {c} {cond}");
+        assert!(plan(&mut db, &q("s")).contains("ix_s"));
+        assert_eq!(rows(&mut db, &q("s")), rows(&mut db, &q("s2")), "条件 {cond}");
+    }
+    // 開き直しても同じ
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT COUNT(*) FROM t WHERE n > 300"),
+        rows(&mut db, "SELECT COUNT(*) FROM t WHERE m > 300")
+    );
+}
+
+#[test]
+fn unique_index() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE u (id INT PRIMARY KEY, mail TEXT);
+         INSERT INTO u VALUES (1, 'a@x'), (2, 'b@x'), (3, NULL), (4, NULL);
+         CREATE UNIQUE INDEX ux_mail ON u (mail);",
+    )
+    .unwrap();
+    let e = db.execute("INSERT INTO u VALUES (5, 'a@x')").unwrap_err().to_string();
+    assert!(e.contains("ux_mail"), "{e}");
+    // 重複がある列には作れない
+    db.execute("CREATE TABLE v (x INT); INSERT INTO v VALUES (1), (1)").unwrap();
+    assert!(db.execute("CREATE UNIQUE INDEX ux_x ON v (x)").is_err());
+    assert_eq!(one(&mut db, "DESCRIBE v").to_string(), "x");
+    // 値を入れ替えるのは OK
+    db.execute("UPDATE u SET id = 3 - id WHERE id IN (1, 2)").unwrap();
+    assert_eq!(one(&mut db, "SELECT mail FROM u WHERE id = 2"), text("a@x"));
+    // 主キーのインデックスは消せない
+    assert!(db.execute("DROP INDEX PRIMARY ON u").is_err());
+    db.execute("DROP INDEX ux_mail").unwrap();
+    db.execute("INSERT INTO u VALUES (8, 'a@x')").unwrap();
+}
+
+// ---------- 履歴 ----------
+
+#[test]
+fn history_as_of_and_all_versions() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, price INT); INSERT INTO p VALUES (1, 100), (2, 200)")
+        .unwrap();
+    pause();
+    let t1 = one(&mut db, "SELECT NOW()").to_string();
+    pause();
+    db.execute("UPDATE p SET price = 150 WHERE id = 1").unwrap();
+    pause();
+    let t2 = one(&mut db, "SELECT NOW()").to_string();
+    pause();
+    db.execute("DELETE FROM p WHERE id = 2").unwrap();
+
+    assert_eq!(
+        rows(&mut db, "SELECT id, price FROM p ORDER BY id"),
+        vec![vec![int(1), int(150)]]
+    );
+    assert_eq!(
+        rows(&mut db, &format!("SELECT id, price FROM p AS OF '{t1}' ORDER BY id")),
+        vec![vec![int(1), int(100)], vec![int(2), int(200)]]
+    );
+    assert_eq!(
+        rows(&mut db, &format!("SELECT id, price FROM p FOR SYSTEM_TIME AS OF '{t2}' ORDER BY id")),
+        vec![vec![int(1), int(150)], vec![int(2), int(200)]]
+    );
+    // 作る前の時点では何も無い
+    assert_eq!(rows(&mut db, "SELECT * FROM p AS OF '2000-01-01'").len(), 0);
+    // すべての版
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM p ALL VERSIONS"), int(3));
+    let v = rows(&mut db, "SELECT price, _until FROM p ALL VERSIONS WHERE id = 1 ORDER BY _since");
+    assert_eq!(v[0][0], int(100));
+    assert!(matches!(&v[0][1], Value::Text(_)));
+    assert_eq!(v[1], vec![int(150), Value::Null]);
+    // 消した行を戻す
+    db.execute(&format!("INSERT INTO p SELECT * FROM p AS OF '{t1}' WHERE id = 2")).unwrap();
+    assert_eq!(one(&mut db, "SELECT price FROM p WHERE id = 2"), int(200));
+    // 古い履歴を消す
+    assert_eq!(db.execute("PURGE HISTORY p").unwrap(), vec![Output::Affected(2)]);
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM p ALL VERSIONS"), int(2));
+    // 時刻の書き間違い
+    let e = db.execute("SELECT * FROM p AS OF 'きのう'").unwrap_err().to_string();
+    assert!(e.contains("時刻"), "{e}");
+}
+
+#[test]
+fn same_transaction_changes_leave_one_version() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE c (id INT PRIMARY KEY, n INT)").unwrap();
+    db.execute(
+        "BEGIN; INSERT INTO c VALUES (1, 0);
+         UPDATE c SET n = 1; UPDATE c SET n = 2; UPDATE c SET n = 3; COMMIT",
+    )
+    .unwrap();
+    // 途中の値は履歴に残さない
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM c ALL VERSIONS"), int(1));
+    assert_eq!(one(&mut db, "SELECT n FROM c"), int(3));
+}
+
+#[test]
+fn unchanged_update_makes_no_version() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE c (id INT PRIMARY KEY, n INT); INSERT INTO c VALUES (1, 5)").unwrap();
+    assert_eq!(db.execute("UPDATE c SET n = 5").unwrap(), vec![Output::Affected(0)]);
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM c ALL VERSIONS"), int(1));
+}
+
+// ---------- トランザクション ----------
+
+#[test]
+fn commit_and_rollback() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE a (id INT PRIMARY KEY, bal INT); INSERT INTO a VALUES (1, 100), (2, 0)")
+        .unwrap();
+    db.execute("BEGIN; UPDATE a SET bal = bal - 30 WHERE id = 1; UPDATE a SET bal = bal + 30 WHERE id = 2")
+        .unwrap();
+    assert!(db.in_transaction());
+    assert_eq!(one(&mut db, "SELECT bal FROM a WHERE id = 2"), int(30));
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut db, "SELECT bal FROM a ORDER BY id"), vec![vec![int(100)], vec![int(0)]]);
+
+    db.execute("BEGIN; UPDATE a SET bal = 70 WHERE id = 1; CREATE TABLE tmp (x INT); COMMIT").unwrap();
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT bal FROM a WHERE id = 1"), int(70));
+    assert_eq!(rows(&mut db, "SHOW TABLES").len(), 2);
+}
+
+#[test]
+fn failed_statement_inside_transaction_keeps_earlier_changes() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY); BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    // 2 行目が重複して失敗 → この文（2 と 1）だけ取り消し
+    assert!(db.execute("INSERT INTO t VALUES (2), (1)").is_err());
+    assert!(db.in_transaction());
+    db.execute("INSERT INTO t VALUES (3); COMMIT").unwrap();
+    assert_eq!(rows(&mut db, "SELECT id FROM t ORDER BY id"), vec![vec![int(1)], vec![int(3)]]);
+    assert!(db.execute("BEGIN; BEGIN").is_err());
+}
+
+#[test]
+fn uncommitted_changes_are_lost_on_close() {
+    let f = TempFile::new();
+    {
+        let mut db = Database::open(&f.0).unwrap();
+        db.execute("CREATE TABLE t (id INT); BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    }
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(0));
+}
+
+#[test]
+fn recovers_from_crash_after_wal() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY); BEGIN").unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+    db.crash_after_wal().unwrap();
+    assert!(std::fs::metadata(f.wal()).unwrap().len() > 0);
+    // 開くと WAL から直る
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE id >= 2"), int(2));
+    assert_eq!(std::fs::metadata(f.wal()).unwrap().len(), 0);
+}
+
+#[test]
+fn torn_wal_is_ignored() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY); BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    db.crash_after_wal().unwrap();
+    // WAL の書き込み途中で落ちた（最後が欠けた）ことにする
+    let wal = std::fs::read(f.wal()).unwrap();
+    std::fs::write(f.wal(), &wal[..wal.len() - 100]).unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(0));
+}
+
+#[test]
+fn file_is_locked_while_open() {
+    let f = TempFile::new();
+    let _db = Database::open(&f.0).unwrap();
+    let e = Database::open(&f.0).err().unwrap().to_string();
+    assert!(e.contains("ほかのプログラム"), "{e}");
+}

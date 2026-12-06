@@ -1,21 +1,35 @@
 //! ページ管理：データファイルを 4KB のページに区切って読み書きする。
 //!
 //! ページ 0 はヘッダー：
-//!   0..8   目印 "HAKODB\0\x01"
+//!   0..8   目印 "HAKODB\0\x02"
 //!   8..12  ページ数
-//!   12..16 テーブル定義（カタログ）の先頭ページ（0 = まだ無い）
+//!   12..16 カタログ（テーブル定義）の先頭ページ（0 = まだ無い）
 //!   16..20 空きページのつながりの先頭（0 = 無い）
+//!   20..28 最後に使った書き込み時刻（履歴用、UTC マイクロ秒）
+//!
+//! 確定（commit）の流れ：
+//!   1. 変更したページの全体を WAL ファイル（<データファイル>-wal）に書き、ディスクまで届ける
+//!   2. 本体のファイルに書き、ディスクまで届ける
+//!   3. WAL を空にする
+//!
+//! 1 と 2 の間で落ちても、次に開いたとき WAL から 2 をやり直す。
+//! 1 の途中で落ちた WAL はチェックサムが合わないので捨てる（確定前の状態に戻る）。
 use crate::error::{DbError, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 
 pub const PAGE_SIZE: usize = 4096;
 pub type PageId = u32;
 pub type PageBuf = [u8; PAGE_SIZE];
 
-const MAGIC: &[u8; 8] = b"HAKODB\x00\x01";
+const MAGIC: &[u8; 8] = b"HAKODB\x00\x02";
+const WAL_MAGIC: &[u8; 8] = b"HAKOWAL1";
+const WAL_END: &[u8; 8] = b"COMMIT!!";
+/// これを超えたら、変更していないページをメモリから捨てる（32MB）
+const CACHE_MAX: usize = 8192;
 
 pub fn get_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -30,47 +44,110 @@ pub fn put_u32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-pub struct Pager {
-    file: File,
-    cache: HashMap<PageId, Box<PageBuf>>,
-    dirty: HashSet<PageId>,
+fn fnv64(d: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in d {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[derive(Clone, Copy)]
+struct Header {
     page_count: u32,
     catalog_page: PageId,
     free_head: PageId,
+    last_ts: i64,
+}
+
+/// 1 つの文の取り消し用：変更前のページと、ヘッダーの値
+struct Undo {
+    /// None = 文の中で新しく作ったページ
+    pages: HashMap<PageId, Option<(Box<PageBuf>, bool)>>,
+    header: Header,
     header_dirty: bool,
+}
+
+pub struct Pager {
+    file: File,
+    wal_path: PathBuf,
+    cache: HashMap<PageId, Box<PageBuf>>,
+    dirty: HashSet<PageId>,
+    h: Header,
+    header_dirty: bool,
+    undo: Option<Undo>,
 }
 
 impl Pager {
     pub fn open(path: impl AsRef<Path>) -> Result<Pager> {
+        let path = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-        let len = file.metadata()?.len();
+        // 同じファイルを 2 つのプログラムで同時に開かないようにする
+        // SAFETY: 開いているファイルの番号を渡すだけ
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(DbError::Exec(format!(
+                "{} はほかのプログラムが使っています",
+                path.display()
+            )));
+        }
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
         let mut p = Pager {
             file,
+            wal_path: PathBuf::from(wal),
             cache: HashMap::new(),
             dirty: HashSet::new(),
-            page_count: 1,
-            catalog_page: 0,
-            free_head: 0,
+            h: Header {
+                page_count: 1,
+                catalog_page: 0,
+                free_head: 0,
+                last_ts: 0,
+            },
             header_dirty: false,
+            undo: None,
         };
+        p.recover()?;
+        let len = p.file.metadata()?.len();
         if len == 0 {
             p.header_dirty = true;
-            p.flush()?;
+            p.commit()?;
         } else {
             if len % PAGE_SIZE as u64 != 0 {
                 return Err(DbError::Corrupt("ファイルの大きさがページの倍数ではありません".into()));
             }
             p.read_header()?;
-            if (p.page_count as u64) * PAGE_SIZE as u64 > len {
+            if (p.h.page_count as u64) * PAGE_SIZE as u64 > len {
                 return Err(DbError::Corrupt("ページ数がファイルの大きさと合いません".into()));
             }
         }
         Ok(p)
+    }
+
+    /// 前回、確定の途中で落ちていたら WAL から本体を直す
+    fn recover(&mut self) -> Result<()> {
+        let data = match std::fs::read(&self.wal_path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(pages) = parse_wal(&data) {
+            for (id, img) in pages {
+                self.file.seek(SeekFrom::Start(id as u64 * PAGE_SIZE as u64))?;
+                self.file.write_all(img)?;
+            }
+            self.file.sync_all()?;
+        }
+        OpenOptions::new().write(true).open(&self.wal_path)?.set_len(0)?;
+        Ok(())
     }
 
     fn read_header(&mut self) -> Result<()> {
@@ -78,33 +155,62 @@ impl Pager {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.read_exact(&mut b)?;
         if &b[0..8] != MAGIC {
+            if b[0..7] == MAGIC[0..7] {
+                return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
+            }
             return Err(DbError::Corrupt("hakodb のデータファイルではありません".into()));
         }
-        self.page_count = get_u32(&b, 8);
-        self.catalog_page = get_u32(&b, 12);
-        self.free_head = get_u32(&b, 16);
+        self.h = Header {
+            page_count: get_u32(&b, 8),
+            catalog_page: get_u32(&b, 12),
+            free_head: get_u32(&b, 16),
+            last_ts: i64::from_le_bytes(b[20..28].try_into().unwrap()),
+        };
         self.header_dirty = false;
         Ok(())
     }
 
+    fn header_page(&self) -> Box<PageBuf> {
+        let mut h = Box::new([0u8; PAGE_SIZE]);
+        h[0..8].copy_from_slice(MAGIC);
+        put_u32(&mut h[..], 8, self.h.page_count);
+        put_u32(&mut h[..], 12, self.h.catalog_page);
+        put_u32(&mut h[..], 16, self.h.free_head);
+        h[20..28].copy_from_slice(&self.h.last_ts.to_le_bytes());
+        h
+    }
+
     pub fn catalog_page(&self) -> PageId {
-        self.catalog_page
+        self.h.catalog_page
     }
 
     pub fn set_catalog_page(&mut self, id: PageId) {
-        self.catalog_page = id;
+        self.h.catalog_page = id;
         self.header_dirty = true;
     }
 
     pub fn page_count(&self) -> u32 {
-        self.page_count
+        self.h.page_count
+    }
+
+    pub fn last_ts(&self) -> i64 {
+        self.h.last_ts
+    }
+
+    pub fn set_last_ts(&mut self, ts: i64) {
+        self.h.last_ts = ts;
+        self.header_dirty = true;
     }
 
     fn load(&mut self, id: PageId) -> Result<()> {
-        if id == 0 || id >= self.page_count {
+        if id == 0 || id >= self.h.page_count {
             return Err(DbError::Corrupt(format!("ページ番号 {id} は範囲外です")));
         }
         if !self.cache.contains_key(&id) {
+            if self.cache.len() >= CACHE_MAX {
+                let dirty = &self.dirty;
+                self.cache.retain(|k, _| dirty.contains(k));
+            }
             let mut b = Box::new([0u8; PAGE_SIZE]);
             self.file.seek(SeekFrom::Start(id as u64 * PAGE_SIZE as u64))?;
             self.file.read_exact(&mut b[..])?;
@@ -113,32 +219,47 @@ impl Pager {
         Ok(())
     }
 
+    /// 文の取り消し用に、変更前の中身を控える
+    fn note(&mut self, id: PageId) {
+        if let Some(u) = self.undo.as_mut()
+            && !u.pages.contains_key(&id)
+        {
+            let pre = self
+                .cache
+                .get(&id)
+                .map(|b| (b.clone(), self.dirty.contains(&id)));
+            u.pages.insert(id, pre);
+        }
+    }
+
     /// 読むだけ
     pub fn page(&mut self, id: PageId) -> Result<&PageBuf> {
         self.load(id)?;
         Ok(self.cache.get(&id).unwrap())
     }
 
-    /// 書き換える（あとで flush するとファイルに書かれる）
+    /// 書き換える（確定するまでファイルには書かない）
     pub fn page_mut(&mut self, id: PageId) -> Result<&mut PageBuf> {
         self.load(id)?;
+        self.note(id);
         self.dirty.insert(id);
         Ok(self.cache.get_mut(&id).unwrap())
     }
 
     /// 新しいページを 1 枚もらう（中身は 0）
     pub fn allocate(&mut self) -> Result<PageId> {
-        if self.free_head != 0 {
-            let id = self.free_head;
+        if self.h.free_head != 0 {
+            let id = self.h.free_head;
             let next = get_u32(self.page(id)?, 0);
-            self.free_head = next;
+            self.h.free_head = next;
             self.header_dirty = true;
             self.page_mut(id)?.fill(0);
             return Ok(id);
         }
-        let id = self.page_count;
-        self.page_count += 1;
+        let id = self.h.page_count;
+        self.h.page_count += 1;
         self.header_dirty = true;
+        self.note(id);
         self.cache.insert(id, Box::new([0u8; PAGE_SIZE]));
         self.dirty.insert(id);
         Ok(id)
@@ -146,46 +267,140 @@ impl Pager {
 
     /// 使わなくなったページを空きに戻す
     pub fn free(&mut self, id: PageId) -> Result<()> {
-        let head = self.free_head;
+        let head = self.h.free_head;
         let b = self.page_mut(id)?;
         b.fill(0);
         put_u32(b, 0, head);
-        self.free_head = id;
+        self.h.free_head = id;
         self.header_dirty = true;
         Ok(())
     }
 
-    /// 変更をファイルに書いて、ディスクまで確実に届ける
-    pub fn flush(&mut self) -> Result<()> {
-        if self.dirty.is_empty() && !self.header_dirty {
-            return Ok(());
+    // ---------- 文の単位 ----------
+
+    pub fn begin_statement(&mut self) {
+        self.undo = Some(Undo {
+            pages: HashMap::new(),
+            header: self.h,
+            header_dirty: self.header_dirty,
+        });
+    }
+
+    pub fn end_statement(&mut self) {
+        self.undo = None;
+    }
+
+    /// 文の中の変更だけを取り消す（それより前のトランザクション中の変更は残す）
+    pub fn undo_statement(&mut self) {
+        if let Some(u) = self.undo.take() {
+            for (id, pre) in u.pages {
+                match pre {
+                    Some((b, was_dirty)) => {
+                        self.cache.insert(id, b);
+                        if was_dirty {
+                            self.dirty.insert(id);
+                        } else {
+                            self.dirty.remove(&id);
+                        }
+                    }
+                    None => {
+                        self.cache.remove(&id);
+                        self.dirty.remove(&id);
+                    }
+                }
+            }
+            self.h = u.header;
+            self.header_dirty = u.header_dirty;
         }
-        let mut ids: Vec<PageId> = self.dirty.drain().collect();
+    }
+
+    // ---------- 確定・取り消し ----------
+
+    fn build_wal(&self) -> (Vec<u8>, Vec<PageId>, Box<PageBuf>) {
+        let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
-        for id in ids {
-            let b = self.cache.get(&id).unwrap();
-            self.file.seek(SeekFrom::Start(id as u64 * PAGE_SIZE as u64))?;
-            self.file.write_all(&b[..])?;
+        let hdr = self.header_page();
+        let mut w = Vec::with_capacity(8 + (ids.len() + 1) * (4 + PAGE_SIZE) + 16);
+        w.extend_from_slice(WAL_MAGIC);
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&hdr[..]);
+        for id in &ids {
+            w.extend_from_slice(&id.to_le_bytes());
+            w.extend_from_slice(&self.cache[id][..]);
         }
-        if self.header_dirty {
-            let mut h = [0u8; PAGE_SIZE];
-            h[0..8].copy_from_slice(MAGIC);
-            put_u32(&mut h, 8, self.page_count);
-            put_u32(&mut h, 12, self.catalog_page);
-            put_u32(&mut h, 16, self.free_head);
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(&h)?;
-            self.header_dirty = false;
-        }
-        self.file.sync_all()?;
+        let sum = fnv64(&w);
+        w.extend_from_slice(WAL_END);
+        w.extend_from_slice(&sum.to_le_bytes());
+        (w, ids, hdr)
+    }
+
+    fn write_wal(&self, w: &[u8]) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&self.wal_path)?;
+        f.write_all(w)?;
+        f.sync_all()?;
         Ok(())
     }
 
-    /// まだ flush していない変更を捨てて、ファイルの状態に戻す
+    /// 変更を確定してディスクに書く
+    pub fn commit(&mut self) -> Result<()> {
+        self.undo = None;
+        if self.dirty.is_empty() && !self.header_dirty {
+            return Ok(());
+        }
+        let (w, ids, hdr) = self.build_wal();
+        self.write_wal(&w)?;
+        for id in &ids {
+            self.file.seek(SeekFrom::Start(*id as u64 * PAGE_SIZE as u64))?;
+            self.file.write_all(&self.cache[id][..])?;
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&hdr[..])?;
+        self.file.sync_all()?;
+        // 本体に届いたので WAL は要らない（ここで落ちても、やり直しは同じ結果になる）
+        OpenOptions::new().write(true).open(&self.wal_path)?.set_len(0)?;
+        self.dirty.clear();
+        self.header_dirty = false;
+        Ok(())
+    }
+
+    /// 確定していない変更をすべて捨てる
     pub fn rollback(&mut self) -> Result<()> {
+        self.undo = None;
         for id in self.dirty.drain() {
             self.cache.remove(&id);
         }
         self.read_header()
     }
+
+    /// テスト用：WAL だけ書いて、本体に書く前に「落ちた」ことにする
+    #[doc(hidden)]
+    pub fn crash_after_wal(&mut self) -> Result<()> {
+        let (w, _, _) = self.build_wal();
+        self.write_wal(&w)
+    }
+}
+
+fn parse_wal(d: &[u8]) -> Option<Vec<(PageId, &[u8])>> {
+    const REC: usize = 4 + PAGE_SIZE;
+    if d.len() < 8 + REC + 16 || &d[..8] != WAL_MAGIC {
+        return None;
+    }
+    let body = d.len() - 16;
+    if !(body - 8).is_multiple_of(REC) || &d[body..body + 8] != WAL_END {
+        return None;
+    }
+    let sum = u64::from_le_bytes(d[body + 8..].try_into().unwrap());
+    if fnv64(&d[..body]) != sum {
+        return None;
+    }
+    Some(
+        d[8..body]
+            .chunks(REC)
+            .map(|c| (get_u32(c, 0), &c[4..]))
+            .collect(),
+    )
 }

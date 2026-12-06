@@ -1,0 +1,350 @@
+//! B+木インデックス。
+//!
+//! 木は「バイト列のキー」の集合を順番どおりに持つ。キーは
+//!   値を並び順が保たれる形にしたもの + 行の場所（ページ 4 バイト + スロット 2 バイト）
+//! なので、同じ値の行が複数あってもキーは重ならない。
+//!
+//! ページの形：
+//!   0     種類（1 = 葉、2 = 枝）
+//!   1..3  キーの数
+//!   3..7  葉：次の葉 / 枝：いちばん左の子
+//!   7..   葉：[長さ 2][キー] の並び / 枝：[長さ 2][キー][右の子 4] の並び
+//!
+//! 削除は葉からキーを外すだけで、ページの統合はしない（空いた葉はそのまま使い回す）。
+use crate::error::{exec_err, DbError, Result};
+use crate::heap::RowId;
+use crate::pager::{get_u16, get_u32, put_u16, put_u32, PageId, Pager, PAGE_SIZE};
+use crate::value::{DataType, Value};
+
+/// 1 つのキーの最大バイト数
+pub const MAX_KEY: usize = 1000;
+const HDR: usize = 7;
+
+// ---------- キーの作り方 ----------
+
+/// 型ごとの先頭の印（NULL がいちばん小さい）
+pub fn type_tag(ty: DataType) -> u8 {
+    match ty {
+        DataType::Bool => 1,
+        DataType::Int => 2,
+        DataType::Real => 3,
+        DataType::Text => 4,
+    }
+}
+
+/// 値を「バイト列で比べても同じ順になる」形にする
+pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
+    match v {
+        Value::Null => out.push(0),
+        Value::Bool(b) => {
+            out.push(1);
+            out.push(*b as u8);
+        }
+        Value::Int(i) => {
+            out.push(2);
+            out.extend_from_slice(&((*i as u64) ^ (1 << 63)).to_be_bytes());
+        }
+        Value::Real(r) => {
+            out.push(3);
+            let r = if *r == 0.0 { 0.0 } else { *r }; // -0.0 と 0.0 を同じにする
+            let b = r.to_bits();
+            let b = if b >> 63 == 1 { !b } else { b | (1 << 63) };
+            out.extend_from_slice(&b.to_be_bytes());
+        }
+        Value::Text(s) => {
+            // 0x00 は 0x00 0xFF にし、終わりを 0x00 0x00 で示す（別の値の頭と重ならない）
+            out.push(4);
+            for &c in s.as_bytes() {
+                if c == 0 {
+                    out.extend_from_slice(&[0, 0xFF]);
+                } else {
+                    out.push(c);
+                }
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
+    }
+}
+
+pub fn value_prefix(v: &Value) -> Vec<u8> {
+    let mut k = Vec::new();
+    encode_value(v, &mut k);
+    k
+}
+
+pub fn index_key(v: &Value, rid: RowId) -> Vec<u8> {
+    let mut k = value_prefix(v);
+    k.extend_from_slice(&rid.page.to_be_bytes());
+    k.extend_from_slice(&rid.slot.to_be_bytes());
+    k
+}
+
+pub fn rid_of(key: &[u8]) -> RowId {
+    let n = key.len();
+    RowId {
+        page: u32::from_be_bytes(key[n - 6..n - 2].try_into().unwrap()),
+        slot: u16::from_be_bytes(key[n - 2..].try_into().unwrap()),
+    }
+}
+
+// ---------- ノード ----------
+
+struct Node {
+    leaf: bool,
+    keys: Vec<Vec<u8>>,
+    /// 枝だけ：keys.len() + 1 個
+    children: Vec<PageId>,
+    /// 葉だけ：次の葉
+    next: PageId,
+}
+
+fn corrupt() -> DbError {
+    DbError::Corrupt("インデックスのページを読めません".into())
+}
+
+fn read(pager: &mut Pager, pid: PageId) -> Result<Node> {
+    let b = pager.page(pid)?;
+    let leaf = match b[0] {
+        1 => true,
+        2 => false,
+        _ => return Err(corrupt()),
+    };
+    let n = get_u16(b, 1) as usize;
+    let link = get_u32(b, 3);
+    let mut keys = Vec::with_capacity(n);
+    let mut children = Vec::new();
+    if !leaf {
+        children.push(link);
+    }
+    let mut p = HDR;
+    for _ in 0..n {
+        if p + 2 > PAGE_SIZE {
+            return Err(corrupt());
+        }
+        let len = get_u16(b, p) as usize;
+        p += 2;
+        let end = p + len + if leaf { 0 } else { 4 };
+        if end > PAGE_SIZE {
+            return Err(corrupt());
+        }
+        keys.push(b[p..p + len].to_vec());
+        p += len;
+        if !leaf {
+            children.push(get_u32(b, p));
+            p += 4;
+        }
+    }
+    Ok(Node {
+        leaf,
+        keys,
+        children,
+        next: if leaf { link } else { 0 },
+    })
+}
+
+fn size(n: &Node) -> usize {
+    HDR + n
+        .keys
+        .iter()
+        .map(|k| 2 + k.len() + if n.leaf { 0 } else { 4 })
+        .sum::<usize>()
+}
+
+fn write(pager: &mut Pager, pid: PageId, n: &Node) -> Result<()> {
+    let b = pager.page_mut(pid)?;
+    b.fill(0);
+    b[0] = if n.leaf { 1 } else { 2 };
+    put_u16(b, 1, n.keys.len() as u16);
+    put_u32(b, 3, if n.leaf { n.next } else { n.children[0] });
+    let mut p = HDR;
+    for (i, k) in n.keys.iter().enumerate() {
+        put_u16(b, p, k.len() as u16);
+        p += 2;
+        b[p..p + k.len()].copy_from_slice(k);
+        p += k.len();
+        if !n.leaf {
+            put_u32(b, p, n.children[i + 1]);
+            p += 4;
+        }
+    }
+    Ok(())
+}
+
+/// 枝で、key を探すときに降りる子の番号（キー <= key の数）
+fn child_pos(n: &Node, key: &[u8]) -> usize {
+    n.keys.partition_point(|k| k.as_slice() <= key)
+}
+
+// ---------- 操作 ----------
+
+/// 空の木を作り、根のページを返す
+pub fn create(pager: &mut Pager) -> Result<PageId> {
+    let pid = pager.allocate()?;
+    write(
+        pager,
+        pid,
+        &Node {
+            leaf: true,
+            keys: vec![],
+            children: vec![],
+            next: 0,
+        },
+    )?;
+    Ok(pid)
+}
+
+fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Vec<u8>, PageId)>> {
+    let mut node = read(pager, pid)?;
+    if node.leaf {
+        match node.keys.binary_search(&key) {
+            Ok(_) => return Ok(None),
+            Err(pos) => node.keys.insert(pos, key),
+        }
+    } else {
+        let i = child_pos(&node, &key);
+        match insert_rec(pager, node.children[i], key)? {
+            None => return Ok(None),
+            Some((sep, right)) => {
+                node.keys.insert(i, sep);
+                node.children.insert(i + 1, right);
+            }
+        }
+    }
+    if size(&node) <= PAGE_SIZE {
+        write(pager, pid, &node)?;
+        return Ok(None);
+    }
+
+    // 入りきらないので半分に分ける（バイト数でおよそ半分）
+    let total = size(&node) - HDR;
+    let mut acc = 0;
+    let mut mid = 0;
+    for (i, k) in node.keys.iter().enumerate() {
+        acc += 2 + k.len() + if node.leaf { 0 } else { 4 };
+        if acc >= total / 2 {
+            mid = i;
+            break;
+        }
+    }
+    let mid = mid.clamp(1, node.keys.len() - 2);
+    let right_pid = pager.allocate()?;
+    let (left, right, sep) = if node.leaf {
+        let right_keys = node.keys.split_off(mid);
+        let sep = right_keys[0].clone();
+        let right = Node {
+            leaf: true,
+            keys: right_keys,
+            children: vec![],
+            next: node.next,
+        };
+        node.next = right_pid;
+        (node, right, sep)
+    } else {
+        let mut right_keys = node.keys.split_off(mid);
+        let sep = right_keys.remove(0);
+        let right_children = node.children.split_off(mid + 1);
+        let right = Node {
+            leaf: false,
+            keys: right_keys,
+            children: right_children,
+            next: 0,
+        };
+        (node, right, sep)
+    };
+    write(pager, pid, &left)?;
+    write(pager, right_pid, &right)?;
+    Ok(Some((sep, right_pid)))
+}
+
+/// キーを入れる。根が分かれたら root が新しいページに変わる。
+pub fn insert(pager: &mut Pager, root: &mut PageId, key: Vec<u8>) -> Result<()> {
+    if key.len() > MAX_KEY {
+        return exec_err(format!(
+            "インデックスに入れる値が長すぎます（{} バイト。{} バイトまで）",
+            key.len(),
+            MAX_KEY
+        ));
+    }
+    if let Some((sep, right)) = insert_rec(pager, *root, key)? {
+        let new_root = pager.allocate()?;
+        write(
+            pager,
+            new_root,
+            &Node {
+                leaf: false,
+                keys: vec![sep],
+                children: vec![*root, right],
+                next: 0,
+            },
+        )?;
+        *root = new_root;
+    }
+    Ok(())
+}
+
+/// キーを外す。あったら true。
+pub fn remove(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<bool> {
+    let mut pid = root;
+    loop {
+        let mut node = read(pager, pid)?;
+        if node.leaf {
+            return match node.keys.binary_search_by(|k| k.as_slice().cmp(key)) {
+                Ok(pos) => {
+                    node.keys.remove(pos);
+                    write(pager, pid, &node)?;
+                    Ok(true)
+                }
+                Err(_) => Ok(false),
+            };
+        }
+        pid = node.children[child_pos(&node, key)];
+    }
+}
+
+/// start 以上のキーを小さい順に f に渡す。f が false を返したら止める。
+pub fn scan_from(
+    pager: &mut Pager,
+    root: PageId,
+    start: &[u8],
+    mut f: impl FnMut(&[u8]) -> bool,
+) -> Result<()> {
+    let mut pid = root;
+    let mut node = read(pager, pid)?;
+    while !node.leaf {
+        pid = node.children[child_pos(&node, start)];
+        node = read(pager, pid)?;
+    }
+    let mut pos = node.keys.partition_point(|k| k.as_slice() < start);
+    loop {
+        for k in &node.keys[pos..] {
+            if !f(k) {
+                return Ok(());
+            }
+        }
+        if node.next == 0 {
+            return Ok(());
+        }
+        node = read(pager, node.next)?;
+        pos = 0;
+    }
+}
+
+/// その値のキーが 1 つでもあるか
+pub fn contains_value(pager: &mut Pager, root: PageId, v: &Value) -> Result<bool> {
+    let prefix = value_prefix(v);
+    let mut found = false;
+    scan_from(pager, root, &prefix, |k| {
+        found = k.starts_with(&prefix);
+        false
+    })?;
+    Ok(found)
+}
+
+/// 木のページをすべて空きに戻す
+pub fn free_all(pager: &mut Pager, root: PageId) -> Result<()> {
+    let node = read(pager, root)?;
+    for &c in &node.children {
+        free_all(pager, c)?;
+    }
+    pager.free(root)
+}

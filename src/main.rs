@@ -52,7 +52,13 @@ fn main() {
     let mut ok_all = true;
     loop {
         if interactive {
-            print!("{}", if buf.trim().is_empty() { "hakodb> " } else { "     -> " });
+            let prompt = match (buf.trim().is_empty(), db.in_transaction()) {
+                (true, false) => "hakodb> ",
+                (true, true) => "hakodb*> ",
+                (false, false) => "     -> ",
+                (false, true) => "      -> ",
+            };
+            print!("{prompt}");
             io::stdout().flush().ok();
         }
         let mut line = String::new();
@@ -83,6 +89,9 @@ fn main() {
     if !buf.trim().is_empty() {
         ok_all &= run_sql(&mut db, &buf, interactive);
     }
+    if db.in_transaction() {
+        println!("確定していない変更は取り消しました（COMMIT していません）");
+    }
     if interactive {
         println!("さようなら");
     }
@@ -101,7 +110,16 @@ fn print_help() {
   UPDATE t SET name = 'x' WHERE id = 1;
   DELETE FROM t WHERE id = 1;
   SHOW TABLES;  DESCRIBE t;
-関数: COUNT SUM AVG MIN MAX / UPPER LOWER LENGTH ABS ROUND COALESCE CONCAT
+インデックス:
+  CREATE [UNIQUE] INDEX 名前 ON t (列);  DROP INDEX 名前;  EXPLAIN SELECT ...;
+履歴（書き換え・削除した行も残っています）:
+  SELECT * FROM t AS OF '2026-12-01 10:00';   その時点の内容
+  SELECT * FROM t ALL VERSIONS WHERE id = 1;  すべての版（_since・_until 付き）
+  INSERT INTO t SELECT * FROM t AS OF '...' WHERE id = 1;  消した行を戻す
+  PURGE HISTORY t [BEFORE '2026-11-01'];      古い履歴を消す
+トランザクション:
+  BEGIN;  ...;  COMMIT;   （ROLLBACK で取り消し。プロンプトが hakodb*> になります）
+関数: COUNT SUM AVG MIN MAX / UPPER LOWER LENGTH ABS ROUND COALESCE CONCAT NOW
 終了: exit"
     );
 }

@@ -16,11 +16,25 @@ pub struct Column {
 }
 
 #[derive(Debug, Clone)]
+pub struct IndexMeta {
+    pub name: String,
+    /// 列の位置
+    pub column: usize,
+    pub unique: bool,
+    /// B+木の根のページ
+    pub root: PageId,
+}
+
+/// 主キーに自動で作るインデックスの名前
+pub const PRIMARY: &str = "PRIMARY";
+
+#[derive(Debug, Clone)]
 pub struct TableMeta {
     pub name: String,
     pub columns: Vec<Column>,
     pub first_page: PageId,
     pub last_page: PageId,
+    pub indexes: Vec<IndexMeta>,
 }
 
 impl TableMeta {
@@ -30,8 +44,10 @@ impl TableMeta {
             .position(|c| c.name.eq_ignore_ascii_case(name))
     }
 
-    pub fn pk_index(&self) -> Option<usize> {
-        self.columns.iter().position(|c| c.primary_key)
+    pub fn index_pos(&self, name: &str) -> Option<usize> {
+        self.indexes
+            .iter()
+            .position(|i| i.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -102,7 +118,7 @@ impl Catalog {
 
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        put_str(&mut out, "hakodb-catalog-v1");
+        put_str(&mut out, "hakodb-catalog-v2");
         out.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
         for t in &self.tables {
             put_str(&mut out, &t.name);
@@ -114,13 +130,20 @@ impl Catalog {
                 out.push(c.ty.to_u8());
                 out.push((c.primary_key as u8) | ((c.not_null as u8) << 1));
             }
+            out.extend_from_slice(&(t.indexes.len() as u32).to_le_bytes());
+            for ix in &t.indexes {
+                put_str(&mut out, &ix.name);
+                out.extend_from_slice(&(ix.column as u32).to_le_bytes());
+                out.push(ix.unique as u8);
+                out.extend_from_slice(&ix.root.to_le_bytes());
+            }
         }
         out
     }
 
     fn decode(bytes: &[u8]) -> Result<Catalog> {
         let mut r = Reader { b: bytes, p: 0 };
-        if r.str()? != "hakodb-catalog-v1" {
+        if r.str()? != "hakodb-catalog-v2" {
             return Err(DbError::Corrupt("カタログの版が違います".into()));
         }
         let nt = r.u32()?;
@@ -143,11 +166,29 @@ impl Catalog {
                     not_null: flags & 2 != 0,
                 });
             }
+            let ni = r.u32()?;
+            let mut indexes = Vec::new();
+            for _ in 0..ni {
+                let iname = r.str()?;
+                let column = r.u32()? as usize;
+                if column >= columns.len() {
+                    return Err(DbError::Corrupt("インデックスの列が不正です".into()));
+                }
+                let unique = r.u8()? != 0;
+                let root = r.u32()?;
+                indexes.push(IndexMeta {
+                    name: iname,
+                    column,
+                    unique,
+                    root,
+                });
+            }
             tables.push(TableMeta {
                 name,
                 columns,
                 first_page,
                 last_page,
+                indexes,
             });
         }
         Ok(Catalog { tables })

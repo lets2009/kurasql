@@ -16,7 +16,7 @@ pub enum Statement {
     Insert {
         table: String,
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Expr>>,
+        source: InsertSource,
     },
     Select(Select),
     Update {
@@ -30,6 +30,43 @@ pub enum Statement {
     },
     ShowTables,
     Describe(String),
+    CreateIndex {
+        name: String,
+        table: String,
+        column: String,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+        table: Option<String>,
+    },
+    /// 検索の計画を見る
+    Explain(Box<Statement>),
+    Begin,
+    Commit,
+    Rollback,
+    /// 古い履歴を消す
+    PurgeHistory {
+        table: String,
+        before: Option<Expr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expr>>),
+    Select(Box<Select>),
+}
+
+/// どの時点の行を見るか
+#[derive(Debug, Clone)]
+pub enum VersionSpec {
+    /// 今の行
+    Current,
+    /// ある時点の行（AS OF '2026-12-01 10:00'）
+    AsOf(Expr),
+    /// すべての版（ALL VERSIONS）
+    All,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +81,7 @@ pub struct ColumnDef {
 pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: Option<String>,
+    pub version: VersionSpec,
     pub where_: Option<Expr>,
     /// (式, 降順か)
     pub order_by: Vec<(Expr, bool)>,
@@ -147,6 +185,18 @@ impl Expr {
         Expr::Unary {
             op: UnaryOp::Not,
             expr: Box::new(e),
+        }
+    }
+
+    /// 列を参照しているか（name が None なら、どれか 1 つでも）
+    pub fn refers(&self, name: Option<&str>) -> bool {
+        match self {
+            Expr::Literal(_) => false,
+            Expr::Column(c) => name.is_none_or(|n| c.eq_ignore_ascii_case(n)),
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => expr.refers(name),
+            Expr::Binary { left, right, .. } => left.refers(name) || right.refers(name),
+            Expr::Like { expr, pattern, .. } => expr.refers(name) || pattern.refers(name),
+            Expr::Function { args, .. } => args.iter().any(|a| a.refers(name)),
         }
     }
 

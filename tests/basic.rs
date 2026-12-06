@@ -144,11 +144,12 @@ fn drop_table_reuses_pages() {
     let f = TempFile::new();
     let mut db = Database::open(&f.0).unwrap();
     let fill = |db: &mut Database| {
-        db.execute("CREATE TABLE big (id INT, s TEXT)").unwrap();
+        db.execute("CREATE TABLE big (id INT, s TEXT); BEGIN").unwrap();
         for i in 0..300 {
             db.execute(&format!("INSERT INTO big VALUES ({i}, '{}')", "x".repeat(100)))
                 .unwrap();
         }
+        db.execute("COMMIT").unwrap();
     };
     fill(&mut db);
     let pages = db.page_count();

@@ -157,3 +157,24 @@ pub fn free_chain(pager: &mut Pager, first: PageId) -> Result<()> {
     }
     Ok(())
 }
+
+/// 1 行を読む（消えていれば None）
+pub fn get(pager: &mut Pager, rid: RowId) -> Result<Option<Vec<u8>>> {
+    let b = pager.page(rid.page)?;
+    if rid.slot as usize >= get_u16(b, 4) as usize {
+        return Ok(None);
+    }
+    let (off, len) = slot(b, rid.slot as usize);
+    Ok(if off == 0 { None } else { Some(b[off..off + len].to_vec()) })
+}
+
+/// 行の一部をその場で書き換える（長さは変えない）
+pub fn write_at(pager: &mut Pager, rid: RowId, pos: usize, bytes: &[u8]) -> Result<()> {
+    let b = pager.page_mut(rid.page)?;
+    let (off, len) = slot(b, rid.slot as usize);
+    if off == 0 || pos + bytes.len() > len {
+        return Err(crate::error::DbError::Corrupt("書き換える行がありません".into()));
+    }
+    b[off + pos..off + pos + bytes.len()].copy_from_slice(bytes);
+    Ok(())
+}

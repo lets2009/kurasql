@@ -6,6 +6,7 @@
 //! db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").unwrap();
 //! ```
 pub mod ast;
+pub mod btree;
 pub mod catalog;
 pub mod error;
 mod eval;
@@ -15,6 +16,7 @@ pub mod heap;
 pub mod lexer;
 pub mod pager;
 pub mod parser;
+pub mod time;
 pub mod value;
 
 use std::path::Path;
@@ -41,27 +43,96 @@ pub enum Output {
 pub struct Database {
     pager: pager::Pager,
     catalog: catalog::Catalog,
+    /// BEGIN の後か
+    in_txn: bool,
+    /// このトランザクションで書き込む時刻（履歴用）
+    txn_ts: Option<i64>,
 }
 
 impl Database {
-    /// データファイルを開く（無ければ作る）
+    /// データファイルを開く（無ければ作る）。前回落ちていたら直してから開く。
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         let mut pager = pager::Pager::open(path)?;
         let catalog = catalog::Catalog::load(&mut pager)?;
-        Ok(Database { pager, catalog })
+        Ok(Database {
+            pager,
+            catalog,
+            in_txn: false,
+            txn_ts: None,
+        })
     }
 
-    /// 1 つの文を実行する。失敗したらその文の変更はすべて取り消す。
+    /// トランザクションの途中か
+    pub fn in_transaction(&self) -> bool {
+        self.in_txn
+    }
+
+    fn reload_catalog(&mut self) -> Result<()> {
+        self.catalog = catalog::Catalog::load(&mut self.pager)?;
+        Ok(())
+    }
+
+    /// 1 つの文を実行する。
+    /// BEGIN の外では、文ごとに確定する（失敗したら何も変わらない）。
+    /// BEGIN の中で文が失敗したら、その文の変更だけを取り消す。
     pub fn execute_statement(&mut self, stmt: Statement) -> Result<Output> {
-        match self.run(stmt) {
-            Ok(o) => {
-                self.pager.flush()?;
-                Ok(o)
+        match stmt {
+            Statement::Begin => {
+                if self.in_txn {
+                    return error::exec_err("既にトランザクションの途中です（COMMIT か ROLLBACK で終えてください）");
+                }
+                self.in_txn = true;
+                self.txn_ts = None;
+                Ok(Output::Message("トランザクションを始めました".into()))
             }
-            Err(e) => {
+            Statement::Commit => {
+                if !self.in_txn {
+                    return Ok(Output::Message("トランザクションの外です（何もしませんでした）".into()));
+                }
+                self.in_txn = false;
+                self.txn_ts = None;
+                if let Err(e) = self.pager.commit() {
+                    self.pager.rollback()?;
+                    self.reload_catalog()?;
+                    return Err(e);
+                }
+                Ok(Output::Message("確定しました".into()))
+            }
+            Statement::Rollback => {
+                if !self.in_txn {
+                    return Ok(Output::Message("トランザクションの外です（何もしませんでした）".into()));
+                }
+                self.in_txn = false;
+                self.txn_ts = None;
                 self.pager.rollback()?;
-                self.catalog = catalog::Catalog::load(&mut self.pager)?;
-                Err(e)
+                self.reload_catalog()?;
+                Ok(Output::Message("取り消しました".into()))
+            }
+            stmt => {
+                self.pager.begin_statement();
+                let res = self.run(stmt);
+                match res {
+                    Ok(o) => {
+                        self.pager.end_statement();
+                        if !self.in_txn {
+                            self.txn_ts = None;
+                            if let Err(e) = self.pager.commit() {
+                                self.pager.rollback()?;
+                                self.reload_catalog()?;
+                                return Err(e);
+                            }
+                        }
+                        Ok(o)
+                    }
+                    Err(e) => {
+                        self.pager.undo_statement();
+                        self.reload_catalog()?;
+                        if !self.in_txn {
+                            self.txn_ts = None;
+                        }
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -77,5 +148,11 @@ impl Database {
     /// ファイルのページ数（確認用）
     pub fn page_count(&self) -> u32 {
         self.pager.page_count()
+    }
+
+    /// テスト用：トランザクションの変更を WAL にだけ書いて「落ちた」ことにする
+    #[doc(hidden)]
+    pub fn crash_after_wal(mut self) -> Result<()> {
+        self.pager.crash_after_wal()
     }
 }

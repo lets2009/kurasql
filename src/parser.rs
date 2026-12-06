@@ -8,6 +8,7 @@ use crate::value::{DataType, Value};
 const RESERVED: &[&str] = &[
     "FROM", "WHERE", "ORDER", "BY", "LIMIT", "OFFSET", "AS", "AND", "OR", "NOT", "ASC", "DESC",
     "GROUP", "HAVING", "ON", "JOIN", "LIKE", "IS", "NULL", "IN", "BETWEEN", "SET", "VALUES",
+    "ALL", "FOR", "BEFORE",
 ];
 
 /// SQL（; 区切りで複数可）を解析する
@@ -126,10 +127,22 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement> {
         if self.eat_kw("CREATE") {
+            if self.eat_kw("UNIQUE") {
+                self.expect_kw("INDEX")?;
+                return self.create_index(true);
+            }
+            if self.eat_kw("INDEX") {
+                return self.create_index(false);
+            }
             self.expect_kw("TABLE")?;
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("INDEX") {
+                let name = self.ident()?;
+                let table = if self.eat_kw("ON") { Some(self.ident()?) } else { None };
+                return Ok(Statement::DropIndex { name, table });
+            }
             self.expect_kw("TABLE")?;
             let if_exists = if self.eat_kw("IF") {
                 self.expect_kw("EXISTS")?;
@@ -155,6 +168,32 @@ impl Parser {
             let table = self.ident()?;
             let where_ = self.opt_where()?;
             return Ok(Statement::Delete { table, where_ });
+        }
+        if self.eat_kw("EXPLAIN") {
+            return Ok(Statement::Explain(Box::new(self.statement()?)));
+        }
+        if self.eat_kw("BEGIN") || (self.is_kw("START") && self.is_kw_at(1, "TRANSACTION")) {
+            if self.eat_kw("START") {
+                self.advance();
+            } else if !self.eat_kw("WORK") {
+                self.eat_kw("TRANSACTION");
+            }
+            return Ok(Statement::Begin);
+        }
+        if self.eat_kw("COMMIT") {
+            self.eat_kw("WORK");
+            return Ok(Statement::Commit);
+        }
+        if self.eat_kw("ROLLBACK") {
+            self.eat_kw("WORK");
+            return Ok(Statement::Rollback);
+        }
+        if self.eat_kw("PURGE") {
+            self.expect_kw("HISTORY")?;
+            self.eat_kw("FROM");
+            let table = self.ident()?;
+            let before = if self.eat_kw("BEFORE") { Some(self.add_expr()?) } else { None };
+            return Ok(Statement::PurgeHistory { table, before });
         }
         if self.eat_kw("SHOW") {
             self.expect_kw("TABLES")?;
@@ -263,6 +302,24 @@ impl Parser {
         })
     }
 
+    fn create_index(&mut self, unique: bool) -> Result<Statement> {
+        let name = self.ident()?;
+        self.expect_kw("ON")?;
+        let table = self.ident()?;
+        self.expect(&Token::LParen)?;
+        let column = self.ident()?;
+        if self.eat(&Token::Comma) {
+            return syntax_err("複数列のインデックスはまだ作れません");
+        }
+        self.expect(&Token::RParen)?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            column,
+            unique,
+        })
+    }
+
     fn insert(&mut self) -> Result<Statement> {
         let table = self.ident()?;
         let columns = if self.eat(&Token::LParen) {
@@ -278,8 +335,15 @@ impl Parser {
         } else {
             None
         };
+        if self.is_kw("SELECT") {
+            return Ok(Statement::Insert {
+                table,
+                columns,
+                source: InsertSource::Select(Box::new(self.select()?)),
+            });
+        }
         if !self.eat_kw("VALUES") && !self.eat_kw("VALUE") {
-            return self.err("VALUES");
+            return self.err("VALUES か SELECT");
         }
         let mut rows = Vec::new();
         loop {
@@ -300,7 +364,7 @@ impl Parser {
         Ok(Statement::Insert {
             table,
             columns,
-            rows,
+            source: InsertSource::Values(rows),
         })
     }
 
@@ -331,8 +395,28 @@ impl Parser {
                 break;
             }
         }
+        let mut version = VersionSpec::Current;
         let from = if self.eat_kw("FROM") {
             let t = self.ident()?;
+            // 履歴：AS OF 時刻 / ALL VERSIONS / FOR SYSTEM_TIME ...
+            if self.is_kw("AS") && self.is_kw_at(1, "OF") {
+                self.advance();
+                self.advance();
+                version = VersionSpec::AsOf(self.add_expr()?);
+            } else if self.is_kw("ALL") && self.is_kw_at(1, "VERSIONS") {
+                self.advance();
+                self.advance();
+                version = VersionSpec::All;
+            } else if self.eat_kw("FOR") {
+                self.expect_kw("SYSTEM_TIME")?;
+                if self.eat_kw("ALL") {
+                    version = VersionSpec::All;
+                } else {
+                    self.expect_kw("AS")?;
+                    self.expect_kw("OF")?;
+                    version = VersionSpec::AsOf(self.add_expr()?);
+                }
+            }
             // テーブルの別名は受け取って捨てる（テーブル 1 つだけなので）
             if self.eat_kw("AS") || self.at_plain_name() {
                 self.ident()?;
@@ -377,6 +461,7 @@ impl Parser {
         Ok(Select {
             items,
             from,
+            version,
             where_,
             order_by,
             limit,

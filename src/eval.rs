@@ -351,6 +351,10 @@ fn call(name: &str, args: &[Expr], star: bool, ctx: &Ctx) -> Result<Value> {
             }
             Ok(vals.into_iter().find(|v| !v.is_null()).unwrap_or(Value::Null))
         }
+        "NOW" | "CURRENT_TIMESTAMP" => {
+            arg_count(name, &vals, 0, 0)?;
+            Ok(Value::Text(crate::time::format(crate::time::now_micros())))
+        }
         "CONCAT" => {
             if vals.iter().any(|v| v.is_null()) {
                 return Ok(Value::Null);
