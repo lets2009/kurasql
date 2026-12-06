@@ -14,6 +14,25 @@ const RESERVED: &[&str] = &[
     "END", "WITH", "SELECT", "XOR", "DIV", "MOD", "REGEXP", "RLIKE", "ESCAPE", "COLLATE",
 ];
 
+/// 型の名前らしいか（UNIQUE や KEY が列名として使われているかの見分け用）
+#[allow(non_snake_case)]
+fn DataType_like(s: &str) -> bool {
+    TypeInfo::from_parts(s, &[], &[], false).is_ok()
+}
+
+/// 式 1 つを読む（既定値・CHECK の保存した文字列用）
+pub fn parse_expr(sql: &str) -> Result<Expr> {
+    let mut p = Parser {
+        toks: tokenize(sql)?,
+        pos: 0,
+    };
+    let e = p.expr()?;
+    if p.peek() != &Token::Eof {
+        return p.err("式の終わり");
+    }
+    Ok(e)
+}
+
 /// SQL（; 区切りで複数可）を解析する
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
     let mut p = Parser {
@@ -130,11 +149,12 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement> {
         if self.eat_kw("CREATE") {
+            self.eat_kw("TEMPORARY");
             if self.eat_kw("UNIQUE") {
                 self.expect_kw("INDEX")?;
                 return self.create_index(true);
             }
-            if self.eat_kw("INDEX") {
+            if self.eat_kw("INDEX") || self.eat_kw("KEY") {
                 return self.create_index(false);
             }
             self.expect_kw("TABLE")?;
@@ -146,6 +166,7 @@ impl Parser {
                 let table = if self.eat_kw("ON") { Some(self.ident()?) } else { None };
                 return Ok(Statement::DropIndex { name, table });
             }
+            self.eat_kw("TEMPORARY");
             self.expect_kw("TABLE")?;
             let if_exists = if self.eat_kw("IF") {
                 self.expect_kw("EXISTS")?;
@@ -153,8 +174,33 @@ impl Parser {
             } else {
                 false
             };
-            let name = self.ident()?;
-            return Ok(Statement::DropTable { name, if_exists });
+            let names = self.ident_list()?;
+            self.eat_kw("RESTRICT");
+            self.eat_kw("CASCADE");
+            return Ok(Statement::DropTable { names, if_exists });
+        }
+        if self.eat_kw("ALTER") {
+            self.expect_kw("TABLE")?;
+            return self.alter_table();
+        }
+        if self.eat_kw("RENAME") {
+            if !self.eat_kw("TABLE") {
+                self.expect_kw("TABLES")?;
+            }
+            let mut pairs = Vec::new();
+            loop {
+                let a = self.ident()?;
+                self.expect_kw("TO")?;
+                pairs.push((a, self.ident()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            return Ok(Statement::RenameTable(pairs));
+        }
+        if self.eat_kw("TRUNCATE") {
+            self.eat_kw("TABLE");
+            return Ok(Statement::Truncate(self.ident()?));
         }
         if self.eat_kw("INSERT") {
             self.expect_kw("INTO")?;
@@ -199,8 +245,27 @@ impl Parser {
             return Ok(Statement::PurgeHistory { table, before });
         }
         if self.eat_kw("SHOW") {
-            self.expect_kw("TABLES")?;
-            return Ok(Statement::ShowTables);
+            self.eat_kw("FULL");
+            if self.eat_kw("TABLES") {
+                return Ok(Statement::ShowTables);
+            }
+            if self.eat_kw("CREATE") {
+                self.expect_kw("TABLE")?;
+                return Ok(Statement::ShowCreateTable(self.ident()?));
+            }
+            if self.eat_kw("COLUMNS") || self.eat_kw("FIELDS") {
+                if !self.eat_kw("FROM") {
+                    self.expect_kw("IN")?;
+                }
+                return Ok(Statement::ShowColumns(self.ident()?));
+            }
+            if self.eat_kw("INDEX") || self.eat_kw("INDEXES") || self.eat_kw("KEYS") {
+                if !self.eat_kw("FROM") {
+                    self.expect_kw("IN")?;
+                }
+                return Ok(Statement::ShowIndex(self.ident()?));
+            }
+            return self.err("TABLES・CREATE TABLE・COLUMNS・INDEX");
         }
         if self.eat_kw("DESCRIBE") || self.eat_kw("DESC") {
             return Ok(Statement::Describe(self.ident()?));
@@ -208,80 +273,372 @@ impl Parser {
         self.err("SQL 文（SELECT・INSERT・CREATE TABLE など）")
     }
 
-    fn create_table(&mut self) -> Result<Statement> {
-        let if_not_exists = if self.eat_kw("IF") {
+    fn opt_if_not_exists(&mut self) -> Result<bool> {
+        if self.eat_kw("IF") {
             self.expect_kw("NOT")?;
             self.expect_kw("EXISTS")?;
-            true
+            Ok(true)
         } else {
-            false
-        };
+            Ok(false)
+        }
+    }
+
+    fn create_table(&mut self) -> Result<Statement> {
+        let if_not_exists = self.opt_if_not_exists()?;
         let name = self.ident()?;
-        self.expect(&Token::LParen)?;
-        let mut columns: Vec<ColumnDef> = Vec::new();
-        let mut pk_names = Vec::new();
-        loop {
-            if self.is_kw("PRIMARY") && self.is_kw_at(1, "KEY") {
-                // 表の制約として書く PRIMARY KEY (列)
-                self.advance();
-                self.advance();
-                self.expect(&Token::LParen)?;
-                loop {
-                    pk_names.push(self.ident()?);
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
+        let mut ct = CreateTable {
+            name,
+            columns: Vec::new(),
+            constraints: Vec::new(),
+            if_not_exists,
+            auto_increment: None,
+            comment: None,
+            like: None,
+            as_select: None,
+        };
+        if self.eat_kw("LIKE") {
+            ct.like = Some(self.ident()?);
+            return Ok(Statement::CreateTable(Box::new(ct)));
+        }
+        if self.peek() == &Token::LParen && !self.columns_then_select() {
+            self.advance();
+            if self.eat_kw("LIKE") {
+                ct.like = Some(self.ident()?);
                 self.expect(&Token::RParen)?;
-            } else {
-                let cname = self.ident()?;
-                let (ty, info) = self.column_type()?;
-                let mut c = ColumnDef {
-                    name: cname,
-                    ty,
-                    primary_key: false,
-                    not_null: false,
-                    info,
-                };
-                loop {
-                    if self.is_kw("PRIMARY") {
-                        self.advance();
-                        self.expect_kw("KEY")?;
-                        c.primary_key = true;
-                        c.not_null = true;
-                    } else if self.is_kw("NOT") && self.is_kw_at(1, "NULL") {
-                        self.advance();
-                        self.advance();
-                        c.not_null = true;
-                    } else if self.eat_kw("NULL") {
-                    } else {
-                        break;
-                    }
+                return Ok(Statement::CreateTable(Box::new(ct)));
+            }
+            loop {
+                if let Some(c) = self.table_constraint()? {
+                    ct.constraints.push(c);
+                } else {
+                    ct.columns.push(self.column_def()?);
                 }
-                columns.push(c);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        // 表のオプション（ENGINE=InnoDB など）
+        loop {
+            self.eat(&Token::Comma);
+            if self.eat_kw("AUTO_INCREMENT") {
+                self.eat(&Token::Eq);
+                ct.auto_increment = Some(self.uint()? as i64);
+            } else if self.eat_kw("COMMENT") {
+                self.eat(&Token::Eq);
+                ct.comment = Some(self.string()?);
+            } else if self.eat_kw("DEFAULT") || self.is_kw("ENGINE") || self.is_kw("CHARSET") || self.is_kw("COLLATE")
+                || self.is_kw("ROW_FORMAT") || self.is_kw("CHARACTER")
+            {
+                if self.eat_kw("CHARACTER") {
+                    self.expect_kw("SET")?;
+                } else {
+                    self.advance();
+                }
+                self.eat(&Token::Eq);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if self.eat_kw("AS") || self.at_query() || self.peek() == &Token::LParen {
+            ct.as_select = Some(Box::new(self.select()?));
+        }
+        if ct.columns.is_empty() && ct.like.is_none() && ct.as_select.is_none() {
+            return syntax_err("列が 1 つもありません");
+        }
+        Ok(Statement::CreateTable(Box::new(ct)))
+    }
+
+    fn string(&mut self) -> Result<String> {
+        match self.advance() {
+            Token::Str(s) => Ok(s),
+            t => syntax_err(format!("文字列が必要ですが '{t}' がありました")),
+        }
+    }
+
+    /// (列, 列, ...)。長さの指定 col(10) や ASC・DESC は受け取って捨てる
+    fn index_columns(&mut self) -> Result<Vec<String>> {
+        self.expect(&Token::LParen)?;
+        let mut v = Vec::new();
+        loop {
+            v.push(self.ident()?);
+            if self.eat(&Token::LParen) {
+                self.uint()?;
+                self.expect(&Token::RParen)?;
+            }
+            if !self.eat_kw("ASC") {
+                self.eat_kw("DESC");
             }
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        if columns.is_empty() {
-            return syntax_err("列が 1 つもありません");
+        Ok(v)
+    }
+
+    fn ref_action(&mut self) -> Result<RefAction> {
+        if self.eat_kw("CASCADE") {
+            Ok(RefAction::Cascade)
+        } else if self.eat_kw("RESTRICT") {
+            Ok(RefAction::Restrict)
+        } else if self.eat_kw("SET") {
+            if self.eat_kw("DEFAULT") {
+                return syntax_err("ON DELETE SET DEFAULT は使えません（MySQL と同じ）");
+            }
+            self.expect_kw("NULL")?;
+            Ok(RefAction::SetNull)
+        } else {
+            self.expect_kw("NO")?;
+            self.expect_kw("ACTION")?;
+            Ok(RefAction::NoAction)
         }
-        for pk in pk_names {
-            match columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&pk)) {
-                Some(c) => {
-                    c.primary_key = true;
-                    c.not_null = true;
-                }
-                None => return syntax_err(format!("主キーの列 {pk} がありません")),
+    }
+
+    /// REFERENCES 表 (列, ...) [ON DELETE ...] [ON UPDATE ...]
+    fn references(&mut self) -> Result<FkRef> {
+        let table = self.ident()?;
+        let columns = self.index_columns()?;
+        let mut r = FkRef {
+            table,
+            columns,
+            on_delete: RefAction::NoAction,
+            on_update: RefAction::NoAction,
+        };
+        if self.eat_kw("MATCH") {
+            self.ident()?;
+        }
+        while self.is_kw("ON") && (self.is_kw_at(1, "DELETE") || self.is_kw_at(1, "UPDATE")) {
+            self.advance();
+            if self.eat_kw("DELETE") {
+                r.on_delete = self.ref_action()?;
+            } else {
+                self.advance();
+                r.on_update = self.ref_action()?;
             }
         }
-        Ok(Statement::CreateTable {
-            name,
-            columns,
-            if_not_exists,
-        })
+        Ok(r)
+    }
+
+    /// 表の制約なら読む（列の定義なら None で何も読まない）
+    fn table_constraint(&mut self) -> Result<Option<TableConstraint>> {
+        let mut name = None;
+        if self.is_kw("CONSTRAINT") {
+            self.advance();
+            if !(self.is_kw("PRIMARY") || self.is_kw("UNIQUE") || self.is_kw("FOREIGN") || self.is_kw("CHECK")) {
+                name = Some(self.ident()?);
+            }
+        } else if !((self.is_kw("PRIMARY") && self.is_kw_at(1, "KEY"))
+            || (self.is_kw("UNIQUE") && !matches!(self.peek_at(1), Token::Ident(s) if DataType_like(s)))
+            || ((self.is_kw("KEY") || self.is_kw("INDEX")) && !matches!(self.peek_at(1), Token::Ident(s) if DataType_like(s)))
+            || (self.is_kw("FOREIGN") && self.is_kw_at(1, "KEY"))
+            || (self.is_kw("CHECK") && self.peek_at(1) == &Token::LParen)
+            || ((self.is_kw("FULLTEXT") || self.is_kw("SPATIAL")) && !matches!(self.peek_at(1), Token::Ident(s) if DataType_like(s))))
+        {
+            return Ok(None);
+        }
+        let kind = if self.eat_kw("PRIMARY") {
+            self.expect_kw("KEY")?;
+            ConstraintKind::PrimaryKey(self.index_columns()?)
+        } else if self.eat_kw("UNIQUE") {
+            if !self.eat_kw("KEY") {
+                self.eat_kw("INDEX");
+            }
+            let index = if self.peek() != &Token::LParen { Some(self.ident()?) } else { None };
+            ConstraintKind::Unique {
+                index,
+                columns: self.index_columns()?,
+            }
+        } else if self.eat_kw("KEY") || self.eat_kw("INDEX") {
+            let index = if self.peek() != &Token::LParen { Some(self.ident()?) } else { None };
+            ConstraintKind::Index {
+                index,
+                columns: self.index_columns()?,
+            }
+        } else if self.eat_kw("FULLTEXT") || self.eat_kw("SPATIAL") {
+            return syntax_err("FULLTEXT・SPATIAL インデックスはまだ使えません");
+        } else if self.eat_kw("FOREIGN") {
+            self.expect_kw("KEY")?;
+            if self.peek() != &Token::LParen {
+                let n = self.ident()?;
+                name.get_or_insert(n);
+            }
+            let columns = self.index_columns()?;
+            self.expect_kw("REFERENCES")?;
+            ConstraintKind::ForeignKey {
+                columns,
+                refs: self.references()?,
+            }
+        } else {
+            self.expect_kw("CHECK")?;
+            self.expect(&Token::LParen)?;
+            let e = self.expr()?;
+            self.expect(&Token::RParen)?;
+            self.eat_kw("ENFORCED");
+            ConstraintKind::Check(e)
+        };
+        // USING BTREE などは捨てる
+        if self.eat_kw("USING") {
+            self.ident()?;
+        }
+        if self.eat_kw("COMMENT") {
+            self.string()?;
+        }
+        Ok(Some(TableConstraint { name, kind }))
+    }
+
+    /// 列の定義：名前 型 [NOT NULL] [DEFAULT x] [AUTO_INCREMENT] [PRIMARY KEY] ...
+    fn column_def(&mut self) -> Result<ColumnDef> {
+        let name = self.ident()?;
+        let (ty, info) = self.column_type()?;
+        let mut c = ColumnDef::new(name, ty, info);
+        loop {
+            if self.eat_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                c.primary_key = true;
+                c.not_null = true;
+            } else if self.is_kw("NOT") && self.is_kw_at(1, "NULL") {
+                self.advance();
+                self.advance();
+                c.not_null = true;
+            } else if self.eat_kw("NULL") {
+            } else if self.eat_kw("DEFAULT") {
+                c.default = Some(self.unary()?);
+            } else if self.eat_kw("AUTO_INCREMENT") {
+                c.auto_increment = true;
+            } else if self.eat_kw("UNIQUE") {
+                self.eat_kw("KEY");
+                c.unique = true;
+            } else if self.eat_kw("KEY") {
+                c.primary_key = true;
+                c.not_null = true;
+            } else if self.eat_kw("ON") {
+                self.expect_kw("UPDATE")?;
+                c.on_update = Some(self.unary()?);
+            } else if self.eat_kw("COMMENT") {
+                c.comment = Some(self.string()?);
+            } else if self.eat_kw("COLLATE") {
+                self.ident()?;
+            } else if self.eat_kw("CHECK") {
+                self.expect(&Token::LParen)?;
+                c.check = Some(self.expr()?);
+                self.expect(&Token::RParen)?;
+            } else if self.eat_kw("REFERENCES") {
+                c.references = Some(self.references()?);
+            } else if self.eat_kw("CONSTRAINT") {
+                self.ident()?;
+            } else if self.eat_kw("VISIBLE") || self.eat_kw("INVISIBLE") || self.eat_kw("SIGNED") {
+            } else if self.is_kw("GENERATED") || (self.is_kw("AS") && self.peek_at(1) == &Token::LParen) {
+                return syntax_err("生成列（GENERATED・AS (式)）はまだ使えません");
+            } else {
+                break;
+            }
+        }
+        Ok(c)
+    }
+
+    fn column_pos(&mut self) -> Result<ColumnPos> {
+        if self.eat_kw("FIRST") {
+            Ok(ColumnPos::First)
+        } else if self.eat_kw("AFTER") {
+            Ok(ColumnPos::After(self.ident()?))
+        } else {
+            Ok(ColumnPos::End)
+        }
+    }
+
+    fn alter_table(&mut self) -> Result<Statement> {
+        let table = self.ident()?;
+        let mut actions = Vec::new();
+        loop {
+            let a = if self.eat_kw("ADD") {
+                if let Some(c) = self.table_constraint()? {
+                    AlterAction::AddConstraint(c)
+                } else {
+                    self.eat_kw("COLUMN");
+                    if self.peek() == &Token::LParen {
+                        return syntax_err("ADD (列, 列) の書き方はまだ使えません（ADD を列ごとに書いてください）");
+                    }
+                    let def = self.column_def()?;
+                    AlterAction::AddColumn(def, self.column_pos()?)
+                }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("PRIMARY") {
+                    self.expect_kw("KEY")?;
+                    AlterAction::DropPrimaryKey
+                } else if self.eat_kw("INDEX") || self.eat_kw("KEY") {
+                    AlterAction::DropIndex(self.ident()?)
+                } else if self.eat_kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    AlterAction::DropForeignKey(self.ident()?)
+                } else if self.eat_kw("CHECK") {
+                    AlterAction::DropCheck(self.ident()?)
+                } else if self.eat_kw("CONSTRAINT") {
+                    AlterAction::DropConstraint(self.ident()?)
+                } else {
+                    self.eat_kw("COLUMN");
+                    AlterAction::DropColumn(self.ident()?)
+                }
+            } else if self.eat_kw("MODIFY") {
+                self.eat_kw("COLUMN");
+                let def = self.column_def()?;
+                let old = def.name.clone();
+                AlterAction::ChangeColumn(old, def, self.column_pos()?)
+            } else if self.eat_kw("CHANGE") {
+                self.eat_kw("COLUMN");
+                let old = self.ident()?;
+                let def = self.column_def()?;
+                AlterAction::ChangeColumn(old, def, self.column_pos()?)
+            } else if self.eat_kw("RENAME") {
+                if self.eat_kw("COLUMN") {
+                    let a = self.ident()?;
+                    self.expect_kw("TO")?;
+                    AlterAction::RenameColumn(a, self.ident()?)
+                } else if self.eat_kw("INDEX") || self.eat_kw("KEY") {
+                    return syntax_err("RENAME INDEX はまだ使えません");
+                } else {
+                    if !self.eat_kw("TO") {
+                        self.eat_kw("AS");
+                    }
+                    AlterAction::RenameTable(self.ident()?)
+                }
+            } else if self.eat_kw("ALTER") {
+                self.eat_kw("COLUMN");
+                let col = self.ident()?;
+                if self.eat_kw("SET") {
+                    self.expect_kw("DEFAULT")?;
+                    AlterAction::SetDefault(col, Some(self.unary()?))
+                } else {
+                    self.expect_kw("DROP")?;
+                    self.expect_kw("DEFAULT")?;
+                    AlterAction::SetDefault(col, None)
+                }
+            } else if self.eat_kw("AUTO_INCREMENT") {
+                self.eat(&Token::Eq);
+                AlterAction::AutoIncrement(self.uint()? as i64)
+            } else if self.eat_kw("COMMENT") {
+                self.eat(&Token::Eq);
+                AlterAction::Comment(self.string()?)
+            } else if self.is_kw("ENGINE") || self.is_kw("CHARSET") || self.is_kw("COLLATE") || self.is_kw("ROW_FORMAT") || self.is_kw("DEFAULT") || self.is_kw("CONVERT") {
+                // 受け取って捨てる
+                while !matches!(self.peek(), Token::Comma | Token::Semi | Token::Eof) {
+                    self.advance();
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+                continue;
+            } else {
+                return self.err("ADD・DROP・MODIFY・CHANGE・RENAME・ALTER");
+            };
+            actions.push(a);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::AlterTable { table, actions })
     }
 
     /// 型：INT、VARCHAR(50)、DECIMAL(10,2)、ENUM('a','b')、DATETIME(3)、INT UNSIGNED など
@@ -332,18 +689,19 @@ impl Parser {
 
     fn create_index(&mut self, unique: bool) -> Result<Statement> {
         let name = self.ident()?;
+        if self.eat_kw("USING") {
+            self.ident()?;
+        }
         self.expect_kw("ON")?;
         let table = self.ident()?;
-        self.expect(&Token::LParen)?;
-        let column = self.ident()?;
-        if self.eat(&Token::Comma) {
-            return syntax_err("複数列のインデックスはまだ作れません");
+        let columns = self.index_columns()?;
+        if self.eat_kw("USING") {
+            self.ident()?;
         }
-        self.expect(&Token::RParen)?;
         Ok(Statement::CreateIndex {
             name,
             table,
-            column,
+            columns,
             unique,
         })
     }
@@ -1015,9 +1373,12 @@ impl Parser {
                 e = Self::func("JSON_UNQUOTE", vec![e]);
             }
         }
-        // COLLATE は受け取って捨てる
+        // COLLATE：_bin なら大文字・小文字を区別する比べ方にする。ほかは受け取って捨てる
         if self.eat_kw("COLLATE") {
-            self.ident()?;
+            let c = self.ident()?;
+            if c.to_ascii_lowercase().ends_with("_bin") {
+                e = Self::func("CAST", vec![e, Expr::Literal(Value::Text("BINARY".into()))]);
+            }
         }
         Ok(e)
     }
@@ -1076,6 +1437,8 @@ impl Parser {
                         return Ok(Expr::Exists(Box::new(q)));
                     }
                     "CASE" => return self.case_expr(),
+                    // INSERT の VALUES (DEFAULT)・UPDATE SET x = DEFAULT
+                    "DEFAULT" if self.peek() != &Token::LParen => return Ok(Self::func("DEFAULT", vec![])),
                     // DATE '2026-12-01' などの書き方
                     "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" if matches!(self.peek(), Token::Str(_)) => {
                         let Token::Str(v) = self.advance() else { unreachable!() };

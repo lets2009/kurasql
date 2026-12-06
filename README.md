@@ -21,9 +21,12 @@ cargo build --release
 
 | 分類 | 内容 |
 |---|---|
-| 表の定義 | `CREATE TABLE`（`IF NOT EXISTS`・`PRIMARY KEY`・`NOT NULL`・`VARCHAR(50)` などの長さ）、`DROP TABLE [IF EXISTS]`、`SHOW TABLES`、`DESCRIBE` |
-| インデックス | `CREATE [UNIQUE] INDEX`、`DROP INDEX`、主キーは自動。`EXPLAIN` |
-| 追加・更新・削除 | `INSERT ... VALUES`（複数行）、`INSERT ... SELECT`、`UPDATE`、`DELETE`（どれもサブクエリ可） |
+| 表の定義 | `CREATE TABLE`（`IF NOT EXISTS`・`LIKE`・`AS SELECT`・`ENGINE=` などの表オプションは受け付けて無視）、`DROP TABLE [IF EXISTS] a, b`、`TRUNCATE`、`RENAME TABLE`、`SHOW TABLES`・`SHOW CREATE TABLE`・`SHOW COLUMNS`・`SHOW INDEX`、`DESCRIBE` |
+| 列の指定 | `NOT NULL`、`DEFAULT`（値・式・`CURRENT_TIMESTAMP`）、`AUTO_INCREMENT`（`LAST_INSERT_ID()`）、`ON UPDATE CURRENT_TIMESTAMP`、`COMMENT`、`PRIMARY KEY`・`UNIQUE`・`CHECK`・`REFERENCES` |
+| 制約 | 複数列の `PRIMARY KEY`・`UNIQUE`・`KEY`/`INDEX`、`FOREIGN KEY ... REFERENCES ... ON DELETE/UPDATE CASCADE・SET NULL・RESTRICT・NO ACTION`（自分の表への参照・連鎖も可）、`CHECK`、`CONSTRAINT 名前` |
+| ALTER TABLE | `ADD/DROP/MODIFY/CHANGE [COLUMN]`（`FIRST`・`AFTER`）、`RENAME COLUMN`・`RENAME TO`、`ALTER COLUMN ... SET/DROP DEFAULT`、`ADD/DROP INDEX・UNIQUE・PRIMARY KEY・FOREIGN KEY・CHECK・CONSTRAINT`、`AUTO_INCREMENT=`、カンマでまとめて書ける。過去の版（履歴）もそろえて作り直す |
+| インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN` |
+| 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可） |
 | SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合 |
 | 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`、`COUNT(DISTINCT ...)` |
@@ -46,7 +49,7 @@ cargo build --release
 | 分類 | 内容 |
 |---|---|
 | 式 | `= ANY (SELECT ...)`・`ALL`、`JSON_TABLE`、`REGEXP` の後方参照、`INTERVAL '1 2' DAY_HOUR` のような複合単位、`SET` 型の選択肢の検査、`MD5`・`SHA2` |
-| 表の定義 | `ALTER TABLE`（列の追加・削除・変更、名前の変更）、`DEFAULT`、`AUTO_INCREMENT`、`UNIQUE`・`CHECK`・`FOREIGN KEY` 制約、複数列の主キー・インデックス、`TRUNCATE`、`RENAME TABLE` |
+| 表の定義 | 生成列（`GENERATED ALWAYS AS`）、`FULLTEXT` インデックス、`RENAME INDEX`、`ADD (列, 列)` の書き方、列ごとの `COLLATE`（今は受け付けて無視） |
 | 追加・更新 | `INSERT ... ON DUPLICATE KEY UPDATE`、`REPLACE`、`INSERT IGNORE`、`UPDATE`・`DELETE` の `ORDER BY`・`LIMIT`・複数表 |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
 | その他 | ビュー（`CREATE VIEW`）、`SAVEPOINT`、`SHOW CREATE TABLE`・`SHOW COLUMNS` など、`INFORMATION_SCHEMA` |
@@ -56,7 +59,9 @@ cargo build --release
 ### MySQL と違うところ（わざと）
 
 - 型が厳密（INT の列に `'abc'` は入らない。MySQL は 0 にして警告）。数字の文字列（`'5'`）は入る
-- 文字列の比較は大文字・小文字を区別する（MySQL の既定は区別しない）。※どちらにするか要相談
+- 文字列の比較は MySQL の既定と同じく大文字・小文字（と全角・半角の英数字）を区別しない。区別したいときは `BINARY x` か `x COLLATE utf8mb4_bin`。アクセント（é と e）は区別する
+- 列に書いた `REFERENCES`（列の後ろに書く外部キー）も効く（MySQL は無視する）
+- `TRUNCATE`・`DROP TABLE` は履歴も消す
 - `TIMESTAMP` は `DATETIME` と同じ扱い（時差の変換はしない）
 - `\|\|` は文字列をつなぐ（MySQL の既定は OR）
 - `ENUM` の並び順は文字の順（MySQL は選択肢の順）

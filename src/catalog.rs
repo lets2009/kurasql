@@ -1,4 +1,4 @@
-//! カタログ：テーブルと列の定義。データファイルの中にページのつながりとして保存する。
+//! カタログ：テーブル・列・インデックス・制約の定義。データファイルの中にページのつながりとして保存する。
 //!
 //! カタログページの形：0..4 次のページ / 4..8 このページのデータ長 / 8.. データ
 use crate::error::{DbError, Result};
@@ -6,28 +6,104 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
+const VERSION: &str = "hakodb-catalog-v4";
 
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
     pub ty: DataType,
+    /// 主キーの一部か
     pub primary_key: bool,
     pub not_null: bool,
     pub info: TypeInfo,
+    /// 既定値（SQL の式の文字列）
+    pub default: Option<String>,
+    pub auto_increment: bool,
+    /// ON UPDATE の式（CURRENT_TIMESTAMP など）
+    pub on_update: Option<String>,
+    pub comment: String,
+}
+
+impl Column {
+    pub fn new(name: &str, ty: DataType, info: TypeInfo) -> Column {
+        Column {
+            name: name.into(),
+            ty,
+            primary_key: false,
+            not_null: false,
+            info,
+            default: None,
+            auto_increment: false,
+            on_update: None,
+            comment: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct IndexMeta {
     pub name: String,
-    /// 列の位置
-    pub column: usize,
+    /// 列の位置（複数列なら左から）
+    pub columns: Vec<usize>,
     pub unique: bool,
     /// B+木の根のページ
     pub root: PageId,
 }
 
-/// 主キーに自動で作るインデックスの名前
+/// 主キーのインデックスの名前
 pub const PRIMARY: &str = "PRIMARY";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkAction {
+    Restrict,
+    NoAction,
+    Cascade,
+    SetNull,
+}
+
+impl FkAction {
+    pub fn sql(self) -> &'static str {
+        match self {
+            FkAction::Restrict => "RESTRICT",
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Cascade => "CASCADE",
+            FkAction::SetNull => "SET NULL",
+        }
+    }
+    fn to_u8(self) -> u8 {
+        match self {
+            FkAction::Restrict => 0,
+            FkAction::NoAction => 1,
+            FkAction::Cascade => 2,
+            FkAction::SetNull => 3,
+        }
+    }
+    fn from_u8(b: u8) -> FkAction {
+        match b {
+            0 => FkAction::Restrict,
+            2 => FkAction::Cascade,
+            3 => FkAction::SetNull,
+            _ => FkAction::NoAction,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub name: String,
+    /// SQL の式の文字列
+    pub expr: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct TableMeta {
@@ -36,19 +112,37 @@ pub struct TableMeta {
     pub first_page: PageId,
     pub last_page: PageId,
     pub indexes: Vec<IndexMeta>,
+    /// AUTO_INCREMENT で最後に使った値
+    pub auto_inc: i64,
+    pub checks: Vec<Check>,
+    pub fks: Vec<ForeignKey>,
+    pub comment: String,
 }
 
 impl TableMeta {
     pub fn col_index(&self, name: &str) -> Option<usize> {
-        self.columns
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(name))
+        self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
     }
 
     pub fn index_pos(&self, name: &str) -> Option<usize> {
-        self.indexes
-            .iter()
-            .position(|i| i.name.eq_ignore_ascii_case(name))
+        self.indexes.iter().position(|i| i.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn primary(&self) -> Option<&IndexMeta> {
+        self.indexes.iter().find(|i| i.name == PRIMARY)
+    }
+
+    pub fn auto_col(&self) -> Option<usize> {
+        self.columns.iter().position(|c| c.auto_increment)
+    }
+
+    /// 左端がこの列の並びになっているインデックス
+    pub fn index_on(&self, cols: &[usize]) -> Option<&IndexMeta> {
+        self.indexes.iter().find(|i| i.columns.len() >= cols.len() && i.columns[..cols.len()] == *cols)
+    }
+
+    pub fn col_names(&self, cols: &[usize]) -> Vec<String> {
+        cols.iter().map(|&i| self.columns[i].name.clone()).collect()
     }
 }
 
@@ -59,9 +153,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.tables
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables.iter().position(|t| t.name.eq_ignore_ascii_case(name))
     }
 
     pub fn load(pager: &mut Pager) -> Result<Catalog> {
@@ -118,41 +210,66 @@ impl Catalog {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_str(&mut out, "hakodb-catalog-v3");
-        out.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
+        let mut w = Writer(Vec::new());
+        w.str(VERSION);
+        w.u32(self.tables.len() as u32);
         for t in &self.tables {
-            put_str(&mut out, &t.name);
-            out.extend_from_slice(&t.first_page.to_le_bytes());
-            out.extend_from_slice(&t.last_page.to_le_bytes());
-            out.extend_from_slice(&(t.columns.len() as u32).to_le_bytes());
+            w.str(&t.name);
+            w.u32(t.first_page);
+            w.u32(t.last_page);
+            w.i64(t.auto_inc);
+            w.str(&t.comment);
+            w.u32(t.columns.len() as u32);
             for c in &t.columns {
-                put_str(&mut out, &c.name);
-                out.push(c.ty.to_u8());
-                out.push((c.primary_key as u8) | ((c.not_null as u8) << 1));
+                w.str(&c.name);
+                w.u8(c.ty.to_u8());
+                w.u8((c.primary_key as u8) | ((c.not_null as u8) << 1) | ((c.auto_increment as u8) << 2));
+                w.opt(&c.default);
+                w.opt(&c.on_update);
+                w.str(&c.comment);
                 let i = &c.info;
-                put_str(&mut out, &i.display);
-                out.extend_from_slice(&i.len.unwrap_or(u32::MAX).to_le_bytes());
-                out.extend_from_slice(&[i.prec, i.scale, i.fsp, i.int_bits, i.unsigned as u8]);
-                out.extend_from_slice(&(i.enums.len() as u32).to_le_bytes());
+                w.str(&i.display);
+                w.u32(i.len.unwrap_or(u32::MAX));
+                for b in [i.prec, i.scale, i.fsp, i.int_bits, i.unsigned as u8] {
+                    w.u8(b);
+                }
+                w.u32(i.enums.len() as u32);
                 for e in &i.enums {
-                    put_str(&mut out, e);
+                    w.str(e);
                 }
             }
-            out.extend_from_slice(&(t.indexes.len() as u32).to_le_bytes());
+            w.u32(t.indexes.len() as u32);
             for ix in &t.indexes {
-                put_str(&mut out, &ix.name);
-                out.extend_from_slice(&(ix.column as u32).to_le_bytes());
-                out.push(ix.unique as u8);
-                out.extend_from_slice(&ix.root.to_le_bytes());
+                w.str(&ix.name);
+                w.usizes(&ix.columns);
+                w.u8(ix.unique as u8);
+                w.u32(ix.root);
+            }
+            w.u32(t.checks.len() as u32);
+            for c in &t.checks {
+                w.str(&c.name);
+                w.str(&c.expr);
+            }
+            w.u32(t.fks.len() as u32);
+            for f in &t.fks {
+                w.str(&f.name);
+                w.usizes(&f.columns);
+                w.str(&f.ref_table);
+                w.u32(f.ref_columns.len() as u32);
+                for c in &f.ref_columns {
+                    w.str(c);
+                }
+                w.u8(f.on_delete.to_u8());
+                w.u8(f.on_update.to_u8());
             }
         }
-        out
+        w.0
     }
 
     fn decode(bytes: &[u8]) -> Result<Catalog> {
         let mut r = Reader { b: bytes, p: 0 };
-        if r.str()? != "hakodb-catalog-v3" {
+        let v = r.str()?;
+        if v != VERSION {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -161,13 +278,17 @@ impl Catalog {
             let name = r.str()?;
             let first_page = r.u32()?;
             let last_page = r.u32()?;
+            let auto_inc = r.i64()?;
+            let comment = r.str()?;
             let nc = r.u32()?;
             let mut columns = Vec::new();
             for _ in 0..nc {
                 let cname = r.str()?;
-                let ty = DataType::from_u8(r.u8()?)
-                    .ok_or_else(|| DbError::Corrupt("列の型が不明です".into()))?;
+                let ty = DataType::from_u8(r.u8()?).ok_or_else(|| DbError::Corrupt("列の型が不明です".into()))?;
                 let flags = r.u8()?;
+                let default = r.opt()?;
+                let on_update = r.opt()?;
+                let ccomment = r.str()?;
                 let display = r.str()?;
                 let len = r.u32()?;
                 let (prec, scale, fsp, int_bits, unsigned) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()? != 0);
@@ -181,6 +302,7 @@ impl Catalog {
                     ty,
                     primary_key: flags & 1 != 0,
                     not_null: flags & 2 != 0,
+                    auto_increment: flags & 4 != 0,
                     info: TypeInfo {
                         len: (len != u32::MAX).then_some(len),
                         prec,
@@ -191,23 +313,60 @@ impl Catalog {
                         enums,
                         display,
                     },
+                    default,
+                    on_update,
+                    comment: ccomment,
                 });
             }
+            let ncols = columns.len();
+            let check_cols = |v: Vec<usize>| -> Result<Vec<usize>> {
+                if v.iter().all(|&c| c < ncols) {
+                    Ok(v)
+                } else {
+                    Err(DbError::Corrupt("列の番号が不正です".into()))
+                }
+            };
             let ni = r.u32()?;
             let mut indexes = Vec::new();
             for _ in 0..ni {
                 let iname = r.str()?;
-                let column = r.u32()? as usize;
-                if column >= columns.len() {
-                    return Err(DbError::Corrupt("インデックスの列が不正です".into()));
-                }
+                let cols = check_cols(r.usizes()?)?;
                 let unique = r.u8()? != 0;
                 let root = r.u32()?;
                 indexes.push(IndexMeta {
                     name: iname,
-                    column,
+                    columns: cols,
                     unique,
                     root,
+                });
+            }
+            let nch = r.u32()?;
+            let mut checks = Vec::new();
+            for _ in 0..nch {
+                let cname = r.str()?;
+                let expr = r.str()?;
+                checks.push(Check { name: cname, expr });
+            }
+            let nf = r.u32()?;
+            let mut fks = Vec::new();
+            for _ in 0..nf {
+                let fname = r.str()?;
+                let cols = check_cols(r.usizes()?)?;
+                let ref_table = r.str()?;
+                let nr = r.u32()?;
+                let mut ref_columns = Vec::new();
+                for _ in 0..nr {
+                    ref_columns.push(r.str()?);
+                }
+                let on_delete = FkAction::from_u8(r.u8()?);
+                let on_update = FkAction::from_u8(r.u8()?);
+                fks.push(ForeignKey {
+                    name: fname,
+                    columns: cols,
+                    ref_table,
+                    ref_columns,
+                    on_delete,
+                    on_update,
                 });
             }
             tables.push(TableMeta {
@@ -216,15 +375,47 @@ impl Catalog {
                 first_page,
                 last_page,
                 indexes,
+                auto_inc,
+                checks,
+                fks,
+                comment,
             });
         }
         Ok(Catalog { tables })
     }
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn u8(&mut self, b: u8) {
+        self.0.push(b);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn opt(&mut self, s: &Option<String>) {
+        match s {
+            Some(x) => {
+                self.u8(1);
+                self.str(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn usizes(&mut self, v: &[usize]) {
+        self.u32(v.len() as u32);
+        for &x in v {
+            self.u32(x as u32);
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -247,9 +438,18 @@ impl Reader<'_> {
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
     fn str(&mut self) -> Result<String> {
         let n = self.u32()? as usize;
-        String::from_utf8(self.take(n)?.to_vec())
-            .map_err(|_| DbError::Corrupt("カタログの文字が不正です".into()))
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| DbError::Corrupt("カタログの文字が不正です".into()))
+    }
+    fn opt(&mut self) -> Result<Option<String>> {
+        Ok(if self.u8()? == 1 { Some(self.str()?) } else { None })
+    }
+    fn usizes(&mut self) -> Result<Vec<usize>> {
+        let n = self.u32()?;
+        (0..n).map(|_| Ok(self.u32()? as usize)).collect()
     }
 }

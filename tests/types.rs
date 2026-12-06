@@ -71,7 +71,10 @@ fn expressions() {
         // 数字の文字列と数
         ("'5' + 1", "6"),
         ("'10' = 10", "TRUE"),
-        ("'abc' = 'ABC'", "FALSE"),
+        ("'abc' = 'ABC'", "TRUE"),
+        ("'Ａｂｃ' = 'abc'", "TRUE"),
+        ("BINARY 'abc' = 'ABC'", "FALSE"),
+        ("'abc' = 'ABC' COLLATE utf8mb4_bin", "FALSE"),
         // 演算子
         ("5 & 3", "1"),
         ("5 | 3", "7"),

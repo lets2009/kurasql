@@ -4,13 +4,9 @@ use std::fmt;
 
 #[derive(Debug, Clone)]
 pub enum Statement {
-    CreateTable {
-        name: String,
-        columns: Vec<ColumnDef>,
-        if_not_exists: bool,
-    },
+    CreateTable(Box<CreateTable>),
     DropTable {
-        name: String,
+        names: Vec<String>,
         if_exists: bool,
     },
     Insert {
@@ -30,16 +26,25 @@ pub enum Statement {
     },
     ShowTables,
     Describe(String),
+    ShowCreateTable(String),
+    ShowColumns(String),
+    ShowIndex(String),
     CreateIndex {
         name: String,
         table: String,
-        column: String,
+        columns: Vec<String>,
         unique: bool,
     },
     DropIndex {
         name: String,
         table: Option<String>,
     },
+    AlterTable {
+        table: String,
+        actions: Vec<AlterAction>,
+    },
+    RenameTable(Vec<(String, String)>),
+    Truncate(String),
     /// 検索の計画を見る
     Explain(Box<Statement>),
     Begin,
@@ -50,6 +55,78 @@ pub enum Statement {
         table: String,
         before: Option<Expr>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTable {
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    pub constraints: Vec<TableConstraint>,
+    pub if_not_exists: bool,
+    pub auto_increment: Option<i64>,
+    pub comment: Option<String>,
+    /// CREATE TABLE t LIKE 元
+    pub like: Option<String>,
+    /// CREATE TABLE t AS SELECT ...
+    pub as_select: Option<Box<Select>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefAction {
+    Restrict,
+    NoAction,
+    Cascade,
+    SetNull,
+}
+
+#[derive(Debug, Clone)]
+pub struct FkRef {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub on_delete: RefAction,
+    pub on_update: RefAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum ConstraintKind {
+    PrimaryKey(Vec<String>),
+    Unique { index: Option<String>, columns: Vec<String> },
+    Index { index: Option<String>, columns: Vec<String> },
+    ForeignKey { columns: Vec<String>, refs: FkRef },
+    Check(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct TableConstraint {
+    pub name: Option<String>,
+    pub kind: ConstraintKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ColumnPos {
+    End,
+    First,
+    After(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterAction {
+    AddColumn(ColumnDef, ColumnPos),
+    DropColumn(String),
+    /// MODIFY（名前はそのまま）・CHANGE（古い名前, 新しい定義）
+    ChangeColumn(String, ColumnDef, ColumnPos),
+    RenameColumn(String, String),
+    SetDefault(String, Option<Expr>),
+    RenameTable(String),
+    AddConstraint(TableConstraint),
+    DropIndex(String),
+    DropPrimaryKey,
+    DropForeignKey(String),
+    DropCheck(String),
+    /// DROP CONSTRAINT 名前（種類を問わない）
+    DropConstraint(String),
+    AutoIncrement(i64),
+    Comment(String),
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +153,32 @@ pub struct ColumnDef {
     pub primary_key: bool,
     pub not_null: bool,
     pub info: TypeInfo,
+    pub unique: bool,
+    pub default: Option<Expr>,
+    pub auto_increment: bool,
+    pub on_update: Option<Expr>,
+    pub comment: Option<String>,
+    pub check: Option<Expr>,
+    pub references: Option<FkRef>,
+}
+
+impl ColumnDef {
+    pub fn new(name: String, ty: DataType, info: TypeInfo) -> ColumnDef {
+        ColumnDef {
+            name,
+            ty,
+            primary_key: false,
+            not_null: false,
+            info,
+            unique: false,
+            default: None,
+            auto_increment: false,
+            on_update: None,
+            comment: None,
+            check: None,
+            references: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,6 +12,7 @@ mod datefn;
 pub mod decimal;
 pub mod error;
 mod eval;
+mod ddl;
 mod executor;
 mod query;
 pub mod format;
@@ -56,6 +57,10 @@ pub struct Database {
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
     notes: Option<Vec<String>>,
+    /// 最後の INSERT で AUTO_INCREMENT が作った最初の値
+    last_insert_id: i64,
+    /// 外部キーを確かめるか（SET FOREIGN_KEY_CHECKS）
+    fk_checks: bool,
 }
 
 impl Database {
@@ -70,7 +75,19 @@ impl Database {
             txn_ts: None,
             ctes: Vec::new(),
             notes: None,
+            last_insert_id: 0,
+            fk_checks: true,
         })
+    }
+
+    /// 最後の INSERT で AUTO_INCREMENT が作った最初の値（LAST_INSERT_ID()）
+    pub fn last_insert_id(&self) -> i64 {
+        self.last_insert_id
+    }
+
+    pub(crate) fn set_last_insert_id(&mut self, id: i64) {
+        self.last_insert_id = id;
+        eval::LAST_INSERT_ID.with(|c| c.set(id));
     }
 
     /// トランザクションの途中か
@@ -87,6 +104,7 @@ impl Database {
     /// BEGIN の外では、文ごとに確定する（失敗したら何も変わらない）。
     /// BEGIN の中で文が失敗したら、その文の変更だけを取り消す。
     pub fn execute_statement(&mut self, stmt: Statement) -> Result<Output> {
+        eval::LAST_INSERT_ID.with(|c| c.set(self.last_insert_id));
         match stmt {
             Statement::Begin => {
                 if self.in_txn {

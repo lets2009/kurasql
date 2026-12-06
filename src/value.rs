@@ -232,6 +232,26 @@ pub fn parse_number(s: &str) -> Option<Value> {
     Decimal::parse(t).map(Value::Decimal)
 }
 
+/// 文字列の比べ方：大文字・小文字と全角・半角の英数字を区別しない（MySQL の既定に近い）
+pub fn fold_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().flat_map(|c| {
+        let c = match c as u32 {
+            // 全角の英数字・記号を半角に
+            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        };
+        c.to_lowercase()
+    })
+}
+
+pub fn fold(s: &str) -> String {
+    fold_chars(s).collect()
+}
+
+pub fn text_cmp(a: &str, b: &str) -> Ordering {
+    fold_chars(a).cmp(fold_chars(b))
+}
+
 enum Num {
     I(i64),
     D(Decimal),
@@ -341,7 +361,7 @@ impl Value {
         use Value::*;
         match (self, other) {
             (Null, _) | (_, Null) => None,
-            (Text(a), Text(b)) => Some(a.cmp(b)),
+            (Text(a), Text(b)) => Some(text_cmp(a, b)),
             (Bool(a), Bool(b)) => Some(a.cmp(b)),
             (Blob(a), Blob(b)) => Some(a.cmp(b)),
             (Blob(a), Text(b)) => Some(a.as_slice().cmp(b.as_bytes())),

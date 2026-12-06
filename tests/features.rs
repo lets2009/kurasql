@@ -131,8 +131,10 @@ fn unique_index() {
     // 値を入れ替えるのは OK
     db.execute("UPDATE u SET id = 3 - id WHERE id IN (1, 2)").unwrap();
     assert_eq!(one(&mut db, "SELECT mail FROM u WHERE id = 2"), text("a@x"));
-    // 主キーのインデックスは消せない
-    assert!(db.execute("DROP INDEX PRIMARY ON u").is_err());
+    // 主キーを外して付け直す（MySQL と同じく DROP INDEX PRIMARY も使える）
+    db.execute("DROP INDEX `PRIMARY` ON u").unwrap();
+    db.execute("ALTER TABLE u ADD PRIMARY KEY (id)").unwrap();
+    assert!(db.execute("INSERT INTO u VALUES (1, 'q@x')").is_err());
     db.execute("DROP INDEX ux_mail").unwrap();
     db.execute("INSERT INTO u VALUES (8, 'a@x')").unwrap();
 }

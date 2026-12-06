@@ -1,15 +1,16 @@
-//! 実行部：構文木を受け取って、カタログ・ヒープ・インデックスを操作する。
+//! 実行部：追加・更新・削除と、インデックスを使う検索の計画。表の定義は ddl.rs。
 //!
 //! 行は「版」として保存する：[有効になった時刻 8][終わった時刻 8][値...]
 //! 終わった時刻が CURRENT の版が今の行。UPDATE・DELETE は古い版を消さずに終わらせる。
 //! インデックスには今の版だけを入れる。
-use crate::ast::{BinaryOp, ColumnDef, Expr, InsertSource, Statement};
+use crate::ast::{BinaryOp, Expr, InsertSource, Statement};
 use crate::btree;
-use crate::catalog::{Column, IndexMeta, TableMeta, PRIMARY};
+use crate::catalog::{Column, FkAction, ForeignKey, IndexMeta, TableMeta, PRIMARY};
 use crate::error::{exec_err, DbError, Result};
 use crate::eval::{eval, is_true, Ctx, Scope, ScopeCol};
 use crate::heap::{self, RowId};
 use crate::pager::Pager;
+use crate::parser::parse_expr;
 use crate::time;
 use crate::value::{decode_row, encode_row, DataType, Value};
 use crate::{Database, Output};
@@ -20,8 +21,11 @@ pub const CURRENT: i64 = i64::MAX;
 /// 履歴を見るための見えない列
 pub const SINCE: &str = "_since";
 pub const UNTIL: &str = "_until";
+/// 外部キーの連鎖の深さの上限（MySQL と同じ）
+const MAX_CASCADE: usize = 15;
 
 /// 1 つの版
+#[derive(Debug, Clone)]
 pub(crate) struct VRow {
     pub rid: RowId,
     pub since: i64,
@@ -29,7 +33,7 @@ pub(crate) struct VRow {
     pub vals: Vec<Value>,
 }
 
-fn encode_version(since: i64, until: i64, vals: &[Value]) -> Vec<u8> {
+pub(crate) fn encode_version(since: i64, until: i64, vals: &[Value]) -> Vec<u8> {
     let mut b = Vec::with_capacity(16 + vals.len() * 9);
     b.extend_from_slice(&since.to_le_bytes());
     b.extend_from_slice(&until.to_le_bytes());
@@ -118,8 +122,12 @@ fn mentions_history(e: &Expr) -> bool {
     e.refers(Some(SINCE)) || e.refers(Some(UNTIL))
 }
 
+fn is_default_marker(e: &Expr) -> bool {
+    matches!(e, Expr::Function { name, args, .. } if name == "DEFAULT" && args.is_empty())
+}
+
 /// 列の型に合わせ、NOT NULL を確かめる
-fn check_row(t: &TableMeta, vals: Vec<Value>) -> Result<Vec<Value>> {
+pub(crate) fn check_row(t: &TableMeta, vals: Vec<Value>) -> Result<Vec<Value>> {
     t.columns
         .iter()
         .zip(vals)
@@ -133,30 +141,79 @@ fn check_row(t: &TableMeta, vals: Vec<Value>) -> Result<Vec<Value>> {
         .collect()
 }
 
-// ---------- インデックスの更新 ----------
-
-fn dup_error(t: &TableMeta, ix: &IndexMeta, v: &Value) -> DbError {
-    let col = &t.columns[ix.column].name;
-    if ix.name == PRIMARY {
-        DbError::Exec(format!("主キー {col} に {} は既にあります", v.to_sql()))
-    } else {
-        DbError::Exec(format!(
-            "一意インデックス {}（列 {col}）に {} は既にあります",
-            ix.name,
-            v.to_sql()
-        ))
+/// 列の既定値（無ければ None）
+pub(crate) fn default_value(c: &Column) -> Result<Option<Value>> {
+    match &c.default {
+        None => Ok(None),
+        Some(text) => Ok(Some(eval(&parse_expr(text)?, &Ctx::none())?)),
     }
 }
 
+/// CHECK 制約を確かめる（NULL は通す）
+pub(crate) fn check_constraints(t: &TableMeta, vals: &[Value]) -> Result<()> {
+    if t.checks.is_empty() {
+        return Ok(());
+    }
+    let scope = table_scope(t, false);
+    for c in &t.checks {
+        let v = eval(&parse_expr(&c.expr)?, &Ctx::row(&scope, vals, None))?;
+        if !v.is_null() && !is_true(&v) {
+            return exec_err(format!("CHECK 制約 {}（{}）に合いません", c.name, c.expr));
+        }
+    }
+    Ok(())
+}
+
+// ---------- インデックスの更新 ----------
+
+pub(crate) fn key_prefix(vals: &[Value], cols: &[usize]) -> Vec<u8> {
+    let mut k = Vec::new();
+    for &c in cols {
+        btree::encode_value(&vals[c], &mut k);
+    }
+    k
+}
+
+pub(crate) fn index_key(vals: &[Value], cols: &[usize], rid: RowId) -> Vec<u8> {
+    let mut k = key_prefix(vals, cols);
+    k.extend_from_slice(&rid.page.to_be_bytes());
+    k.extend_from_slice(&rid.slot.to_be_bytes());
+    k
+}
+
+fn shown(vals: &[Value], cols: &[usize]) -> String {
+    let v: Vec<String> = cols.iter().map(|&c| vals[c].to_sql()).collect();
+    if v.len() == 1 { v[0].clone() } else { format!("({})", v.join(", ")) }
+}
+
+pub(crate) fn dup_error(t: &TableMeta, ix: &IndexMeta, vals: &[Value]) -> DbError {
+    let cols = t.col_names(&ix.columns).join(", ");
+    let v = shown(vals, &ix.columns);
+    if ix.name == PRIMARY {
+        DbError::Exec(format!("主キー（{cols}）に {v} は既にあります"))
+    } else {
+        DbError::Exec(format!("一意インデックス {}（{cols}）に {v} は既にあります", ix.name))
+    }
+}
+
+/// インデックス 1 つに今の版を足す（一意なら重複を確かめる）
+pub(crate) fn index_add(pager: &mut Pager, t: &mut TableMeta, i: usize, vals: &[Value], rid: RowId) -> Result<()> {
+    let ix = &t.indexes[i];
+    if ix.unique && ix.columns.iter().all(|&c| !vals[c].is_null()) {
+        let prefix = key_prefix(vals, &ix.columns);
+        if btree::contains_prefix(pager, ix.root, &prefix)? {
+            return Err(dup_error(t, ix, vals));
+        }
+    }
+    let key = index_key(vals, &t.indexes[i].columns, rid);
+    btree::insert(pager, &mut t.indexes[i].root, key)
+}
+
 /// 新しい版を入れ、インデックスにも足す
-fn insert_version(pager: &mut Pager, t: &mut TableMeta, ts: i64, vals: &[Value]) -> Result<RowId> {
+pub(crate) fn insert_version(pager: &mut Pager, t: &mut TableMeta, ts: i64, vals: &[Value]) -> Result<RowId> {
     let rid = heap::insert(pager, t, &encode_version(ts, CURRENT, vals))?;
     for i in 0..t.indexes.len() {
-        let v = &vals[t.indexes[i].column];
-        if t.indexes[i].unique && !v.is_null() && btree::contains_value(pager, t.indexes[i].root, v)? {
-            return Err(dup_error(t, &t.indexes[i], v));
-        }
-        btree::insert(pager, &mut t.indexes[i].root, btree::index_key(v, rid))?;
+        index_add(pager, t, i, vals, rid)?;
     }
     Ok(rid)
 }
@@ -164,7 +221,7 @@ fn insert_version(pager: &mut Pager, t: &mut TableMeta, ts: i64, vals: &[Value])
 /// 今の版を終わらせる（同じトランザクションで作った版なら跡形なく消す）
 fn close_version(pager: &mut Pager, t: &TableMeta, r: &VRow, ts: i64) -> Result<()> {
     for ix in &t.indexes {
-        btree::remove(pager, ix.root, &btree::index_key(&r.vals[ix.column], r.rid))?;
+        btree::remove(pager, ix.root, &index_key(&r.vals, &ix.columns, r.rid))?;
     }
     if r.since >= ts {
         heap::delete(pager, r.rid)
@@ -179,8 +236,10 @@ type Bound = Option<(Value, bool)>; // (値, その値を含むか)
 
 pub(crate) enum Plan {
     Full,
+    /// インデックスの左から eq の値で一致させ、次の列を lo〜hi で絞る
     Index {
         ix: usize,
+        eq: Vec<Value>,
         lo: Bound,
         hi: Bound,
     },
@@ -201,7 +260,7 @@ fn split_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// 列の型と比べて、インデックスで正しく探せる値に直す（比べ方が変わるなら None）
-fn compatible(v: Value, c: &Column) -> Option<Value> {
+pub(crate) fn compatible(v: Value, c: &Column) -> Option<Value> {
     let v = match v {
         Value::Text(t) if matches!(c.ty, DataType::Int | DataType::Decimal) => crate::value::parse_number(&t)?,
         v => v,
@@ -213,7 +272,9 @@ fn compatible(v: Value, c: &Column) -> Option<Value> {
         (DataType::Real, Value::Int(i)) => Some(Value::Real(i as f64)),
         (DataType::Real, Value::Real(r)) if !r.is_nan() => Some(Value::Real(r)),
         (DataType::Real, Value::Decimal(d)) => Some(Value::Real(d.to_f64())),
-        (DataType::Decimal, Value::Int(i)) => crate::decimal::Decimal::from_i64(i).rescale_exact(c.info.scale).map(Value::Decimal),
+        (DataType::Decimal, Value::Int(i)) => {
+            crate::decimal::Decimal::from_i64(i).rescale_exact(c.info.scale).map(Value::Decimal)
+        }
         (DataType::Decimal, Value::Decimal(d)) => d.rescale_exact(c.info.scale).map(Value::Decimal),
         (DataType::Text, Value::Text(s)) => Some(Value::Text(s)),
         (DataType::Bool, Value::Bool(b)) => Some(Value::Bool(b)),
@@ -278,34 +339,45 @@ pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
     let Some(w) = where_ else { return Plan::Full };
     let mut conj = Vec::new();
     split_and(w, &mut conj);
-    let mut best: Option<(u8, Plan)> = None;
+    let mut best: Option<(u32, Plan)> = None;
     for (i, ix) in t.indexes.iter().enumerate() {
-        let col = &t.columns[ix.column];
-        let (mut lo, mut hi, mut eq): (Bound, Bound, bool) = (None, None, false);
-        for c in &conj {
-            if let Some((op, v)) = match_cond(c, col) {
-                match op {
-                    BinaryOp::Eq => {
-                        lo = tighten(lo, (v.clone(), true), true);
-                        hi = tighten(hi, (v, true), false);
-                        eq = true;
+        let mut eq = Vec::new();
+        let (mut lo, mut hi): (Bound, Bound) = (None, None);
+        for &col in &ix.columns {
+            let c = &t.columns[col];
+            let (mut clo, mut chi, mut ceq): (Bound, Bound, Option<Value>) = (None, None, None);
+            for x in &conj {
+                if let Some((op, v)) = match_cond(x, c) {
+                    match op {
+                        BinaryOp::Eq => {
+                            ceq.get_or_insert(v);
+                        }
+                        BinaryOp::Gt => clo = tighten(clo, (v, false), true),
+                        BinaryOp::Ge => clo = tighten(clo, (v, true), true),
+                        BinaryOp::Lt => chi = tighten(chi, (v, false), false),
+                        _ => chi = tighten(chi, (v, true), false),
                     }
-                    BinaryOp::Gt => lo = tighten(lo, (v, false), true),
-                    BinaryOp::Ge => lo = tighten(lo, (v, true), true),
-                    BinaryOp::Lt => hi = tighten(hi, (v, false), false),
-                    _ => hi = tighten(hi, (v, true), false),
                 }
             }
+            if let Some(v) = ceq {
+                eq.push(v);
+                continue;
+            }
+            lo = clo;
+            hi = chi;
+            break;
         }
-        let score = match (eq, lo.is_some(), hi.is_some()) {
-            (true, _, _) if ix.unique => 4,
-            (true, _, _) => 3,
-            (_, true, true) => 2,
-            (_, true, _) | (_, _, true) => 1,
-            _ => continue,
+        if eq.is_empty() && lo.is_none() && hi.is_none() {
+            continue;
+        }
+        let full = eq.len() == ix.columns.len();
+        let score = if full && ix.unique {
+            1000
+        } else {
+            eq.len() as u32 * 10 + if lo.is_some() && hi.is_some() { 5 } else if lo.is_some() || hi.is_some() { 3 } else { 0 } + ix.unique as u32
         };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, Plan::Index { ix: i, lo, hi }));
+            best = Some((score, Plan::Index { ix: i, eq, lo, hi }));
         }
     }
     best.map(|(_, p)| p).unwrap_or(Plan::Full)
@@ -314,66 +386,87 @@ pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
 pub(crate) fn describe_plan(t: &TableMeta, p: &Plan) -> String {
     match p {
         Plan::Full => format!("テーブル {} を全件読む", t.name),
-        Plan::Index { ix, lo, hi } => {
+        Plan::Index { ix, eq, lo, hi } => {
             let ix = &t.indexes[*ix];
-            let col = &t.columns[ix.column].name;
-            let cond = match (lo, hi) {
-                (Some((a, true)), Some((b, true))) if a.compare(b) == Some(Ordering::Equal) => {
-                    format!("{col} = {}", a.to_sql())
+            let mut parts: Vec<String> = eq
+                .iter()
+                .enumerate()
+                .map(|(k, v)| format!("{} = {}", t.columns[ix.columns[k]].name, v.to_sql()))
+                .collect();
+            if let Some(&c) = ix.columns.get(eq.len()) {
+                let col = &t.columns[c].name;
+                if let Some((v, inc)) = lo {
+                    parts.push(format!("{col} {} {}", if *inc { ">=" } else { ">" }, v.to_sql()));
                 }
-                _ => {
-                    let mut parts = Vec::new();
-                    if let Some((v, inc)) = lo {
-                        parts.push(format!("{col} {} {}", if *inc { ">=" } else { ">" }, v.to_sql()));
-                    }
-                    if let Some((v, inc)) = hi {
-                        parts.push(format!("{col} {} {}", if *inc { "<=" } else { "<" }, v.to_sql()));
-                    }
-                    parts.join(" AND ")
+                if let Some((v, inc)) = hi {
+                    parts.push(format!("{col} {} {}", if *inc { "<=" } else { "<" }, v.to_sql()));
                 }
-            };
-            format!("インデックス {} で {cond} を探す", ix.name)
+            }
+            format!("インデックス {} で {} を探す", ix.name, parts.join(" AND "))
         }
     }
 }
 
 /// 計画に従って今の版を集める（WHERE の残りの条件は呼び出し側で確かめる）
 pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VRow>> {
-    let Plan::Index { ix, lo, hi } = p else {
+    let Plan::Index { ix, eq, lo, hi } = p else {
         return scan_versions(pager, t, &Version::Current);
     };
     let ix = &t.indexes[*ix];
-    let tag = btree::type_tag(t.columns[ix.column].ty);
-    let lo_b = lo.as_ref().map(|(v, inc)| (btree::value_prefix(v), *inc));
-    let hi_b = hi.as_ref().map(|(v, inc)| (btree::value_prefix(v), *inc));
-    let start = lo_b.as_ref().map(|(b, _)| b.clone()).unwrap_or_else(|| vec![tag]);
+    let mut prefix = Vec::new();
+    for v in eq {
+        btree::encode_value(v, &mut prefix);
+    }
     let mut rids = Vec::new();
-    btree::scan_from(pager, ix.root, &start, |k| {
-        if k[0] != tag {
-            return false;
-        }
-        if let Some((lb, inc)) = &lo_b
-            && !inc
-            && k.starts_with(lb)
-        {
-            return true;
-        }
-        if let Some((hb, inc)) = &hi_b {
-            if k.starts_with(hb) {
-                if !inc {
-                    return false;
-                }
-            } else if k > hb.as_slice() {
+    if lo.is_none() && hi.is_none() {
+        btree::scan_from(pager, ix.root, &prefix, |k| {
+            if !k.starts_with(&prefix) {
                 return false;
             }
-        }
-        rids.push(btree::rid_of(k));
-        true
-    })?;
+            rids.push(btree::rid_of(k));
+            true
+        })?;
+    } else {
+        let tag = btree::type_tag(t.columns[ix.columns[eq.len()]].ty);
+        let with = |v: &Value| {
+            let mut b = prefix.clone();
+            btree::encode_value(v, &mut b);
+            b
+        };
+        let lo_b = lo.as_ref().map(|(v, inc)| (with(v), *inc));
+        let hi_b = hi.as_ref().map(|(v, inc)| (with(v), *inc));
+        let start = lo_b.as_ref().map(|(b, _)| b.clone()).unwrap_or_else(|| {
+            let mut b = prefix.clone();
+            b.push(tag);
+            b
+        });
+        let pl = prefix.len();
+        btree::scan_from(pager, ix.root, &start, |k| {
+            if !k.starts_with(&prefix) || k.get(pl) != Some(&tag) {
+                return false;
+            }
+            if let Some((lb, inc)) = &lo_b
+                && !inc
+                && k.starts_with(lb)
+            {
+                return true;
+            }
+            if let Some((hb, inc)) = &hi_b {
+                if k.starts_with(hb) {
+                    if !inc {
+                        return false;
+                    }
+                } else if k > hb.as_slice() {
+                    return false;
+                }
+            }
+            rids.push(btree::rid_of(k));
+            true
+        })?;
+    }
     let mut out = Vec::with_capacity(rids.len());
     for rid in rids {
-        let bytes = heap::get(pager, rid)?
-            .ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
+        let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
         let r = decode_version(rid, &bytes, t.columns.len())?;
         if r.until == CURRENT {
             out.push(r);
@@ -382,12 +475,14 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
     Ok(out)
 }
 
+fn keys_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.compare(y) == Some(Ordering::Equal))
+}
+
 impl Database {
     /// この文（トランザクション）で書き込む時刻。前回より必ず後にする。
-    fn write_ts(&mut self) -> i64 {
-        let ts = *self
-            .txn_ts
-            .get_or_insert_with(|| time::now_micros().max(self.pager.last_ts() + 1));
+    pub(crate) fn write_ts(&mut self) -> i64 {
+        let ts = *self.txn_ts.get_or_insert_with(|| time::now_micros().max(self.pager.last_ts() + 1));
         if self.pager.last_ts() < ts {
             self.pager.set_last_ts(ts);
         }
@@ -396,44 +491,32 @@ impl Database {
 
     pub(crate) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
-            Statement::CreateTable {
-                name,
-                columns,
-                if_not_exists,
-            } => self.create_table(name, columns, if_not_exists),
-            Statement::DropTable { name, if_exists } => self.drop_table(name, if_exists),
-            Statement::Insert {
-                table,
-                columns,
-                source,
-            } => self.insert(&table, columns, source),
+            Statement::CreateTable(ct) => self.create_table(*ct),
+            Statement::DropTable { names, if_exists } => self.drop_tables(names, if_exists),
+            Statement::Insert { table, columns, source } => self.insert(&table, columns, source),
             Statement::Select(s) => {
                 let (columns, rows) = self.query(*s)?;
                 Ok(Output::Rows { columns, rows })
             }
-            Statement::Update {
-                table,
-                assignments,
-                where_,
-            } => self.update(&table, assignments, where_),
+            Statement::Update { table, assignments, where_ } => self.update(&table, assignments, where_),
             Statement::Delete { table, where_ } => self.delete(&table, where_),
-            Statement::ShowTables => Ok(Output::Rows {
-                columns: vec!["テーブル".into()],
-                rows: self
-                    .catalog
-                    .tables
-                    .iter()
-                    .map(|t| vec![Value::Text(t.name.clone())])
-                    .collect(),
-            }),
+            Statement::ShowTables => {
+                let mut names: Vec<String> = self.catalog.tables.iter().map(|t| t.name.clone()).collect();
+                names.sort_by(|a, b| crate::value::text_cmp(a, b));
+                Ok(Output::Rows {
+                    columns: vec!["テーブル".into()],
+                    rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
+                })
+            }
             Statement::Describe(name) => self.describe(&name),
-            Statement::CreateIndex {
-                name,
-                table,
-                column,
-                unique,
-            } => self.create_index(name, &table, &column, unique),
+            Statement::ShowCreateTable(name) => self.show_create_table(&name),
+            Statement::ShowColumns(name) => self.show_columns(&name),
+            Statement::ShowIndex(name) => self.show_index(&name),
+            Statement::CreateIndex { name, table, columns, unique } => self.create_index(name, &table, columns, unique),
             Statement::DropIndex { name, table } => self.drop_index(&name, table.as_deref()),
+            Statement::AlterTable { table, actions } => self.alter_table(&table, actions),
+            Statement::RenameTable(pairs) => self.rename_tables(pairs),
+            Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),
             Statement::PurgeHistory { table, before } => self.purge_history(&table, before),
             Statement::Begin | Statement::Commit | Statement::Rollback => {
@@ -442,161 +525,8 @@ impl Database {
         }
     }
 
-    fn table_index(&self, name: &str) -> Result<usize> {
-        self.catalog
-            .find(name)
-            .ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))
-    }
-
-    fn describe(&self, name: &str) -> Result<Output> {
-        let t = &self.catalog.tables[self.table_index(name)?];
-        let rows = t
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let ixs: Vec<&IndexMeta> = t.indexes.iter().filter(|x| x.column == i).collect();
-                let key = if c.primary_key {
-                    "主キー".to_string()
-                } else if ixs.iter().any(|x| x.unique) {
-                    "一意".to_string()
-                } else if !ixs.is_empty() {
-                    "索引".to_string()
-                } else {
-                    String::new()
-                };
-                vec![
-                    Value::Text(c.name.clone()),
-                    Value::Text(c.info.display.clone()),
-                    Value::Text(if c.not_null { "不可" } else { "可" }.into()),
-                    Value::Text(key),
-                ]
-            })
-            .collect();
-        Ok(Output::Rows {
-            columns: vec!["列".into(), "型".into(), "NULL".into(), "キー".into()],
-            rows,
-        })
-    }
-
-    fn create_table(&mut self, name: String, defs: Vec<ColumnDef>, if_not_exists: bool) -> Result<Output> {
-        if self.catalog.find(&name).is_some() {
-            if if_not_exists {
-                return Ok(Output::Message(format!("テーブル {name} は既にあります（作りませんでした）")));
-            }
-            return exec_err(format!("テーブル {name} は既にあります"));
-        }
-        for (i, d) in defs.iter().enumerate() {
-            if defs[..i].iter().any(|e| e.name.eq_ignore_ascii_case(&d.name)) {
-                return exec_err(format!("列 {} が 2 回書かれています", d.name));
-            }
-            if d.name.eq_ignore_ascii_case(SINCE) || d.name.eq_ignore_ascii_case(UNTIL) {
-                return exec_err(format!("列名 {} は履歴用に使うので付けられません", d.name));
-            }
-        }
-        if defs.iter().filter(|d| d.primary_key).count() > 1 {
-            return exec_err("主キーは 1 列だけです（複数列の主キーはまだ使えません）");
-        }
-        let mut indexes = Vec::new();
-        if let Some(pk) = defs.iter().position(|d| d.primary_key) {
-            indexes.push(IndexMeta {
-                name: PRIMARY.into(),
-                column: pk,
-                unique: true,
-                root: btree::create(&mut self.pager)?,
-            });
-        }
-        let columns = defs
-            .into_iter()
-            .map(|d| Column {
-                name: d.name,
-                ty: d.ty,
-                primary_key: d.primary_key,
-                not_null: d.not_null,
-                info: d.info,
-            })
-            .collect();
-        self.catalog.tables.push(TableMeta {
-            name: name.clone(),
-            columns,
-            first_page: 0,
-            last_page: 0,
-            indexes,
-        });
-        self.catalog.save(&mut self.pager)?;
-        Ok(Output::Message(format!("テーブル {name} を作りました")))
-    }
-
-    fn drop_table(&mut self, name: String, if_exists: bool) -> Result<Output> {
-        match self.catalog.find(&name) {
-            None if if_exists => Ok(Output::Message(format!("テーブル {name} はありません（何もしませんでした）"))),
-            None => exec_err(format!("テーブル {name} がありません")),
-            Some(i) => {
-                let t = self.catalog.tables.remove(i);
-                heap::free_chain(&mut self.pager, t.first_page)?;
-                for ix in &t.indexes {
-                    btree::free_all(&mut self.pager, ix.root)?;
-                }
-                self.catalog.save(&mut self.pager)?;
-                Ok(Output::Message(format!("テーブル {} を削除しました（履歴も消えます）", t.name)))
-            }
-        }
-    }
-
-    fn create_index(&mut self, name: String, table: &str, column: &str, unique: bool) -> Result<Output> {
-        let ti = self.table_index(table)?;
-        let t = &self.catalog.tables[ti];
-        if t.index_pos(&name).is_some() {
-            return exec_err(format!("インデックス {name} は既にあります"));
-        }
-        let col = t
-            .col_index(column)
-            .ok_or_else(|| DbError::Exec(format!("列 {column} はテーブル {} にありません", t.name)))?;
-        let rows = scan_versions(&mut self.pager, t, &Version::Current)?;
-        let mut ix = IndexMeta {
-            name: name.clone(),
-            column: col,
-            unique,
-            root: btree::create(&mut self.pager)?,
-        };
-        for r in &rows {
-            let v = &r.vals[col];
-            if unique && !v.is_null() && btree::contains_value(&mut self.pager, ix.root, v)? {
-                return Err(dup_error(t, &ix, v));
-            }
-            btree::insert(&mut self.pager, &mut ix.root, btree::index_key(v, r.rid))?;
-        }
-        self.catalog.tables[ti].indexes.push(ix);
-        self.catalog.save(&mut self.pager)?;
-        Ok(Output::Message(format!(
-            "インデックス {name} を作りました（{} 行）",
-            rows.len()
-        )))
-    }
-
-    fn drop_index(&mut self, name: &str, table: Option<&str>) -> Result<Output> {
-        let found = match table {
-            Some(tn) => {
-                let ti = self.table_index(tn)?;
-                self.catalog.tables[ti].index_pos(name).map(|i| (ti, i))
-            }
-            None => self
-                .catalog
-                .tables
-                .iter()
-                .enumerate()
-                .find_map(|(ti, t)| t.index_pos(name).map(|i| (ti, i))),
-        };
-        let Some((ti, i)) = found else {
-            return exec_err(format!("インデックス {name} がありません"));
-        };
-        if self.catalog.tables[ti].indexes[i].name == PRIMARY {
-            return exec_err("主キーのインデックスは消せません");
-        }
-        let ix = self.catalog.tables[ti].indexes.remove(i);
-        btree::free_all(&mut self.pager, ix.root)?;
-        self.catalog.save(&mut self.pager)?;
-        Ok(Output::Message(format!("インデックス {} を削除しました", ix.name)))
+    pub(crate) fn table_index(&self, name: &str) -> Result<usize> {
+        self.catalog.find(name).ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))
     }
 
     fn explain(&mut self, stmt: Statement) -> Result<Output> {
@@ -624,76 +554,302 @@ impl Database {
         })
     }
 
+    // ---------- 追加 ----------
+
     fn insert(&mut self, table: &str, columns: Option<Vec<String>>, source: InsertSource) -> Result<Output> {
         let ti = self.table_index(table)?;
-        // 値を先に計算する
-        let rows: Vec<Vec<Value>> = match source {
+        // 値を先に計算する（None は DEFAULT）
+        let rows: Vec<Vec<Option<Value>>> = match source {
             InsertSource::Values(mut rows) => {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in &mut rows {
                     let mut vals = Vec::with_capacity(r.len());
                     for e in r.iter_mut() {
+                        if is_default_marker(e) {
+                            vals.push(None);
+                            continue;
+                        }
                         self.resolve_subqueries(e, &Scope::default())?;
-                        vals.push(eval(e, &Ctx::none())?);
+                        vals.push(Some(eval(e, &Ctx::none())?));
                     }
                     out.push(vals);
                 }
                 out
             }
-            InsertSource::Select(s) => self.query(*s)?.1,
+            InsertSource::Select(s) => self.query(*s)?.1.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
         };
-        let ts = self.write_ts();
+        let targets = self.target_columns(ti, columns.as_deref())?;
+        self.insert_rows(ti, &targets, rows)
+    }
+
+    pub(crate) fn target_columns(&self, ti: usize, columns: Option<&[String]>) -> Result<Vec<usize>> {
         let t = &self.catalog.tables[ti];
-        let ncols = t.columns.len();
-        let targets: Vec<usize> = match &columns {
+        match columns {
             Some(cs) => {
                 let mut v = Vec::new();
                 for c in cs {
-                    let i = t.col_index(c).ok_or_else(|| {
-                        DbError::Exec(format!("列 {c} はテーブル {} にありません", t.name))
-                    })?;
+                    let i = t.col_index(c).ok_or_else(|| DbError::Exec(format!("列 {c} はテーブル {} にありません", t.name)))?;
                     if v.contains(&i) {
                         return exec_err(format!("列 {c} が 2 回書かれています"));
                     }
                     v.push(i);
                 }
-                v
+                Ok(v)
             }
-            None => (0..ncols).collect(),
-        };
-        let mut new_rows = Vec::with_capacity(rows.len());
+            None => Ok((0..t.columns.len()).collect()),
+        }
+    }
+
+    pub(crate) fn insert_rows(&mut self, ti: usize, targets: &[usize], rows: Vec<Vec<Option<Value>>>) -> Result<Output> {
+        let ts = self.write_ts();
+        let ncols = self.catalog.tables[ti].columns.len();
+        let mut first_id = None;
+        let n = rows.len();
         for (ri, row) in rows.into_iter().enumerate() {
             if row.len() != targets.len() {
-                return exec_err(format!(
-                    "{} 行目：値の数（{}）が列の数（{}）と合いません",
-                    ri + 1,
-                    row.len(),
-                    targets.len()
-                ));
+                return exec_err(format!("{} 行目：値の数（{}）が列の数（{}）と合いません", ri + 1, row.len(), targets.len()));
             }
-            let mut vals = vec![Value::Null; ncols];
-            for (v, &ci) in row.into_iter().zip(&targets) {
+            let mut vals: Vec<Option<Value>> = vec![None; ncols];
+            for (v, &ci) in row.into_iter().zip(targets) {
                 vals[ci] = v;
             }
-            new_rows.push(check_row(t, vals)?);
+            let full = self.complete_row(ti, vals, &mut first_id)?;
+            insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
+            self.check_fk_child(ti, &full)?;
         }
-        // 途中で失敗したら文ごと取り消されるので、そのまま入れていく
-        let n = new_rows.len();
-        let t = &mut self.catalog.tables[ti];
-        for r in &new_rows {
-            insert_version(&mut self.pager, t, ts, r)?;
+        if let Some(id) = first_id {
+            self.set_last_insert_id(id);
         }
         self.catalog.save(&mut self.pager)?;
         Ok(Output::Affected(n))
     }
 
-    /// UPDATE・DELETE の対象の行と、UPDATE なら新しい値を計算する
-    fn plan_changes(
-        &mut self,
-        ti: usize,
-        mut where_: Option<Expr>,
-        mut assigns: Vec<(usize, Expr)>,
-    ) -> Result<Vec<(VRow, Vec<Value>)>> {
+    /// 足りない列を既定値・AUTO_INCREMENT で埋め、型と制約を確かめる
+    pub(crate) fn complete_row(&mut self, ti: usize, vals: Vec<Option<Value>>, first_id: &mut Option<i64>) -> Result<Vec<Value>> {
+        let mut out = Vec::with_capacity(vals.len());
+        {
+            let t = &self.catalog.tables[ti];
+            for (c, v) in t.columns.iter().zip(vals) {
+                out.push(match v {
+                    Some(v) => v,
+                    None if c.auto_increment => Value::Null,
+                    None => match default_value(c)? {
+                        Some(d) => d,
+                        None if c.not_null => {
+                            return exec_err(format!("列 {} に値がありません（既定値がありません）", c.name))
+                        }
+                        None => Value::Null,
+                    },
+                });
+            }
+        }
+        if let Some(ai) = self.catalog.tables[ti].auto_col() {
+            let given = match out[ai].clone().coerce(DataType::Int) {
+                Some(Value::Int(n)) if n != 0 => Some(n),
+                _ if out[ai].is_null() || matches!(out[ai].clone().coerce(DataType::Int), Some(Value::Int(0))) => None,
+                _ => Some(0),
+            };
+            let t = &mut self.catalog.tables[ti];
+            match given {
+                None => {
+                    let next = t.auto_inc.checked_add(1).ok_or_else(|| DbError::Exec("AUTO_INCREMENT の値が上限です".into()))?;
+                    t.auto_inc = next;
+                    out[ai] = Value::Int(next);
+                    first_id.get_or_insert(next);
+                }
+                Some(n) => {
+                    if n > t.auto_inc {
+                        t.auto_inc = n;
+                    }
+                }
+            }
+        }
+        let t = &self.catalog.tables[ti];
+        let out = check_row(t, out)?;
+        check_constraints(t, &out)?;
+        Ok(out)
+    }
+
+    // ---------- 外部キー ----------
+
+    /// cols = vals の今の行
+    pub(crate) fn find_current_eq(&mut self, ti: usize, cols: &[usize], vals: &[Value]) -> Result<Vec<VRow>> {
+        let t = &self.catalog.tables[ti];
+        let rows = match t.indexes.iter().position(|ix| ix.columns.len() >= cols.len() && ix.columns[..cols.len()] == *cols) {
+            Some(ixp) => {
+                let eqv: Option<Vec<Value>> = cols.iter().zip(vals).map(|(&c, v)| compatible(v.clone(), &t.columns[c])).collect();
+                match eqv {
+                    Some(eq) => fetch(&mut self.pager, t, &Plan::Index { ix: ixp, eq, lo: None, hi: None })?,
+                    None => scan_versions(&mut self.pager, t, &Version::Current)?,
+                }
+            }
+            None => scan_versions(&mut self.pager, t, &Version::Current)?,
+        };
+        Ok(rows
+            .into_iter()
+            .filter(|r| keys_equal(&cols.iter().map(|&c| r.vals[c].clone()).collect::<Vec<_>>(), vals))
+            .collect())
+    }
+
+    fn fk_parent(&self, fk: &ForeignKey) -> Result<(usize, Vec<usize>)> {
+        let pti = self.table_index(&fk.ref_table)?;
+        let p = &self.catalog.tables[pti];
+        let cols = fk
+            .ref_columns
+            .iter()
+            .map(|c| p.col_index(c).ok_or_else(|| DbError::Exec(format!("外部キー {} の参照先の列 {c} がありません", fk.name))))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((pti, cols))
+    }
+
+    /// 子の行の外部キーの値が、親の表にあるか
+    pub(crate) fn check_fk_child(&mut self, ti: usize, vals: &[Value]) -> Result<()> {
+        if !self.fk_checks {
+            return Ok(());
+        }
+        let fks = self.catalog.tables[ti].fks.clone();
+        for fk in &fks {
+            let key: Vec<Value> = fk.columns.iter().map(|&c| vals[c].clone()).collect();
+            if key.iter().any(|v| v.is_null()) {
+                continue;
+            }
+            let (pti, pcols) = self.fk_parent(fk)?;
+            if self.find_current_eq(pti, &pcols, &key)?.is_empty() {
+                let shown: Vec<String> = key.iter().map(|v| v.to_sql()).collect();
+                return exec_err(format!(
+                    "外部キー {}：{} に {} がありません",
+                    fk.name,
+                    fk.ref_table,
+                    if shown.len() == 1 { shown[0].clone() } else { format!("({})", shown.join(", ")) }
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// この表を参照している外部キー（子の表の番号と定義）
+    pub(crate) fn referencing(&self, name: &str) -> Vec<(usize, ForeignKey)> {
+        let mut v = Vec::new();
+        for (cti, t) in self.catalog.tables.iter().enumerate() {
+            for fk in &t.fks {
+                if fk.ref_table.eq_ignore_ascii_case(name) {
+                    v.push((cti, fk.clone()));
+                }
+            }
+        }
+        v
+    }
+
+    /// 親の行を消した・キーを変えたときに、子の行を CASCADE・SET NULL・RESTRICT で扱う
+    fn on_parent_change(&mut self, ti: usize, old: &[VRow], new: Option<&[Vec<Value>]>, ts: i64, depth: usize) -> Result<()> {
+        if !self.fk_checks {
+            return Ok(());
+        }
+        if depth > MAX_CASCADE {
+            return exec_err("外部キーの連鎖が深すぎます（15 段まで）");
+        }
+        let name = self.catalog.tables[ti].name.clone();
+        for (cti, fk) in self.referencing(&name) {
+            let (_, pcols) = self.fk_parent(&fk)?;
+            for (k, o) in old.iter().enumerate() {
+                let old_key: Vec<Value> = pcols.iter().map(|&c| o.vals[c].clone()).collect();
+                if old_key.iter().any(|v| v.is_null()) {
+                    continue;
+                }
+                let new_key: Option<Vec<Value>> = new.map(|n| pcols.iter().map(|&c| n[k][c].clone()).collect());
+                if new_key.as_ref().is_some_and(|nk| keys_equal(nk, &old_key)) {
+                    continue;
+                }
+                // ほかの行が同じキーを持っていれば子はそのまま
+                if !self.find_current_eq(ti, &pcols, &old_key)?.is_empty() {
+                    continue;
+                }
+                let children = self.find_current_eq(cti, &fk.columns, &old_key)?;
+                if children.is_empty() {
+                    continue;
+                }
+                let action = if new.is_some() { fk.on_update } else { fk.on_delete };
+                let child_name = self.catalog.tables[cti].name.clone();
+                match action {
+                    FkAction::Restrict | FkAction::NoAction => {
+                        return exec_err(format!(
+                            "外部キー {}：{child_name} の行がこの行を参照しているので{}できません",
+                            fk.name,
+                            if new.is_some() { "キーを変更" } else { "削除" }
+                        ));
+                    }
+                    FkAction::Cascade if new_key.is_none() => self.delete_rows(cti, children, ts, depth + 1)?,
+                    _ => {
+                        let changes = children
+                            .into_iter()
+                            .map(|r| {
+                                let mut v = r.vals.clone();
+                                for (i, &c) in fk.columns.iter().enumerate() {
+                                    v[c] = match (&new_key, action) {
+                                        (Some(nk), FkAction::Cascade) => nk[i].clone(),
+                                        _ => Value::Null,
+                                    };
+                                }
+                                (r, v)
+                            })
+                            .collect();
+                        self.apply_updates(cti, changes, ts, depth + 1)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_rows(&mut self, ti: usize, rows: Vec<VRow>, ts: i64, depth: usize) -> Result<()> {
+        // 連鎖の途中で同じ行がもう消えていることがある
+        let rows: Vec<VRow> = rows
+            .into_iter()
+            .filter(|r| matches!(heap::get(&mut self.pager, r.rid), Ok(Some(b)) if b.len() >= 16 && i64::from_le_bytes(b[8..16].try_into().unwrap()) == CURRENT))
+            .collect();
+        {
+            let t = &self.catalog.tables[ti];
+            for r in &rows {
+                close_version(&mut self.pager, t, r, ts)?;
+            }
+        }
+        self.on_parent_change(ti, &rows, None, ts, depth)
+    }
+
+    /// 行を新しい値に置き換える（型・CHECK・一意・外部キーも確かめる）
+    fn apply_updates(&mut self, ti: usize, changes: Vec<(VRow, Vec<Value>)>, ts: i64, depth: usize) -> Result<()> {
+        let mut olds = Vec::with_capacity(changes.len());
+        let mut news = Vec::with_capacity(changes.len());
+        for (r, nv) in changes {
+            let t = &self.catalog.tables[ti];
+            let nv = check_row(t, nv)?;
+            check_constraints(t, &nv)?;
+            olds.push(r);
+            news.push(nv);
+        }
+        // 先に古い版をすべて終わらせてから新しい版を入れる（主キーの入れ替えもできる）
+        {
+            let t = &self.catalog.tables[ti];
+            for r in &olds {
+                close_version(&mut self.pager, t, r, ts)?;
+            }
+        }
+        for nv in &news {
+            insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, nv)?;
+        }
+        let fk_cols: Vec<usize> = self.catalog.tables[ti].fks.iter().flat_map(|f| f.columns.clone()).collect();
+        for (o, nv) in olds.iter().zip(&news) {
+            if fk_cols.iter().any(|&c| o.vals[c].compare(&nv[c]) != Some(Ordering::Equal)) {
+                self.check_fk_child(ti, nv)?;
+            }
+        }
+        self.on_parent_change(ti, &olds, Some(&news), ts, depth)
+    }
+
+    // ---------- 更新・削除 ----------
+
+    /// UPDATE・DELETE の対象の行と、UPDATE なら新しい値（未検査）を計算する
+    fn plan_changes(&mut self, ti: usize, mut where_: Option<Expr>, mut assigns: Vec<(usize, Expr)>) -> Result<Vec<(VRow, Vec<Value>)>> {
         let t = self.catalog.tables[ti].clone();
         let history = where_.as_ref().is_some_and(mentions_history) || assigns.iter().any(|(_, e)| mentions_history(e));
         let scope = table_scope(&t, history);
@@ -703,6 +859,10 @@ impl Database {
         for (_, e) in &mut assigns {
             self.resolve_subqueries(e, &scope)?;
         }
+        let defaults: Vec<Option<Value>> = assigns
+            .iter()
+            .map(|(ci, e)| if is_default_marker(e) { Ok(Some(default_value(&t.columns[*ci])?.unwrap_or(Value::Null))) } else { Ok(None) })
+            .collect::<Result<_>>()?;
         let rows = fetch(&mut self.pager, &t, &plan(&t, where_.as_ref()))?;
         let needs_sub = where_.as_ref().is_some_and(|w| w.has_subquery()) || assigns.iter().any(|(_, e)| e.has_subquery());
         self.with_sub(needs_sub, |sub| {
@@ -716,10 +876,12 @@ impl Database {
                     continue;
                 }
                 let mut nr = r.vals.clone();
-                for (ci, e) in &assigns {
-                    nr[*ci] = eval(e, &ctx)?;
+                for ((ci, e), d) in assigns.iter().zip(&defaults) {
+                    nr[*ci] = match d {
+                        Some(v) => v.clone(),
+                        None => eval(e, &ctx)?,
+                    };
                 }
-                let nr = check_row(&t, nr)?;
                 out.push((r, nr));
             }
             Ok(out)
@@ -732,46 +894,54 @@ impl Database {
         {
             let t = &self.catalog.tables[ti];
             for (c, e) in assignments {
-                let i = t
-                    .col_index(&c)
-                    .ok_or_else(|| DbError::Exec(format!("列 {c} はテーブル {} にありません", t.name)))?;
+                let i = t.col_index(&c).ok_or_else(|| DbError::Exec(format!("列 {c} はテーブル {} にありません", t.name)))?;
                 assigns.push((i, e));
             }
         }
-        let changes: Vec<(VRow, Vec<Value>)> = self
-            .plan_changes(ti, where_, assigns)?
-            .into_iter()
-            .filter(|(r, nr)| *nr != r.vals)
-            .collect();
+        let assigned: Vec<usize> = assigns.iter().map(|(i, _)| *i).collect();
+        let mut changes = Vec::new();
+        for (r, nr) in self.plan_changes(ti, where_, assigns)? {
+            // 型をそろえてから、変わったかどうかを見る
+            let nr = check_row(&self.catalog.tables[ti], nr)?;
+            if nr == r.vals {
+                continue;
+            }
+            changes.push((r, nr));
+        }
         if changes.is_empty() {
             return Ok(Output::Affected(0));
         }
+        // ON UPDATE CURRENT_TIMESTAMP など
+        let on_update: Vec<(usize, Value)> = self.catalog.tables[ti]
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| c.on_update.is_some() && !assigned.contains(i))
+            .map(|(i, c)| Ok((i, eval(&parse_expr(c.on_update.as_ref().unwrap())?, &Ctx::none())?)))
+            .collect::<Result<_>>()?;
+        for (_, nr) in &mut changes {
+            for (i, v) in &on_update {
+                nr[*i] = v.clone();
+            }
+        }
+        let n = changes.len();
         let ts = self.write_ts();
-        // 先に古い版をすべて終わらせてから新しい版を入れる（主キーの入れ替えもできる）
-        let t = &self.catalog.tables[ti];
-        for (r, _) in &changes {
-            close_version(&mut self.pager, t, r, ts)?;
-        }
-        let t = &mut self.catalog.tables[ti];
-        for (_, nr) in &changes {
-            insert_version(&mut self.pager, t, ts, nr)?;
-        }
+        self.apply_updates(ti, changes, ts, 0)?;
         self.catalog.save(&mut self.pager)?;
-        Ok(Output::Affected(changes.len()))
+        Ok(Output::Affected(n))
     }
 
     fn delete(&mut self, table: &str, where_: Option<Expr>) -> Result<Output> {
         let ti = self.table_index(table)?;
-        let hits = self.plan_changes(ti, where_, Vec::new())?;
+        let hits: Vec<VRow> = self.plan_changes(ti, where_, Vec::new())?.into_iter().map(|(r, _)| r).collect();
         if hits.is_empty() {
             return Ok(Output::Affected(0));
         }
+        let n = hits.len();
         let ts = self.write_ts();
-        let t = &self.catalog.tables[ti];
-        for (r, _) in &hits {
-            close_version(&mut self.pager, t, r, ts)?;
-        }
-        Ok(Output::Affected(hits.len()))
+        self.delete_rows(ti, hits, ts, 0)?;
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Affected(n))
     }
 
     fn purge_history(&mut self, table: &str, before: Option<Expr>) -> Result<Output> {

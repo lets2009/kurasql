@@ -69,9 +69,10 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(&b.to_be_bytes());
         }
         // 0x00 は 0x00 0xFF にし、終わりを 0x00 0x00 で示す（別の値の頭と重ならない）
+        // 文字列は大文字・小文字をそろえた形で入れる（比べ方と同じ順にするため）
         Value::Text(s) => {
             out.push(4);
-            put_escaped(out, s.as_bytes());
+            put_escaped(out, crate::value::fold(s).as_bytes());
         }
         Value::Json(s) => {
             out.push(10);
@@ -366,6 +367,16 @@ pub fn contains_value(pager: &mut Pager, root: PageId, v: &Value) -> Result<bool
     let mut found = false;
     scan_from(pager, root, &prefix, |k| {
         found = k.starts_with(&prefix);
+        false
+    })?;
+    Ok(found)
+}
+
+/// この先頭を持つキーが 1 つでもあるか（複数列のキーの重複を調べる）
+pub fn contains_prefix(pager: &mut Pager, root: PageId, prefix: &[u8]) -> Result<bool> {
+    let mut found = false;
+    scan_from(pager, root, prefix, |k| {
+        found = k.starts_with(prefix);
         false
     })?;
     Ok(found)

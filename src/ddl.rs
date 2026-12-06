@@ -1,0 +1,1035 @@
+//! 表の定義：CREATE・DROP・ALTER・RENAME・TRUNCATE・インデックス・SHOW。
+use crate::ast::{AlterAction, ColumnDef, ColumnPos, ConstraintKind, CreateTable, RefAction, TableConstraint};
+use crate::btree;
+use crate::catalog::{Check, Column, FkAction, ForeignKey, IndexMeta, TableMeta, PRIMARY};
+use crate::decimal::Decimal;
+use crate::error::{exec_err, DbError, Result};
+use crate::eval::{eval, Ctx};
+use crate::executor::{check_constraints, default_value, encode_version, index_add, scan_versions, table_scope, Version, CURRENT, SINCE, UNTIL};
+use crate::heap;
+use crate::parser::parse_expr;
+use crate::value::{DataType, TypeInfo, Value};
+use crate::{Database, Output};
+
+fn fk_action(a: RefAction) -> FkAction {
+    match a {
+        RefAction::Restrict => FkAction::Restrict,
+        RefAction::NoAction => FkAction::NoAction,
+        RefAction::Cascade => FkAction::Cascade,
+        RefAction::SetNull => FkAction::SetNull,
+    }
+}
+
+/// 列の定義から列を作る（既定値の検査もする）
+fn column_from_def(d: &ColumnDef) -> Result<Column> {
+    if d.name.eq_ignore_ascii_case(SINCE) || d.name.eq_ignore_ascii_case(UNTIL) {
+        return exec_err(format!("列名 {} は履歴用に使うので付けられません", d.name));
+    }
+    let mut c = Column::new(&d.name, d.ty, d.info.clone());
+    c.not_null = d.not_null || d.primary_key;
+    c.auto_increment = d.auto_increment;
+    if c.auto_increment && c.ty != DataType::Int {
+        return exec_err(format!("AUTO_INCREMENT は整数の列だけに付けられます（列 {}）", c.name));
+    }
+    if let Some(e) = &d.default {
+        let v = eval(e, &Ctx::none()).map_err(|x| DbError::Exec(format!("列 {} の既定値：{x}", c.name)))?;
+        if v.is_null() {
+            if c.not_null {
+                return exec_err(format!("NOT NULL の列 {} の既定値に NULL は使えません", c.name));
+            }
+        } else {
+            v.fit(c.ty, &c.info).map_err(|m| DbError::Exec(format!("列 {} の既定値：{m}", c.name)))?;
+        }
+        c.default = Some(e.to_string());
+    }
+    if let Some(e) = &d.on_update {
+        if c.ty != DataType::DateTime {
+            return exec_err(format!("ON UPDATE は DATETIME・TIMESTAMP の列だけに付けられます（列 {}）", c.name));
+        }
+        c.on_update = Some(e.to_string());
+    }
+    c.comment = d.comment.clone().unwrap_or_default();
+    Ok(c)
+}
+
+/// 列に書いた PRIMARY KEY・UNIQUE・CHECK・REFERENCES を表の制約にする
+fn column_constraints(d: &ColumnDef) -> Vec<TableConstraint> {
+    let mut v = Vec::new();
+    let one = || vec![d.name.clone()];
+    if d.primary_key {
+        v.push(TableConstraint { name: None, kind: ConstraintKind::PrimaryKey(one()) });
+    }
+    if d.unique {
+        v.push(TableConstraint { name: None, kind: ConstraintKind::Unique { index: None, columns: one() } });
+    }
+    if let Some(e) = &d.check {
+        v.push(TableConstraint { name: None, kind: ConstraintKind::Check(e.clone()) });
+    }
+    if let Some(r) = &d.references {
+        v.push(TableConstraint { name: None, kind: ConstraintKind::ForeignKey { columns: one(), refs: r.clone() } });
+    }
+    v
+}
+
+fn constraint_order(c: &TableConstraint) -> u8 {
+    match c.kind {
+        ConstraintKind::PrimaryKey(_) => 0,
+        ConstraintKind::Unique { .. } | ConstraintKind::Index { .. } => 1,
+        ConstraintKind::ForeignKey { .. } => 2,
+        ConstraintKind::Check(_) => 3,
+    }
+}
+
+/// 重ならないインデックス名
+fn free_index_name(t: &TableMeta, base: &str) -> String {
+    if t.index_pos(base).is_none() {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base}_{n}")).find(|n| t.index_pos(n).is_none()).unwrap()
+}
+
+/// NOT NULL の列を後から足したときに、今ある行に入れる値（MySQL と同じ）
+fn implicit_zero(c: &Column) -> Result<Value> {
+    Ok(match c.ty {
+        DataType::Int => Value::Int(0),
+        DataType::Real => Value::Real(0.0),
+        DataType::Decimal => Value::Decimal(Decimal::new(0, c.info.scale)),
+        DataType::Text => Value::Text(c.info.enums.first().cloned().unwrap_or_default()),
+        DataType::Bool => Value::Bool(false),
+        DataType::Blob => Value::Blob(Vec::new()),
+        _ => return exec_err(format!("列 {} は NOT NULL です。既定値（DEFAULT）を指定してください", c.name)),
+    })
+}
+
+/// CREATE TABLE ... AS SELECT の列の型を値から決める
+fn infer_type<'a>(vals: impl Iterator<Item = &'a Value>) -> (DataType, TypeInfo) {
+    let mut kind: Option<DataType> = None;
+    let (mut ip, mut sc) = (1u32, 0u8);
+    for v in vals {
+        let k = match v {
+            Value::Null => continue,
+            Value::Int(_) => DataType::Int,
+            Value::Real(_) => DataType::Real,
+            Value::Decimal(d) => {
+                ip = ip.max(d.int_digits());
+                sc = sc.max(d.s);
+                DataType::Decimal
+            }
+            Value::Text(_) => DataType::Text,
+            Value::Bool(_) => DataType::Bool,
+            Value::Date(_) => DataType::Date,
+            Value::DateTime(_) => DataType::DateTime,
+            Value::Time(_) => DataType::Time,
+            Value::Blob(_) => DataType::Blob,
+            Value::Json(_) => DataType::Json,
+        };
+        kind = Some(match (kind, k) {
+            (None, k) => k,
+            (Some(a), b) if a == b => a,
+            (Some(DataType::Int), DataType::Decimal) | (Some(DataType::Decimal), DataType::Int) => DataType::Decimal,
+            (Some(DataType::Int | DataType::Decimal | DataType::Real), DataType::Int | DataType::Decimal | DataType::Real) => {
+                DataType::Real
+            }
+            _ => DataType::Text,
+        });
+    }
+    let (name, nums): (&str, Vec<i64>) = match kind.unwrap_or(DataType::Text) {
+        DataType::Int => ("BIGINT", vec![]),
+        DataType::Real => ("DOUBLE", vec![]),
+        DataType::Decimal => ("DECIMAL", vec![(ip + sc as u32).clamp(1, 38) as i64, sc as i64]),
+        DataType::Bool => ("BOOL", vec![]),
+        DataType::Date => ("DATE", vec![]),
+        DataType::DateTime => ("DATETIME", vec![6]),
+        DataType::Time => ("TIME", vec![6]),
+        DataType::Blob => ("BLOB", vec![]),
+        DataType::Json => ("JSON", vec![]),
+        DataType::Text => ("TEXT", vec![]),
+    };
+    TypeInfo::from_parts(name, &nums, &[], false).unwrap()
+}
+
+fn quote(n: &str) -> String {
+    format!("`{}`", n.replace('`', "``"))
+}
+
+fn quote_list(names: &[String]) -> String {
+    names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(",")
+}
+
+/// CHECK の式の中の列名を変える
+fn rename_in_expr(text: &str, old: &str, new: &str) -> Result<String> {
+    fn walk(e: &mut crate::ast::Expr, old: &str, new: &str) {
+        if let crate::ast::Expr::Column { name, .. } = e
+            && name.eq_ignore_ascii_case(old)
+        {
+            *name = new.to_string();
+        }
+        for c in e.children_mut() {
+            walk(c, old, new);
+        }
+    }
+    let mut e = parse_expr(text)?;
+    walk(&mut e, old, new);
+    Ok(e.to_string())
+}
+
+/// 列の番号が変わったとき、インデックス・外部キーの列の番号を直す（None は消えた列）
+fn remap_columns(t: &mut TableMeta, f: impl Fn(usize) -> Option<usize>) {
+    for ix in &mut t.indexes {
+        ix.columns = ix.columns.iter().filter_map(|&c| f(c)).collect();
+    }
+    t.indexes.retain(|ix| !ix.columns.is_empty());
+    for fk in &mut t.fks {
+        fk.columns = fk.columns.iter().filter_map(|&c| f(c)).collect();
+    }
+}
+
+fn position(t: &TableMeta, pos: &ColumnPos) -> Result<usize> {
+    Ok(match pos {
+        ColumnPos::End => t.columns.len(),
+        ColumnPos::First => 0,
+        ColumnPos::After(n) => t.col_index(n).ok_or_else(|| DbError::Exec(format!("列 {n} がありません")))? + 1,
+    })
+}
+
+impl Database {
+    /// 表の制約を 1 つ足す（インデックスは root = 0 で足し、後で fill_new_indexes が作る）
+    fn apply_constraint(&self, t: &mut TableMeta, c: TableConstraint) -> Result<()> {
+        let cols = |t: &TableMeta, names: &[String]| -> Result<Vec<usize>> {
+            let mut v = Vec::new();
+            for n in names {
+                let i = t.col_index(n).ok_or_else(|| DbError::Exec(format!("列 {n} は表 {} にありません", t.name)))?;
+                if v.contains(&i) {
+                    return exec_err(format!("列 {n} が 2 回書かれています"));
+                }
+                v.push(i);
+            }
+            Ok(v)
+        };
+        let is_unique = matches!(c.kind, ConstraintKind::Unique { .. });
+        match c.kind {
+            ConstraintKind::PrimaryKey(names) => {
+                if t.primary().is_some() {
+                    return exec_err("主キーは 1 つだけです（既にあります）");
+                }
+                let cs = cols(t, &names)?;
+                for &i in &cs {
+                    t.columns[i].primary_key = true;
+                    t.columns[i].not_null = true;
+                }
+                t.indexes.insert(0, IndexMeta { name: PRIMARY.into(), columns: cs, unique: true, root: 0 });
+            }
+            ConstraintKind::Unique { index, columns } | ConstraintKind::Index { index, columns } => {
+                let unique = is_unique;
+                let cs = cols(t, &columns)?;
+                let base = index.or(c.name).unwrap_or_else(|| t.columns[cs[0]].name.clone());
+                if base.eq_ignore_ascii_case(PRIMARY) {
+                    return exec_err("インデックス名 PRIMARY は主キーにしか使えません");
+                }
+                let name = free_index_name(t, &base);
+                t.indexes.push(IndexMeta { name, columns: cs, unique, root: 0 });
+            }
+            ConstraintKind::ForeignKey { columns, refs } => {
+                let cs = cols(t, &columns)?;
+                let name = c.name.unwrap_or_else(|| format!("{}_ibfk_{}", t.name, t.fks.len() + 1));
+                if t.fks.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
+                    return exec_err(format!("外部キー {name} は既にあります"));
+                }
+                let parent: TableMeta = if refs.table.eq_ignore_ascii_case(&t.name) {
+                    t.clone()
+                } else {
+                    self.catalog.tables[self.table_index(&refs.table)?].clone()
+                };
+                if refs.columns.len() != cs.len() {
+                    return exec_err(format!("外部キー {name}：列の数が参照先と合いません"));
+                }
+                let pcols = cols(&parent, &refs.columns)?;
+                for (&a, &b) in cs.iter().zip(&pcols) {
+                    let (ca, cb) = (&t.columns[a], &parent.columns[b]);
+                    if ca.ty != cb.ty {
+                        return exec_err(format!(
+                            "外部キー {name}：列 {}（{}）と参照先 {}.{}（{}）の型が違います",
+                            ca.name, ca.info.display, parent.name, cb.name, cb.info.display
+                        ));
+                    }
+                }
+                if parent.index_on(&pcols).is_none() {
+                    return exec_err(format!(
+                        "外部キー {name}：参照先 {}（{}）にインデックスがありません（主キーか UNIQUE にしてください）",
+                        parent.name,
+                        refs.columns.join(", ")
+                    ));
+                }
+                // 子の側にもインデックスを作る（MySQL と同じ）
+                if t.index_on(&cs).is_none() {
+                    let iname = free_index_name(t, &name);
+                    t.indexes.push(IndexMeta { name: iname, columns: cs.clone(), unique: false, root: 0 });
+                }
+                t.fks.push(ForeignKey {
+                    name,
+                    columns: cs,
+                    ref_table: parent.name.clone(),
+                    ref_columns: parent.col_names(&pcols),
+                    on_delete: fk_action(refs.on_delete),
+                    on_update: fk_action(refs.on_update),
+                });
+            }
+            ConstraintKind::Check(e) => {
+                let scope = table_scope(t, false);
+                fn cols_ok(e: &crate::ast::Expr, s: &crate::eval::Scope) -> Result<()> {
+                    if let crate::ast::Expr::Column { table, name } = e {
+                        s.find(table.as_deref(), name)?;
+                    }
+                    if e.has_subquery() || e.has_aggregate() {
+                        return exec_err("CHECK にサブクエリや集計関数は使えません");
+                    }
+                    for c in e.children() {
+                        cols_ok(c, s)?;
+                    }
+                    Ok(())
+                }
+                cols_ok(&e, &scope)?;
+                let name = c.name.unwrap_or_else(|| format!("{}_chk_{}", t.name, t.checks.len() + 1));
+                if t.checks.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+                    return exec_err(format!("CHECK 制約 {name} は既にあります"));
+                }
+                t.checks.push(Check { name, expr: e.to_string() });
+            }
+        }
+        Ok(())
+    }
+
+    /// root が 0 のインデックスを作り、今の行を入れる（一意も確かめる）
+    fn fill_new_indexes(&mut self, ti: usize) -> Result<()> {
+        let pending: Vec<usize> = (0..self.catalog.tables[ti].indexes.len()).filter(|&i| self.catalog.tables[ti].indexes[i].root == 0).collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let rows = scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Current)?;
+        for i in pending {
+            let root = btree::create(&mut self.pager)?;
+            self.catalog.tables[ti].indexes[i].root = root;
+            for r in &rows {
+                index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &r.vals, r.rid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// AUTO_INCREMENT の列がキーになっているか、今の行が CHECK・外部キーに合うか
+    fn validate_table(&mut self, ti: usize, data: bool) -> Result<()> {
+        let t = &self.catalog.tables[ti];
+        let autos: Vec<usize> = (0..t.columns.len()).filter(|&i| t.columns[i].auto_increment).collect();
+        if autos.len() > 1 {
+            return exec_err("AUTO_INCREMENT の列は 1 つだけです");
+        }
+        if let Some(&ai) = autos.first()
+            && !t.indexes.iter().any(|ix| ix.columns.first() == Some(&ai))
+        {
+            return exec_err(format!(
+                "AUTO_INCREMENT の列 {} は主キーか、インデックスの最初の列にしてください",
+                t.columns[ai].name
+            ));
+        }
+        if data {
+            let rows = scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Current)?;
+            for r in &rows {
+                check_constraints(&self.catalog.tables[ti], &r.vals)?;
+                self.check_fk_child(ti, &r.vals)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_table(&mut self, ct: CreateTable) -> Result<Output> {
+        let name = ct.name.clone();
+        if self.catalog.find(&name).is_some() {
+            if ct.if_not_exists {
+                return Ok(Output::Message(format!("テーブル {name} は既にあります（作りませんでした）")));
+            }
+            return exec_err(format!("テーブル {name} は既にあります"));
+        }
+        if let Some(src) = &ct.like {
+            let mut t = self.catalog.tables[self.table_index(src)?].clone();
+            t.name = name.clone();
+            t.first_page = 0;
+            t.last_page = 0;
+            t.auto_inc = 0;
+            t.fks.clear();
+            for ix in &mut t.indexes {
+                ix.root = 0;
+            }
+            self.catalog.tables.push(t);
+            let ti = self.catalog.tables.len() - 1;
+            self.fill_new_indexes(ti)?;
+            self.catalog.save(&mut self.pager)?;
+            return Ok(Output::Message(format!("テーブル {name} を作りました（{src} と同じ形）")));
+        }
+        let mut columns: Vec<Column> = Vec::new();
+        let mut constraints = Vec::new();
+        for d in &ct.columns {
+            if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&d.name)) {
+                return exec_err(format!("列 {} が 2 回書かれています", d.name));
+            }
+            columns.push(column_from_def(d)?);
+            constraints.extend(column_constraints(d));
+        }
+        constraints.extend(ct.constraints);
+        let mut select_rows = None;
+        if let Some(q) = ct.as_select {
+            let (h, rows) = self.query(*q)?;
+            for (k, hn) in h.iter().enumerate() {
+                if columns.iter().any(|c| c.name.eq_ignore_ascii_case(hn)) {
+                    continue;
+                }
+                let (ty, info) = infer_type(rows.iter().map(|r| &r[k]));
+                columns.push(Column::new(hn, ty, info));
+            }
+            select_rows = Some((h, rows));
+        }
+        if columns.is_empty() {
+            return exec_err("列が 1 つもありません");
+        }
+        let mut t = TableMeta {
+            name: name.clone(),
+            columns,
+            first_page: 0,
+            last_page: 0,
+            indexes: Vec::new(),
+            auto_inc: ct.auto_increment.map(|n| n - 1).unwrap_or(0).max(0),
+            checks: Vec::new(),
+            fks: Vec::new(),
+            comment: ct.comment.unwrap_or_default(),
+        };
+        constraints.sort_by_key(constraint_order);
+        for c in constraints {
+            self.apply_constraint(&mut t, c)?;
+        }
+        self.catalog.tables.push(t);
+        let ti = self.catalog.tables.len() - 1;
+        self.fill_new_indexes(ti)?;
+        self.validate_table(ti, false)?;
+        self.catalog.save(&mut self.pager)?;
+        if let Some((h, rows)) = select_rows {
+            let targets: Vec<usize> = h.iter().map(|n| self.catalog.tables[ti].col_index(n).unwrap()).collect();
+            let n = rows.len();
+            self.insert_rows(ti, &targets, rows.into_iter().map(|r| r.into_iter().map(Some).collect()).collect())?;
+            return Ok(Output::Message(format!("テーブル {name} を作りました（{n} 行）")));
+        }
+        Ok(Output::Message(format!("テーブル {name} を作りました")))
+    }
+
+    fn free_table_storage(&mut self, t: &TableMeta) -> Result<()> {
+        heap::free_chain(&mut self.pager, t.first_page)?;
+        for ix in &t.indexes {
+            if ix.root != 0 {
+                btree::free_all(&mut self.pager, ix.root)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_tables(&mut self, names: Vec<String>, if_exists: bool) -> Result<Output> {
+        let mut idx = Vec::new();
+        for n in &names {
+            match self.catalog.find(n) {
+                Some(i) => idx.push(i),
+                None if if_exists => {}
+                None => return exec_err(format!("テーブル {n} がありません")),
+            }
+        }
+        if self.fk_checks {
+            for &i in &idx {
+                let name = self.catalog.tables[i].name.clone();
+                for (cti, fk) in self.referencing(&name) {
+                    if !idx.contains(&cti) {
+                        return exec_err(format!(
+                            "テーブル {name} は {} の外部キー {} から参照されているので削除できません",
+                            self.catalog.tables[cti].name, fk.name
+                        ));
+                    }
+                }
+            }
+        }
+        idx.sort_unstable();
+        idx.dedup();
+        let mut dropped = Vec::new();
+        for &i in idx.iter().rev() {
+            let t = self.catalog.tables.remove(i);
+            self.free_table_storage(&t)?;
+            dropped.push(t.name);
+        }
+        self.catalog.save(&mut self.pager)?;
+        if dropped.is_empty() {
+            return Ok(Output::Message("削除するテーブルはありませんでした".into()));
+        }
+        dropped.reverse();
+        Ok(Output::Message(format!("テーブル {} を削除しました（履歴も消えます）", dropped.join("、"))))
+    }
+
+    pub(crate) fn truncate(&mut self, name: &str) -> Result<Output> {
+        let ti = self.table_index(name)?;
+        let tname = self.catalog.tables[ti].name.clone();
+        if self.fk_checks
+            && let Some((cti, fk)) = self.referencing(&tname).into_iter().find(|(c, _)| *c != ti)
+        {
+            return exec_err(format!(
+                "テーブル {tname} は {} の外部キー {} から参照されているので空にできません",
+                self.catalog.tables[cti].name, fk.name
+            ));
+        }
+        let t = self.catalog.tables[ti].clone();
+        self.free_table_storage(&t)?;
+        let t = &mut self.catalog.tables[ti];
+        t.first_page = 0;
+        t.last_page = 0;
+        t.auto_inc = 0;
+        for ix in &mut t.indexes {
+            ix.root = 0;
+        }
+        self.fill_new_indexes(ti)?;
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!("テーブル {tname} を空にしました（履歴も消えます）")))
+    }
+
+    pub(crate) fn rename_tables(&mut self, pairs: Vec<(String, String)>) -> Result<Output> {
+        for (a, b) in &pairs {
+            let ti = self.table_index(a)?;
+            if self.catalog.find(b).is_some_and(|x| x != ti) {
+                return exec_err(format!("テーブル {b} は既にあります"));
+            }
+            let old = std::mem::replace(&mut self.catalog.tables[ti].name, b.clone());
+            for t in &mut self.catalog.tables {
+                for fk in &mut t.fks {
+                    if fk.ref_table.eq_ignore_ascii_case(&old) {
+                        fk.ref_table = b.clone();
+                    }
+                }
+            }
+        }
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!(
+            "テーブルの名前を変えました（{}）",
+            pairs.iter().map(|(a, b)| format!("{a} → {b}")).collect::<Vec<_>>().join("、")
+        )))
+    }
+
+    pub(crate) fn create_index(&mut self, name: String, table: &str, columns: Vec<String>, unique: bool) -> Result<Output> {
+        let ti = self.table_index(table)?;
+        let mut t = self.catalog.tables[ti].clone();
+        if t.index_pos(&name).is_some() {
+            return exec_err(format!("インデックス {name} は既にあります"));
+        }
+        let kind = if unique {
+            ConstraintKind::Unique { index: Some(name.clone()), columns }
+        } else {
+            ConstraintKind::Index { index: Some(name.clone()), columns }
+        };
+        self.apply_constraint(&mut t, TableConstraint { name: None, kind })?;
+        self.catalog.tables[ti] = t;
+        self.fill_new_indexes(ti)?;
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!("インデックス {name} を作りました")))
+    }
+
+    /// インデックスを外す（外部キーが使っていれば断る）。外した木の根を返す
+    fn remove_index(&self, t: &mut TableMeta, name: &str) -> Result<u32> {
+        let i = t.index_pos(name).ok_or_else(|| DbError::Exec(format!("インデックス {name} がありません")))?;
+        let ix = t.indexes[i].clone();
+        let covered_elsewhere = |cols: &[usize]| {
+            t.indexes.iter().enumerate().any(|(j, o)| j != i && o.columns.len() >= cols.len() && o.columns[..cols.len()] == *cols)
+        };
+        let starts_with = |cols: &[usize]| ix.columns.len() >= cols.len() && ix.columns[..cols.len()] == *cols;
+        for fk in &t.fks {
+            if starts_with(&fk.columns) && !covered_elsewhere(&fk.columns) {
+                return exec_err(format!("外部キー {} がインデックス {} を使っています", fk.name, ix.name));
+            }
+        }
+        for (_, fk) in self.referencing(&t.name) {
+            let pcols: Vec<usize> = fk.ref_columns.iter().filter_map(|c| t.col_index(c)).collect();
+            if starts_with(&pcols) && !covered_elsewhere(&pcols) {
+                return exec_err(format!("外部キー {} がインデックス {} を参照に使っています", fk.name, ix.name));
+            }
+        }
+        if ix.name == PRIMARY {
+            for &c in &ix.columns {
+                t.columns[c].primary_key = false;
+            }
+        }
+        t.indexes.remove(i);
+        Ok(ix.root)
+    }
+
+    pub(crate) fn drop_index(&mut self, name: &str, table: Option<&str>) -> Result<Output> {
+        let ti = match table {
+            Some(tn) => self.table_index(tn)?,
+            None => self
+                .catalog
+                .tables
+                .iter()
+                .position(|t| t.index_pos(name).is_some())
+                .ok_or_else(|| DbError::Exec(format!("インデックス {name} がありません")))?,
+        };
+        let mut t = self.catalog.tables[ti].clone();
+        let root = self.remove_index(&mut t, name)?;
+        self.catalog.tables[ti] = t;
+        self.validate_table(ti, false)?;
+        btree::free_all(&mut self.pager, root)?;
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!("インデックス {name} を削除しました")))
+    }
+
+    pub(crate) fn alter_table(&mut self, table: &str, actions: Vec<AlterAction>) -> Result<Output> {
+        let ti = self.table_index(table)?;
+        let orig = self.catalog.tables[ti].clone();
+        let mut t = orig.clone();
+        // 新しい列ごとに、元の何番目の列か（None は新しく足した列）
+        let mut src: Vec<Option<usize>> = (0..t.columns.len()).map(Some).collect();
+        let mut rebuild = false;
+        let mut freed = Vec::new();
+        let mut added = Vec::new();
+        let mut new_name = None;
+        let mut renamed_cols: Vec<(String, String)> = Vec::new();
+        let mut set_ai = None;
+        for a in actions {
+            match a {
+                AlterAction::AddColumn(d, pos) => {
+                    if t.col_index(&d.name).is_some() {
+                        return exec_err(format!("列 {} は既にあります", d.name));
+                    }
+                    let c = column_from_def(&d)?;
+                    added.extend(column_constraints(&d));
+                    let at = position(&t, &pos)?;
+                    t.columns.insert(at, c);
+                    src.insert(at, None);
+                    remap_columns(&mut t, |c| Some(if c >= at { c + 1 } else { c }));
+                    rebuild = true;
+                }
+                AlterAction::DropColumn(name) => {
+                    let i = t.col_index(&name).ok_or_else(|| DbError::Exec(format!("列 {name} がありません")))?;
+                    if t.columns.len() == 1 {
+                        return exec_err("最後の 1 列は削除できません（DROP TABLE を使ってください）");
+                    }
+                    for ch in &t.checks {
+                        if parse_expr(&ch.expr)?.refers(Some(&t.columns[i].name)) {
+                            return exec_err(format!("CHECK 制約 {} が列 {name} を使っています（先に DROP CHECK）", ch.name));
+                        }
+                    }
+                    if let Some(fk) = t.fks.iter().find(|f| f.columns.contains(&i)) {
+                        return exec_err(format!("外部キー {} が列 {name} を使っています（先に DROP FOREIGN KEY）", fk.name));
+                    }
+                    for (_, fk) in self.referencing(&t.name) {
+                        if fk.ref_columns.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                            return exec_err(format!("外部キー {} が列 {name} を参照しています", fk.name));
+                        }
+                    }
+                    t.columns.remove(i);
+                    src.remove(i);
+                    remap_columns(&mut t, |c| match c.cmp(&i) {
+                        std::cmp::Ordering::Less => Some(c),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(c - 1),
+                    });
+                    rebuild = true;
+                }
+                AlterAction::ChangeColumn(old, d, pos) => {
+                    let i = t.col_index(&old).ok_or_else(|| DbError::Exec(format!("列 {old} がありません")))?;
+                    let mut c = column_from_def(&d)?;
+                    let was_pk = t.columns[i].primary_key;
+                    c.primary_key = was_pk;
+                    if was_pk {
+                        c.not_null = true;
+                    }
+                    if !c.name.eq_ignore_ascii_case(&t.columns[i].name) {
+                        if t.col_index(&c.name).is_some() {
+                            return exec_err(format!("列 {} は既にあります", c.name));
+                        }
+                        let from = t.columns[i].name.clone();
+                        for ch in &mut t.checks {
+                            ch.expr = rename_in_expr(&ch.expr, &from, &c.name)?;
+                        }
+                        renamed_cols.push((from, c.name.clone()));
+                    }
+                    let mut cons = column_constraints(&d);
+                    if was_pk {
+                        cons.retain(|x| !matches!(x.kind, ConstraintKind::PrimaryKey(_)));
+                    }
+                    added.extend(cons);
+                    t.columns[i] = c;
+                    if !matches!(pos, ColumnPos::End) {
+                        // 列の位置を動かす
+                        let col = t.columns.remove(i);
+                        let s = src.remove(i);
+                        let at = position(&t, &pos)?;
+                        t.columns.insert(at, col);
+                        src.insert(at, s);
+                        remap_columns(&mut t, |c| {
+                            let c2 = if c == i {
+                                return Some(at);
+                            } else if c > i {
+                                c - 1
+                            } else {
+                                c
+                            };
+                            Some(if c2 >= at { c2 + 1 } else { c2 })
+                        });
+                    }
+                    rebuild = true;
+                }
+                AlterAction::RenameColumn(a, b) => {
+                    let i = t.col_index(&a).ok_or_else(|| DbError::Exec(format!("列 {a} がありません")))?;
+                    if t.col_index(&b).is_some_and(|j| j != i) {
+                        return exec_err(format!("列 {b} は既にあります"));
+                    }
+                    let from = std::mem::replace(&mut t.columns[i].name, b.clone());
+                    for ch in &mut t.checks {
+                        ch.expr = rename_in_expr(&ch.expr, &from, &b)?;
+                    }
+                    renamed_cols.push((from, b));
+                }
+                AlterAction::SetDefault(col, e) => {
+                    let i = t.col_index(&col).ok_or_else(|| DbError::Exec(format!("列 {col} がありません")))?;
+                    let c = &t.columns[i];
+                    let mut d = ColumnDef::new(c.name.clone(), c.ty, c.info.clone());
+                    d.not_null = c.not_null;
+                    d.default = e;
+                    t.columns[i].default = column_from_def(&d)?.default;
+                }
+                AlterAction::RenameTable(n) => new_name = Some(n),
+                AlterAction::AddConstraint(c) => added.push(c),
+                AlterAction::DropIndex(name) => freed.push(self.remove_index(&mut t, &name)?),
+                AlterAction::DropPrimaryKey => {
+                    if t.primary().is_none() {
+                        return exec_err("主キーがありません");
+                    }
+                    freed.push(self.remove_index(&mut t, PRIMARY)?);
+                }
+                AlterAction::DropForeignKey(name) => {
+                    let before = t.fks.len();
+                    t.fks.retain(|f| !f.name.eq_ignore_ascii_case(&name));
+                    if t.fks.len() == before {
+                        return exec_err(format!("外部キー {name} がありません"));
+                    }
+                }
+                AlterAction::DropCheck(name) => {
+                    let before = t.checks.len();
+                    t.checks.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+                    if t.checks.len() == before {
+                        return exec_err(format!("CHECK 制約 {name} がありません"));
+                    }
+                }
+                AlterAction::DropConstraint(name) => {
+                    let (nf, nc) = (t.fks.len(), t.checks.len());
+                    t.fks.retain(|f| !f.name.eq_ignore_ascii_case(&name));
+                    t.checks.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+                    if t.fks.len() == nf && t.checks.len() == nc {
+                        match t.index_pos(&name) {
+                            Some(i) if t.indexes[i].unique => freed.push(self.remove_index(&mut t, &name)?),
+                            _ => return exec_err(format!("制約 {name} がありません")),
+                        }
+                    }
+                }
+                AlterAction::AutoIncrement(n) => set_ai = Some(n),
+                AlterAction::Comment(s) => t.comment = s,
+            }
+        }
+        let mut check_data = false;
+        added.sort_by_key(constraint_order);
+        for c in added {
+            if matches!(c.kind, ConstraintKind::Check(_) | ConstraintKind::ForeignKey { .. } | ConstraintKind::PrimaryKey(_)) {
+                check_data = true;
+            }
+            self.apply_constraint(&mut t, c)?;
+        }
+        let old_name = t.name.clone();
+        if let Some(n) = new_name {
+            if self.catalog.find(&n).is_some_and(|x| x != ti) {
+                return exec_err(format!("テーブル {n} は既にあります"));
+            }
+            t.name = n;
+        }
+        let tname = t.name.clone();
+        self.catalog.tables[ti] = t;
+        // ほかの表の外部キーの参照先も直す
+        for tt in &mut self.catalog.tables {
+            for fk in &mut tt.fks {
+                if fk.ref_table.eq_ignore_ascii_case(&old_name) {
+                    fk.ref_table = tname.clone();
+                    for (a, b) in &renamed_cols {
+                        for rc in &mut fk.ref_columns {
+                            if rc.eq_ignore_ascii_case(a) {
+                                *rc = b.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if rebuild {
+            self.rebuild_table(ti, &orig, &src)?;
+        } else {
+            for r in freed {
+                btree::free_all(&mut self.pager, r)?;
+            }
+            self.fill_new_indexes(ti)?;
+        }
+        if let Some(n) = set_ai {
+            let t = &self.catalog.tables[ti];
+            let max = match t.auto_col() {
+                Some(ai) => scan_versions(&mut self.pager, t, &Version::Current)?
+                    .iter()
+                    .filter_map(|r| match r.vals[ai] {
+                        Value::Int(i) => Some(i),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0),
+                None => 0,
+            };
+            self.catalog.tables[ti].auto_inc = (n - 1).max(max);
+        }
+        self.validate_table(ti, check_data || rebuild)?;
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!("テーブル {tname} を変更しました")))
+    }
+
+    /// 列の形が変わったので、過去の版も含めて行を作り直し、インデックスも作り直す
+    fn rebuild_table(&mut self, ti: usize, orig: &TableMeta, src: &[Option<usize>]) -> Result<()> {
+        let versions = scan_versions(&mut self.pager, orig, &Version::All)?;
+        self.free_table_storage(orig)?;
+        {
+            let t = &mut self.catalog.tables[ti];
+            t.first_page = 0;
+            t.last_page = 0;
+        }
+        for i in 0..self.catalog.tables[ti].indexes.len() {
+            self.catalog.tables[ti].indexes[i].root = btree::create(&mut self.pager)?;
+        }
+        let cols = self.catalog.tables[ti].columns.clone();
+        let defaults: Vec<Value> = cols
+            .iter()
+            .zip(src)
+            .map(|(c, s)| if s.is_none() { Ok(default_value(c)?.unwrap_or(Value::Null)) } else { Ok(Value::Null) })
+            .collect::<Result<_>>()?;
+        for v in versions {
+            let current = v.until == CURRENT;
+            let mut vals = Vec::with_capacity(cols.len());
+            for (ni, (c, s)) in cols.iter().zip(src).enumerate() {
+                let raw = match s {
+                    Some(oi) => v.vals[*oi].clone(),
+                    None if c.auto_increment && current => {
+                        let t = &mut self.catalog.tables[ti];
+                        t.auto_inc += 1;
+                        Value::Int(t.auto_inc)
+                    }
+                    None => defaults[ni].clone(),
+                };
+                let mut x = match raw.fit(c.ty, &c.info) {
+                    Ok(x) => x,
+                    Err(m) if current => return exec_err(format!("列 {}：{m}", c.name)),
+                    Err(_) => Value::Null,
+                };
+                if x.is_null() && c.not_null {
+                    if s.is_none() {
+                        x = implicit_zero(c)?;
+                    } else if current {
+                        return exec_err(format!("列 {} に NULL の行があるので NOT NULL にできません", c.name));
+                    }
+                }
+                vals.push(x);
+            }
+            let rid = heap::insert(&mut self.pager, &mut self.catalog.tables[ti], &encode_version(v.since, v.until, &vals))?;
+            if current {
+                for i in 0..self.catalog.tables[ti].indexes.len() {
+                    index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &vals, rid)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- 表の情報 ----------
+
+    fn key_kind(t: &TableMeta, i: usize) -> &'static str {
+        if t.columns[i].primary_key {
+            "PRI"
+        } else if t.indexes.iter().any(|x| x.unique && x.columns.first() == Some(&i)) {
+            "UNI"
+        } else if t.indexes.iter().any(|x| x.columns.first() == Some(&i)) {
+            "MUL"
+        } else {
+            ""
+        }
+    }
+
+    fn default_shown(c: &Column) -> Value {
+        match &c.default {
+            None => Value::Null,
+            Some(d) => match parse_expr(d) {
+                Ok(crate::ast::Expr::Literal(v)) if !v.is_null() => Value::Text(v.to_string()),
+                Ok(crate::ast::Expr::Literal(_)) => Value::Null,
+                _ => Value::Text(d.trim_end_matches("()").to_string()),
+            },
+        }
+    }
+
+    fn extra(c: &Column) -> String {
+        let mut v = Vec::new();
+        if c.auto_increment {
+            v.push("auto_increment".to_string());
+        }
+        if let Some(u) = &c.on_update {
+            v.push(format!("on update {}", u.trim_end_matches("()")));
+        }
+        v.join(" ")
+    }
+
+    pub(crate) fn describe(&self, name: &str) -> Result<Output> {
+        let t = &self.catalog.tables[self.table_index(name)?];
+        let rows = t
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let key = match Self::key_kind(t, i) {
+                    "PRI" => "主キー",
+                    "UNI" => "一意",
+                    "MUL" => "索引",
+                    _ => "",
+                };
+                vec![
+                    Value::Text(c.name.clone()),
+                    Value::Text(c.info.display.clone()),
+                    Value::Text(if c.not_null { "不可" } else { "可" }.into()),
+                    Value::Text(key.into()),
+                    Self::default_shown(c),
+                    Value::Text(Self::extra(c)),
+                ]
+            })
+            .collect();
+        Ok(Output::Rows {
+            columns: ["列", "型", "NULL", "キー", "既定値", "補足"].iter().map(|s| s.to_string()).collect(),
+            rows,
+        })
+    }
+
+    pub(crate) fn show_columns(&self, name: &str) -> Result<Output> {
+        let t = &self.catalog.tables[self.table_index(name)?];
+        let rows = t
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                vec![
+                    Value::Text(c.name.clone()),
+                    Value::Text(c.info.display.to_lowercase()),
+                    Value::Text(if c.not_null { "NO" } else { "YES" }.into()),
+                    Value::Text(Self::key_kind(t, i).into()),
+                    Self::default_shown(c),
+                    Value::Text(Self::extra(c)),
+                ]
+            })
+            .collect();
+        Ok(Output::Rows {
+            columns: ["Field", "Type", "Null", "Key", "Default", "Extra"].iter().map(|s| s.to_string()).collect(),
+            rows,
+        })
+    }
+
+    pub(crate) fn show_index(&self, name: &str) -> Result<Output> {
+        let t = &self.catalog.tables[self.table_index(name)?];
+        let mut rows = Vec::new();
+        for ix in &t.indexes {
+            for (k, &c) in ix.columns.iter().enumerate() {
+                rows.push(vec![
+                    Value::Text(t.name.clone()),
+                    Value::Int(!ix.unique as i64),
+                    Value::Text(ix.name.clone()),
+                    Value::Int(k as i64 + 1),
+                    Value::Text(t.columns[c].name.clone()),
+                    Value::Text("A".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Text(if t.columns[c].not_null { "" } else { "YES" }.into()),
+                    Value::Text("BTREE".into()),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text("YES".into()),
+                    Value::Null,
+                ]);
+            }
+        }
+        let cols = [
+            "Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality", "Sub_part", "Packed",
+            "Null", "Index_type", "Comment", "Index_comment", "Visible", "Expression",
+        ];
+        Ok(Output::Rows { columns: cols.iter().map(|s| s.to_string()).collect(), rows })
+    }
+
+    pub(crate) fn show_create_table(&self, name: &str) -> Result<Output> {
+        let t = &self.catalog.tables[self.table_index(name)?];
+        let mut lines = Vec::new();
+        for c in &t.columns {
+            let mut l = format!("  {} {}", quote(&c.name), c.info.display);
+            if c.not_null {
+                l.push_str(" NOT NULL");
+            }
+            match &c.default {
+                Some(d) => l.push_str(&format!(" DEFAULT {}", d.trim_end_matches("()"))),
+                None if !c.not_null && !c.auto_increment => l.push_str(" DEFAULT NULL"),
+                None => {}
+            }
+            if c.auto_increment {
+                l.push_str(" AUTO_INCREMENT");
+            }
+            if let Some(u) = &c.on_update {
+                l.push_str(&format!(" ON UPDATE {}", u.trim_end_matches("()")));
+            }
+            if !c.comment.is_empty() {
+                l.push_str(&format!(" COMMENT '{}'", c.comment.replace('\'', "''")));
+            }
+            lines.push(l);
+        }
+        for ix in &t.indexes {
+            let cols = quote_list(&t.col_names(&ix.columns));
+            lines.push(if ix.name == PRIMARY {
+                format!("  PRIMARY KEY ({cols})")
+            } else if ix.unique {
+                format!("  UNIQUE KEY {} ({cols})", quote(&ix.name))
+            } else {
+                format!("  KEY {} ({cols})", quote(&ix.name))
+            });
+        }
+        for fk in &t.fks {
+            let mut l = format!(
+                "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                quote(&fk.name),
+                quote_list(&t.col_names(&fk.columns)),
+                quote(&fk.ref_table),
+                quote_list(&fk.ref_columns)
+            );
+            if fk.on_delete != FkAction::NoAction {
+                l.push_str(&format!(" ON DELETE {}", fk.on_delete.sql()));
+            }
+            if fk.on_update != FkAction::NoAction {
+                l.push_str(&format!(" ON UPDATE {}", fk.on_update.sql()));
+            }
+            lines.push(l);
+        }
+        for ch in &t.checks {
+            lines.push(format!("  CONSTRAINT {} CHECK ({})", quote(&ch.name), ch.expr));
+        }
+        let mut sql = format!("CREATE TABLE {} (\n{}\n) ENGINE=hakodb DEFAULT CHARSET=utf8mb4", quote(&t.name), lines.join(",\n"));
+        if t.auto_inc > 0 {
+            sql.push_str(&format!(" AUTO_INCREMENT={}", t.auto_inc + 1));
+        }
+        if !t.comment.is_empty() {
+            sql.push_str(&format!(" COMMENT='{}'", t.comment.replace('\'', "''")));
+        }
+        Ok(Output::Rows {
+            columns: vec!["Table".into(), "Create Table".into()],
+            rows: vec![vec![Value::Text(t.name.clone()), Value::Text(sql)]],
+        })
+    }
+}

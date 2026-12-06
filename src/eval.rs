@@ -146,6 +146,11 @@ impl<'a, 's> Ctx<'a, 's> {
     }
 }
 
+thread_local! {
+    /// LAST_INSERT_ID() の値（文を実行する前に Database が入れる）
+    pub static LAST_INSERT_ID: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
 /// WHERE を通るか（TRUE のときだけ通す。NULL は通さない）
 pub fn is_true(v: &Value) -> bool {
     matches!(truth(v), Ok(Some(true)))
@@ -1676,7 +1681,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "VERSION" => Ok(Value::Text(format!("8.0.0-hakodb-{}", env!("CARGO_PKG_VERSION")))),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => Ok(Value::Text("root@localhost".into())),
         "CONNECTION_ID" => Ok(Value::Int(1)),
-        "LAST_INSERT_ID" => Ok(Value::Int(0)),
+        "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),
         _ => exec_err(format!("関数 {name} はありません")),
     }
 }
