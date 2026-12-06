@@ -1,0 +1,229 @@
+//! 字句解析：SQL の文字列をトークンに分ける。
+use crate::error::{syntax_err, Result};
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    /// 名前やキーワード（日本語の名前も使える）
+    Ident(String),
+    /// `バッククォート` で囲んだ名前
+    QIdent(String),
+    Int(i64),
+    Real(f64),
+    Str(String),
+    LParen,
+    RParen,
+    Comma,
+    Semi,
+    Star,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Dot,
+    Concat,
+    Eof,
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Token::Ident(s) => f.write_str(s),
+            Token::QIdent(s) => write!(f, "`{s}`"),
+            Token::Int(i) => write!(f, "{i}"),
+            Token::Real(r) => write!(f, "{r}"),
+            Token::Str(s) => write!(f, "'{s}'"),
+            Token::LParen => f.write_str("("),
+            Token::RParen => f.write_str(")"),
+            Token::Comma => f.write_str(","),
+            Token::Semi => f.write_str(";"),
+            Token::Star => f.write_str("*"),
+            Token::Plus => f.write_str("+"),
+            Token::Minus => f.write_str("-"),
+            Token::Slash => f.write_str("/"),
+            Token::Percent => f.write_str("%"),
+            Token::Eq => f.write_str("="),
+            Token::Ne => f.write_str("<>"),
+            Token::Lt => f.write_str("<"),
+            Token::Le => f.write_str("<="),
+            Token::Gt => f.write_str(">"),
+            Token::Ge => f.write_str(">="),
+            Token::Dot => f.write_str("."),
+            Token::Concat => f.write_str("||"),
+            Token::Eof => f.write_str("文の終わり"),
+        }
+    }
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>> {
+    let cs: Vec<char> = src.chars().collect();
+    let n = cs.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+    let at = |k: usize| -> char { if k < n { cs[k] } else { '\0' } };
+
+    while i < n {
+        let c = cs[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // コメント
+        if (c == '-' && at(i + 1) == '-') || c == '#' {
+            while i < n && cs[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && at(i + 1) == '*' {
+            i += 2;
+            while i < n && !(cs[i] == '*' && at(i + 1) == '/') {
+                i += 1;
+            }
+            if i >= n {
+                return syntax_err("/* コメントが閉じられていません");
+            }
+            i += 2;
+            continue;
+        }
+        // 数
+        if c.is_ascii_digit() || (c == '.' && at(i + 1).is_ascii_digit()) {
+            let start = i;
+            let mut is_real = false;
+            while i < n && cs[i].is_ascii_digit() {
+                i += 1;
+            }
+            if at(i) == '.' {
+                is_real = true;
+                i += 1;
+                while i < n && cs[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if matches!(at(i), 'e' | 'E')
+                && (at(i + 1).is_ascii_digit()
+                    || (matches!(at(i + 1), '+' | '-') && at(i + 2).is_ascii_digit()))
+            {
+                is_real = true;
+                i += 2;
+                while i < n && cs[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let s: String = cs[start..i].iter().collect();
+            if is_real {
+                out.push(Token::Real(s.parse().unwrap()));
+            } else {
+                match s.parse::<i64>() {
+                    Ok(v) => out.push(Token::Int(v)),
+                    Err(_) => return syntax_err(format!("数 {s} が大きすぎます")),
+                }
+            }
+            continue;
+        }
+        // 文字列
+        if c == '\'' || c == '"' {
+            let q = c;
+            i += 1;
+            let mut s = String::new();
+            loop {
+                if i >= n {
+                    return syntax_err("文字列が閉じられていません");
+                }
+                let ch = cs[i];
+                if ch == q {
+                    if at(i + 1) == q {
+                        s.push(q);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if ch == '\\' && i + 1 < n {
+                    let e = cs[i + 1];
+                    s.push(match e {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '0' => '\0',
+                        other => other,
+                    });
+                    i += 2;
+                    continue;
+                }
+                s.push(ch);
+                i += 1;
+            }
+            out.push(Token::Str(s));
+            continue;
+        }
+        // `名前`
+        if c == '`' {
+            i += 1;
+            let mut s = String::new();
+            loop {
+                if i >= n {
+                    return syntax_err("` が閉じられていません");
+                }
+                if cs[i] == '`' {
+                    if at(i + 1) == '`' {
+                        s.push('`');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                s.push(cs[i]);
+                i += 1;
+            }
+            out.push(Token::QIdent(s));
+            continue;
+        }
+        // 名前・キーワード
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < n && (cs[i].is_alphanumeric() || cs[i] == '_') {
+                i += 1;
+            }
+            out.push(Token::Ident(cs[start..i].iter().collect()));
+            continue;
+        }
+        // 記号
+        let two: String = [c, at(i + 1)].iter().collect();
+        let (tok, len) = match two.as_str() {
+            "<=" => (Token::Le, 2),
+            ">=" => (Token::Ge, 2),
+            "<>" | "!=" => (Token::Ne, 2),
+            "==" => (Token::Eq, 2),
+            "||" => (Token::Concat, 2),
+            _ => match c {
+                '(' => (Token::LParen, 1),
+                ')' => (Token::RParen, 1),
+                ',' => (Token::Comma, 1),
+                ';' => (Token::Semi, 1),
+                '*' => (Token::Star, 1),
+                '+' => (Token::Plus, 1),
+                '-' => (Token::Minus, 1),
+                '/' => (Token::Slash, 1),
+                '%' => (Token::Percent, 1),
+                '=' => (Token::Eq, 1),
+                '<' => (Token::Lt, 1),
+                '>' => (Token::Gt, 1),
+                '.' => (Token::Dot, 1),
+                _ => return syntax_err(format!("使えない文字 '{c}' があります")),
+            },
+        };
+        out.push(tok);
+        i += len;
+    }
+    out.push(Token::Eof);
+    Ok(out)
+}
