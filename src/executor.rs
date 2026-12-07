@@ -453,6 +453,8 @@ fn match_cond(e: &Expr, c: &Column) -> Option<(BinaryOp, Value)> {
     } else {
         return None;
     };
+    // == はインデックスでは = と同じに候補を絞る（完全に一致かは、後で条件をもう一度確かめる）
+    let op = if op == BinaryOp::ExactEq { BinaryOp::Eq } else { op };
     if !matches!(op, BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
         return None;
     }

@@ -484,6 +484,9 @@ pub enum BinaryOp {
     IntDiv,
     /// NULL どうしも等しいとみなす =（<=>）
     NullSafeEq,
+    /// == ・ !==：文字は完全に一致で比べる（かな・大文字小文字・全角半角も区別）。ほかの型は = と同じ
+    ExactEq,
+    ExactNe,
     BitAnd,
     BitOr,
     BitXor,
@@ -511,6 +514,8 @@ impl fmt::Display for BinaryOp {
             BinaryOp::Xor => "XOR",
             BinaryOp::IntDiv => "DIV",
             BinaryOp::NullSafeEq => "<=>",
+            BinaryOp::ExactEq => "==",
+            BinaryOp::ExactNe => "!==",
             BinaryOp::BitAnd => "&",
             BinaryOp::BitOr => "|",
             BinaryOp::BitXor => "^",
@@ -889,6 +894,18 @@ impl fmt::Display for Expr {
             } => {
                 if *star {
                     write!(f, "{name}(*)")
+                } else if name == "__QUANT" && args.len() >= 3 {
+                    // 先に実行した x 比較 ANY/ALL (SELECT ...) は、元の書き方で見せる
+                    let all = matches!(args[2], Expr::Literal(Value::Bool(true)));
+                    write!(f, "{} {} {} (SELECT ...)", sub(&args[0]), args[1].to_string().trim_matches('\''), if all { "ALL" } else { "ANY" })
+                } else if name == "__MATCH" && args.len() >= 5 {
+                    let cols: Vec<String> = args[5..].iter().map(|a| a.to_string()).collect();
+                    let mode = if args[0].to_string().contains("BOOLEAN") { " IN BOOLEAN MODE" } else { "" };
+                    write!(f, "MATCH ({}) AGAINST ({}{mode})", cols.join(", "), args[4])
+                } else if name == "MATCH" && args.len() >= 2 {
+                    let cols: Vec<String> = args[2..].iter().map(|a| a.to_string()).collect();
+                    let mode = if args[0].to_string().contains("BOOLEAN") { " IN BOOLEAN MODE" } else { "" };
+                    write!(f, "MATCH ({}) AGAINST ({}{mode})", cols.join(", "), args[1])
                 } else if name == "INTERVAL" && args.len() == 2 {
                     write!(f, "INTERVAL {} {}", args[0], args[1].to_string().trim_matches('\''))
                 } else if name == "CAST" && args.len() == 2 {

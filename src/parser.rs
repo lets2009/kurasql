@@ -2081,6 +2081,8 @@ impl Parser {
                 Token::Gt => Some(BinaryOp::Gt),
                 Token::Ge => Some(BinaryOp::Ge),
                 Token::NullSafeEq => Some(BinaryOp::NullSafeEq),
+                Token::ExactEq => Some(BinaryOp::ExactEq),
+                Token::ExactNe => Some(BinaryOp::ExactNe),
                 _ => None,
             };
             if let Some(op) = op {

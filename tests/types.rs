@@ -346,3 +346,36 @@ fn kana_and_width_insensitive_text() {
     assert_eq!(r(&mut db, "SELECT COUNT(*) FROM (SELECT 'ア' AS k UNION ALL SELECT 'あ' UNION ALL SELECT 'ｱ') x GROUP BY k"), ["3"]);
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE MATCH(kana) AGAINST ('ミカン')"), ["2"]);
 }
+
+#[test]
+fn exact_equality_operator() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    let r = |db: &mut Database, sql: &str| -> Vec<String> {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows.iter().map(|r| r.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect(),
+            o => panic!("{o:?}"),
+        }
+    };
+    // == は文字を完全に一致で比べる。数などは = と同じ
+    assert_eq!(
+        r(&mut db, "SELECT 'カ' == 'カ', 'カ' == 'か', 'abc' == 'ABC', 'ａ' == 'a', 1 == 1.0, NULL == 'x', 'カ' !== 'か', 'カ' = 'か'"),
+        ["TRUE|FALSE|FALSE|FALSE|TRUE|NULL|TRUE|TRUE"]
+    );
+    db.execute(
+        "CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(20), INDEX (name));
+         INSERT INTO p VALUES (1, 'りんご'), (2, 'リンゴ'), (3, 'ﾘﾝｺﾞ'), (4, 'RINGO'), (5, 'ringo');",
+    )
+    .unwrap();
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'りんご' ORDER BY id"), ["1", "2", "3"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name == 'リンゴ'"), ["2"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name == 'ringo'"), ["5"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name !== 'りんご' AND name = 'りんご' ORDER BY id"), ["2", "3"]);
+    // インデックスで候補を絞ってから確かめる
+    assert!(r(&mut db, "EXPLAIN SELECT id FROM p WHERE name == 'リンゴ'")[0].contains("インデックス"));
+    // 結合・UPDATE・ANY でも
+    assert_eq!(r(&mut db, "SELECT a.id, b.id FROM p a JOIN p b ON a.name == b.name WHERE a.id <= 3 ORDER BY 1"), ["1|1", "2|2", "3|3"]);
+    db.execute("UPDATE p SET name = 'x' WHERE name == 'ﾘﾝｺﾞ'").unwrap();
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'x'"), ["3"]);
+    assert_eq!(r(&mut db, "SELECT 'りんご' == ANY (SELECT name FROM p), 'リンゴ' == ALL (SELECT name FROM p)"), ["TRUE|FALSE"]);
+}

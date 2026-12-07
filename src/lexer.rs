@@ -41,6 +41,9 @@ pub enum Token {
     Shl,
     Shr,
     NullSafeEq,
+    /// == と !==（文字を完全に一致で比べる。hakodb 独自）
+    ExactEq,
+    ExactNe,
     /// @名前（ユーザー変数）
     UserVar(String),
     /// @@名前・@@session.名前（システム変数）
@@ -88,6 +91,8 @@ impl fmt::Display for Token {
             Token::Shl => f.write_str("<<"),
             Token::Shr => f.write_str(">>"),
             Token::NullSafeEq => f.write_str("<=>"),
+            Token::ExactEq => f.write_str("=="),
+            Token::ExactNe => f.write_str("!=="),
             Token::UserVar(v) => write!(f, "@{v}"),
             Token::SysVar(v) => write!(f, "@@{v}"),
             Token::Assign => f.write_str(":="),
@@ -308,6 +313,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         }
         // 記号
         let three: String = [c, at(i + 1), at(i + 2)].iter().collect();
+        if three == "!==" {
+            out.push(Token::ExactNe);
+            i += 3;
+            continue;
+        }
         if three == "<=>" || three == "->>" {
             out.push(if three == "<=>" { Token::NullSafeEq } else { Token::LongArrow });
             i += 3;
@@ -322,7 +332,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             "<=" => (Token::Le, 2),
             ">=" => (Token::Ge, 2),
             "<>" | "!=" => (Token::Ne, 2),
-            "==" => (Token::Eq, 2),
+            "==" => (Token::ExactEq, 2),
             "||" => (Token::Concat, 2),
             _ => match c {
                 '(' => (Token::LParen, 1),

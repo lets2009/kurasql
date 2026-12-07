@@ -493,6 +493,16 @@ fn to_dec(v: &Value) -> Decimal {
 }
 
 pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
+    if matches!(op, BinaryOp::ExactEq | BinaryOp::ExactNe) {
+        if a.is_null() || b.is_null() {
+            return Ok(Value::Null);
+        }
+        let eq = match (&a, &b) {
+            (Value::Text(x), Value::Text(y)) => x == y,
+            _ => is_true(&binary(BinaryOp::Eq, a, b)?),
+        };
+        return Ok(Value::Bool(eq == (op == BinaryOp::ExactEq)));
+    }
     if op == BinaryOp::NullSafeEq {
         return Ok(Value::Bool(match (a.is_null(), b.is_null()) {
             (true, true) => true,
@@ -1261,7 +1271,10 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 "<" => BinaryOp::Lt,
                 "<=" => BinaryOp::Le,
                 ">" => BinaryOp::Gt,
-                _ => BinaryOp::Ge,
+                ">=" => BinaryOp::Ge,
+                "==" => BinaryOp::ExactEq,
+                "!==" => BinaryOp::ExactNe,
+                o => return exec_err(format!("ANY・ALL に演算子 {o} は使えません")),
             };
             quantified(&vals[0], op, matches!(vals[2], Value::Bool(true)), &vals[3..])
         }

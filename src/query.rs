@@ -302,13 +302,11 @@ fn join(
     // 左だけ = 右だけ の形の条件を探す
     let (mut lkeys, mut rkeys, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     for c in conj {
-        if let Expr::Binary {
-            op: BinaryOp::Eq,
-            left: a,
-            right: b,
-        } = &c
+        if let Expr::Binary { op: op @ (BinaryOp::Eq | BinaryOp::ExactEq), left: a, right: b } = &c
             && !c.has_subquery()
         {
+            // == はハッシュで候補を絞り、完全に一致かは残りの条件で確かめる
+            let exact = *op == BinaryOp::ExactEq;
             let (mut ai, mut bi) = (Vec::new(), Vec::new());
             col_refs(a, &combined, &mut ai)?;
             col_refs(b, &combined, &mut bi)?;
@@ -317,11 +315,17 @@ fn join(
             if only_left(&ai) && only_right(&bi) {
                 lkeys.push((**a).clone());
                 rkeys.push((**b).clone());
+                if exact {
+                    rest.push(c.clone());
+                }
                 continue;
             }
             if only_right(&ai) && only_left(&bi) {
                 lkeys.push((**b).clone());
                 rkeys.push((**a).clone());
+                if exact {
+                    rest.push(c.clone());
+                }
                 continue;
             }
         }
