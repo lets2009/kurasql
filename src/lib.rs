@@ -87,6 +87,8 @@ pub struct Session {
     pub seen: u64,
     /// 接続の番号（サーバーが付ける。通知の「自分の変更か」に使う）
     pub conn_id: u32,
+    /// SET hakodb_exact_compare = 1：文字の = なども完全に一致で比べる
+    pub exact_compare: bool,
 }
 
 impl Default for Session {
@@ -107,6 +109,7 @@ impl Default for Session {
             listen: Vec::new(),
             seen: 0,
             conn_id: 0,
+            exact_compare: false,
         }
     }
 }
@@ -264,6 +267,7 @@ impl Database {
         let viewer = if self.pager.is_readonly() { 0 } else { self.session.txn.id };
         executor::VIEWER.with(|v| v.set(viewer));
         executor::SNAPSHOT.with(|v| v.set(0));
+        eval::EXACT.with(|e| e.set(self.session.exact_compare));
         // 式の計算で使う変数を用意する
         eval::LAST_INSERT_ID.with(|c| c.set(self.session.last_insert_id));
         eval::ROW_COUNT.with(|c| c.set(self.session.row_count));

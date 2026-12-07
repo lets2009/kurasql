@@ -63,7 +63,7 @@ impl SubRunner for Runner<'_> {
         let mut q2 = q.clone();
         let mut used = Vec::new();
         self.db.bind_outer(&mut q2, scope, row, &mut Vec::new(), &mut used)?;
-        let key = (q as *const Select as usize, key_of(&used));
+        let key = (q as *const Select as usize, cache_key(&used));
         if let Some(r) = self.cache.get(&key) {
             return Ok(r.clone());
         }
@@ -75,6 +75,19 @@ impl SubRunner for Runner<'_> {
         self.cache.insert(key, rows.clone());
         Ok(rows)
     }
+}
+
+/// 相関サブクエリの結果を使い回すときのキー。文字はそのままも含める
+/// （== や hakodb_exact_compare では「りんご」と「リンゴ」で結果が違うため）
+fn cache_key(vals: &[Value]) -> Vec<u8> {
+    let mut k = key_of(vals);
+    for v in vals {
+        if let Value::Text(t) = v {
+            k.extend_from_slice(t.as_bytes());
+            k.push(0);
+        }
+    }
+    k
 }
 
 fn wrap_sub(e: DbError) -> DbError {
@@ -305,8 +318,8 @@ fn join(
         if let Expr::Binary { op: op @ (BinaryOp::Eq | BinaryOp::ExactEq), left: a, right: b } = &c
             && !c.has_subquery()
         {
-            // == はハッシュで候補を絞り、完全に一致かは残りの条件で確かめる
-            let exact = *op == BinaryOp::ExactEq;
+            // == と、hakodb_exact_compare の = は、ハッシュで候補を絞り、完全に一致かは残りの条件で確かめる
+            let exact = *op == BinaryOp::ExactEq || crate::eval::exact_mode();
             let (mut ai, mut bi) = (Vec::new(), Vec::new());
             col_refs(a, &combined, &mut ai)?;
             col_refs(b, &combined, &mut bi)?;
@@ -1249,7 +1262,7 @@ impl Database {
                     let mut q2 = (**q).clone();
                     let mut used = Vec::new();
                     self.bind_outer(&mut q2, lscope, &l, &mut Vec::new(), &mut used)?;
-                    let key = key_of(&used);
+                    let key = cache_key(&used);
                     match cache.get(&key) {
                         Some(r) => r.clone(),
                         None => {
@@ -1351,6 +1364,10 @@ impl Database {
 
     /// 外側の列を参照するサブクエリを、1 回の実行で済む形に直せるか調べて準備する
     fn decorrelate(&mut self, q: &Select, outer: &Scope) -> Result<Option<Decor>> {
+        // 完全に一致で比べる設定では、比べる形のキーで引く準結合は使わない（行ごとに実行する）
+        if crate::eval::exact_mode() {
+            return Ok(None);
+        }
         if !q.compound.is_empty()
             || !q.with.is_empty()
             || q.limit.is_some()

@@ -155,6 +155,8 @@ thread_local! {
     pub static USER_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
     /// 文の実行中に出た警告（IGNORE で飛ばした行など）
     pub static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// SET hakodb_exact_compare = 1：文字の比較を完全に一致で行う（= も == と同じ）
+    pub static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// @@システム変数
     pub static SYS_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
 }
@@ -375,7 +377,8 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Bool(like(&v.to_string(), &p.to_string(), esc) != *negated))
+            let hit = if exact_mode() { like_exact(&v.to_string(), &p.to_string(), esc) } else { like(&v.to_string(), &p.to_string(), esc) };
+            Ok(Value::Bool(hit != *negated))
         }
         Expr::InList {
             expr,
@@ -492,7 +495,30 @@ fn to_dec(v: &Value) -> Decimal {
     }
 }
 
+/// 完全に一致で比べる設定か
+pub fn exact_mode() -> bool {
+    EXACT.with(|e| e.get())
+}
+
 pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
+    // hakodb_exact_compare：文字どうしの比較は、かな・大文字小文字・全角半角も区別する
+    if exact_mode()
+        && let (Value::Text(x), Value::Text(y)) = (&a, &b)
+    {
+        let o = x.cmp(y);
+        let r = match op {
+            BinaryOp::Eq | BinaryOp::NullSafeEq => Some(o == Ordering::Equal),
+            BinaryOp::Ne => Some(o != Ordering::Equal),
+            BinaryOp::Lt => Some(o == Ordering::Less),
+            BinaryOp::Le => Some(o != Ordering::Greater),
+            BinaryOp::Gt => Some(o == Ordering::Greater),
+            BinaryOp::Ge => Some(o != Ordering::Less),
+            _ => None,
+        };
+        if let Some(r) = r {
+            return Ok(Value::Bool(r));
+        }
+    }
     if matches!(op, BinaryOp::ExactEq | BinaryOp::ExactNe) {
         if a.is_null() || b.is_null() {
             return Ok(Value::Null);
@@ -645,8 +671,18 @@ fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
     }
 }
 
+/// 完全に一致の LIKE（hakodb_exact_compare）：比べる形にしないで照らす
+fn like_exact(s: &str, p: &str, esc: Option<char>) -> bool {
+    like_with(s.chars().collect(), p.chars().collect(), esc)
+}
+
 /// LIKE（% は 0 文字以上、_ は 1 文字。英字の大小は区別しない。esc の次の文字はそのまま）
 fn like(s: &str, p: &str, esc: Option<char>) -> bool {
+    like_with(crate::value::fold_chars(s).collect(), crate::value::fold(p).chars().collect(), esc)
+}
+
+/// LIKE の照らし合わせ（s・p は比べる形にしたもの）
+fn like_with(s: Vec<char>, p: Vec<char>, esc: Option<char>) -> bool {
     #[derive(PartialEq)]
     enum T {
         Lit(char),
@@ -654,7 +690,7 @@ fn like(s: &str, p: &str, esc: Option<char>) -> bool {
         Many,
     }
     let mut toks = Vec::new();
-    let mut it = crate::value::fold(p).chars().collect::<Vec<_>>().into_iter();
+    let mut it = p.into_iter();
     while let Some(c) = it.next() {
         if Some(c) == esc {
             match it.next() {
@@ -669,7 +705,6 @@ fn like(s: &str, p: &str, esc: Option<char>) -> bool {
             toks.push(T::Lit(c));
         }
     }
-    let s: Vec<char> = crate::value::fold_chars(s).collect();
     let (mut i, mut j) = (0, 0);
     let mut star: Option<usize> = None;
     let mut mark = 0;

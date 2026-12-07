@@ -379,3 +379,41 @@ fn exact_equality_operator() {
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'x'"), ["3"]);
     assert_eq!(r(&mut db, "SELECT 'りんご' == ANY (SELECT name FROM p), 'リンゴ' == ALL (SELECT name FROM p)"), ["TRUE|FALSE"]);
 }
+
+#[test]
+fn exact_compare_setting() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    let r = |db: &mut Database, sql: &str| -> Vec<String> {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows.iter().map(|r| r.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect(),
+            o => panic!("{o:?}"),
+        }
+    };
+    db.execute(
+        "CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(20), INDEX (name));
+         INSERT INTO p VALUES (1, 'りんご'), (2, 'リンゴ'), (3, 'ﾘﾝｺﾞ'), (4, 'RINGO'), (5, 'ringo');
+         CREATE TABLE q (name VARCHAR(20)); INSERT INTO q VALUES ('リンゴ'), ('ringo');",
+    )
+    .unwrap();
+    assert_eq!(r(&mut db, "SELECT @@hakodb_exact_compare, 'カ' = 'か'"), ["0|TRUE"]);
+    db.execute("SET hakodb_exact_compare = ON").unwrap();
+    // = <> IN LIKE <=> ANY も完全に一致で比べる。数は今までどおり
+    assert_eq!(
+        r(&mut db, "SELECT @@hakodb_exact_compare, 'カ' = 'か', 'カ' <> 'か', 'a' IN ('A', 'b'), 'ABC' LIKE 'a%', 'カ' <=> 'か', 1 = 1.0, 'カ' = 'カ'"),
+        ["1|FALSE|TRUE|FALSE|FALSE|FALSE|TRUE|TRUE"]
+    );
+    // インデックス・結合・サブクエリ・UPDATE でも（候補を取ってから確かめる）
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'リンゴ'"), ["2"]);
+    assert_eq!(r(&mut db, "SELECT p.id FROM p JOIN q ON p.name = q.name ORDER BY p.id"), ["2", "5"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE q.name = p.name) ORDER BY id"), ["2", "5"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name IN (SELECT name FROM q) ORDER BY id"), ["2", "5"]);
+    db.execute("UPDATE p SET name = 'x' WHERE name = 'ﾘﾝｺﾞ'").unwrap();
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'x'"), ["3"]);
+    // 一意・GROUP BY は表の決まりなので変わらない
+    assert_eq!(r(&mut db, "SELECT COUNT(*) FROM (SELECT name FROM q UNION SELECT 'りんご') t"), ["2"]);
+    db.execute("SET hakodb_exact_compare = 0").unwrap();
+    // 設定なしでも、相関サブクエリの == は行ごとに正しく比べる
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE q.name == p.name) ORDER BY id"), ["2", "5"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'リンゴ' ORDER BY id"), ["1", "2"]);
+}

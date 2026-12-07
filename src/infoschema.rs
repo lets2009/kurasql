@@ -106,6 +106,7 @@ impl Database {
         }
         m.insert("autocommit".into(), Value::Int(self.session.autocommit as i64));
         m.insert("foreign_key_checks".into(), Value::Int(self.session.fk_checks as i64));
+        m.insert("hakodb_exact_compare".into(), Value::Int(self.session.exact_compare as i64));
         m.insert("last_insert_id".into(), Value::Int(self.session.last_insert_id));
         m.insert("identity".into(), Value::Int(self.session.last_insert_id));
         m.insert("database".into(), t(&self.db_name));
@@ -130,6 +131,11 @@ impl Database {
                     let key = sysvar_name(&n);
                     let is_default = matches!(&v, Value::Text(s) if s == "DEFAULT");
                     match key.as_str() {
+                        "hakodb_exact_compare" => {
+                            self.session.exact_compare = !is_default
+                                && on_off(&v).ok_or_else(|| DbError::Exec(format!("{key} には 0 か 1（ON・OFF）を指定してください")))?;
+                            crate::eval::EXACT.with(|e| e.set(self.session.exact_compare));
+                        }
                         "autocommit" | "foreign_key_checks" => {
                             let b = if is_default {
                                 true
