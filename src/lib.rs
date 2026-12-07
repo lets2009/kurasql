@@ -23,6 +23,8 @@ pub mod lexer;
 pub mod pager;
 pub mod parser;
 mod regex;
+pub mod server;
+mod sha;
 pub mod time;
 pub mod value;
 
@@ -31,7 +33,7 @@ use std::path::Path;
 
 pub use ast::Statement;
 pub use error::{DbError, Result};
-pub use parser::{parse, parse_with_params};
+pub use parser::{parse, parse_bound, parse_with_params};
 pub use value::{DataType, Value};
 
 /// 1 つの文を実行した結果
@@ -281,6 +283,20 @@ impl Database {
             self.rollback_txn()?;
         }
         Ok(())
+    }
+
+    /// プリペアド文の結果の列名（SELECT のときだけ。実行はしない）
+    pub fn prepare_columns(&self, stmt: &Statement) -> Vec<String> {
+        match stmt {
+            Statement::Select(s) => self.select_headers(s),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 表の列名（COM_FIELD_LIST 用）
+    pub fn table_columns(&self, name: &str) -> Option<Vec<String>> {
+        let ti = self.table_index(name).ok()?;
+        Some(self.catalog.tables[ti].columns.iter().map(|c| c.name.clone()).collect())
     }
 
     /// ファイルのページ数（確認用）

@@ -1,0 +1,306 @@
+//! MySQL の通信方式のテスト（小さなクライアントを自前で書いて確かめる）
+use hakodb::server::{serve, ServerConfig};
+use hakodb::Database;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+fn start(password: &str, lock_wait: Duration) -> (u16, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("hakodb-srv-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::open(dir.join("app.hdb")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = ServerConfig { user: "root".into(), password: password.into(), quiet: true, lock_wait };
+    std::thread::spawn(move || serve(listener, db, cfg));
+    (port, dir)
+}
+
+fn sha256(d: &[u8]) -> Vec<u8> {
+    // テスト側は外部の道具を使わずに、OS の shasum で計算する
+    let mut c = std::process::Command::new("shasum")
+        .args(["-a", "256"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(d).unwrap();
+    let out = c.wait_with_output().unwrap();
+    let h = String::from_utf8(out.stdout).unwrap();
+    (0..32).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap()).collect()
+}
+
+/// 最小限の MySQL クライアント
+struct Client {
+    s: TcpStream,
+    seq: u8,
+}
+
+#[derive(Debug)]
+enum Reply {
+    Ok { affected: u64, insert_id: u64 },
+    Err {
+        code: u16,
+        #[allow(dead_code)]
+        msg: String,
+    },
+    Rows { columns: Vec<String>, rows: Vec<Vec<Option<String>>> },
+}
+
+fn lenenc(b: &[u8], p: &mut usize) -> u64 {
+    let f = b[*p];
+    *p += 1;
+    match f {
+        0xfc => {
+            let v = u16::from_le_bytes([b[*p], b[*p + 1]]) as u64;
+            *p += 2;
+            v
+        }
+        0xfd => {
+            let v = u32::from_le_bytes([b[*p], b[*p + 1], b[*p + 2], 0]) as u64;
+            *p += 3;
+            v
+        }
+        0xfe => {
+            let v = u64::from_le_bytes(b[*p..*p + 8].try_into().unwrap());
+            *p += 8;
+            v
+        }
+        n => n as u64,
+    }
+}
+
+fn lenenc_str(b: &[u8], p: &mut usize) -> String {
+    let n = lenenc(b, p) as usize;
+    let s = String::from_utf8_lossy(&b[*p..*p + n]).to_string();
+    *p += n;
+    s
+}
+
+impl Client {
+    fn connect(port: u16, user: &str, password: &str, db: &str) -> Result<Client, (u16, String)> {
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut c = Client { s, seq: 0 };
+        let hs = c.read();
+        // 挨拶からスクランブル（20 バイト）を取り出す
+        let mut p = 1;
+        while hs[p] != 0 {
+            p += 1;
+        }
+        p += 1 + 4;
+        let mut scramble = hs[p..p + 8].to_vec();
+        p += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+        scramble.extend_from_slice(&hs[p..p + 12]);
+        let auth = if password.is_empty() {
+            vec![]
+        } else {
+            let h1 = sha256(password.as_bytes());
+            let mut m = sha256(&h1);
+            m.extend_from_slice(&scramble);
+            h1.iter().zip(sha256(&m)).map(|(a, b)| a ^ b).collect()
+        };
+        let caps: u32 = 1 | 4 | 8 | 512 | 8192 | 32768 | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21);
+        let mut b = caps.to_le_bytes().to_vec();
+        b.extend_from_slice(&(16u32 << 20).to_le_bytes());
+        b.push(255);
+        b.extend_from_slice(&[0; 23]);
+        b.extend_from_slice(user.as_bytes());
+        b.push(0);
+        b.push(auth.len() as u8);
+        b.extend_from_slice(&auth);
+        b.extend_from_slice(db.as_bytes());
+        b.push(0);
+        b.extend_from_slice(b"caching_sha2_password\0");
+        c.write(&b);
+        loop {
+            let r = c.read();
+            match r[0] {
+                0x00 => return Ok(c),
+                0x01 => continue, // 速い照合で通った
+                0xff => return Err((u16::from_le_bytes([r[1], r[2]]), String::from_utf8_lossy(&r[9..]).to_string())),
+                x => panic!("思わぬ返事 {x:#x}"),
+            }
+        }
+    }
+
+    fn read(&mut self) -> Vec<u8> {
+        let mut h = [0u8; 4];
+        self.s.read_exact(&mut h).unwrap();
+        let n = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
+        self.seq = h[3].wrapping_add(1);
+        let mut b = vec![0u8; n];
+        self.s.read_exact(&mut b).unwrap();
+        b
+    }
+
+    fn write(&mut self, b: &[u8]) {
+        let mut h = (b.len() as u32).to_le_bytes();
+        h[3] = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        self.s.write_all(&h).unwrap();
+        self.s.write_all(b).unwrap();
+    }
+
+    /// 返事を 1 つ読む。続きがあるか（SERVER_MORE_RESULTS_EXISTS）も返す
+    fn reply(&mut self) -> (Reply, bool) {
+        let r = self.read();
+        match r[0] {
+            0x00 => {
+                let mut p = 1;
+                let affected = lenenc(&r, &mut p);
+                let insert_id = lenenc(&r, &mut p);
+                let st = u16::from_le_bytes([r[p], r[p + 1]]);
+                (Reply::Ok { affected, insert_id }, st & 8 != 0)
+            }
+            0xff => (Reply::Err { code: u16::from_le_bytes([r[1], r[2]]), msg: String::from_utf8_lossy(&r[9..]).to_string() }, false),
+            _ => {
+                let mut p = 0;
+                let n = lenenc(&r, &mut p) as usize;
+                let mut columns = Vec::new();
+                for _ in 0..n {
+                    let d = self.read();
+                    let mut p = 0;
+                    for _ in 0..4 {
+                        lenenc_str(&d, &mut p);
+                    }
+                    columns.push(lenenc_str(&d, &mut p));
+                }
+                assert_eq!(self.read()[0], 0xfe);
+                let mut rows = Vec::new();
+                loop {
+                    let d = self.read();
+                    if d[0] == 0xfe && d.len() < 9 {
+                        let st = u16::from_le_bytes([d[3], d[4]]);
+                        return (Reply::Rows { columns, rows }, st & 8 != 0);
+                    }
+                    let mut p = 0;
+                    let mut row = Vec::new();
+                    for _ in 0..n {
+                        if d[p] == 0xfb {
+                            p += 1;
+                            row.push(None);
+                        } else {
+                            row.push(Some(lenenc_str(&d, &mut p)));
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+    }
+
+    fn query(&mut self, sql: &str) -> Vec<Reply> {
+        self.seq = 0;
+        let mut b = vec![0x03];
+        b.extend_from_slice(sql.as_bytes());
+        self.write(&b);
+        let mut out = Vec::new();
+        loop {
+            let (r, more) = self.reply();
+            out.push(r);
+            if !more {
+                return out;
+            }
+        }
+    }
+
+    fn one(&mut self, sql: &str) -> Reply {
+        self.query(sql).pop().unwrap()
+    }
+
+    fn value(&mut self, sql: &str) -> Option<String> {
+        match self.one(sql) {
+            Reply::Rows { rows, .. } => rows[0][0].clone(),
+            r => panic!("{sql} → {r:?}"),
+        }
+    }
+}
+
+#[test]
+fn login_query_and_errors() {
+    let (port, dir) = start("himitsu", Duration::from_secs(5));
+    // パスワード違い・データベース違い
+    assert_eq!(Client::connect(port, "root", "chigau", "app").err().unwrap().0, 1045);
+    assert_eq!(Client::connect(port, "admin", "himitsu", "app").err().unwrap().0, 1045);
+    assert_eq!(Client::connect(port, "root", "himitsu", "other").err().unwrap().0, 1049);
+    let mut c = Client::connect(port, "root", "himitsu", "app").unwrap();
+    assert!(c.value("SELECT VERSION()").unwrap().contains("hakodb"));
+    assert!(matches!(c.one("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) UNIQUE, n INT)"), Reply::Ok { .. }));
+    match c.one("INSERT INTO t (name, n) VALUES ('a', 1), ('b', NULL)") {
+        Reply::Ok { affected, insert_id } => assert_eq!((affected, insert_id), (2, 1)),
+        r => panic!("{r:?}"),
+    }
+    match c.one("SELECT id, name, n FROM t ORDER BY id") {
+        Reply::Rows { columns, rows } => {
+            assert_eq!(columns, vec!["id", "name", "n"]);
+            assert_eq!(rows, vec![vec![Some("1".into()), Some("a".into()), Some("1".into())], vec![Some("2".into()), Some("b".into()), None]]);
+        }
+        r => panic!("{r:?}"),
+    }
+    // MySQL と同じエラー番号
+    let codes: Vec<u16> = [
+        "INSERT INTO t (name) VALUES ('A')",
+        "SELECT * FROM nai",
+        "SELEC 1",
+        "SELECT nai FROM t",
+        "CREATE TABLE t (x INT)",
+        "SELECT @@nai",
+    ]
+    .iter()
+    .map(|q| match c.one(q) {
+        Reply::Err { code, .. } => code,
+        r => panic!("{q} → {r:?}"),
+    })
+    .collect();
+    assert_eq!(codes, vec![1062, 1146, 1064, 1054, 1050, 1193]);
+    // 複数の文（途中でエラーならそこで止まる）
+    let rs = c.query("SELECT 1; SELECT 2; SELECT nai FROM t; SELECT 4");
+    assert_eq!(rs.len(), 3);
+    assert!(matches!(rs[2], Reply::Err { code: 1054, .. }));
+    // 日本語
+    c.one("INSERT INTO t (name) VALUES ('日本語の名前')");
+    assert_eq!(c.value("SELECT name FROM t WHERE id = 3").unwrap(), "日本語の名前");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sessions_are_separate_and_transactions_wait() {
+    let (port, dir) = start("", Duration::from_millis(800));
+    let mut a = Client::connect(port, "root", "", "app").unwrap();
+    let mut b = Client::connect(port, "root", "", "").unwrap();
+    a.one("CREATE TABLE t (x INT); INSERT INTO t VALUES (1)");
+    // 変数は接続ごと
+    a.one("SET @v = 'A'");
+    b.one("SET @v = 'B'");
+    assert_eq!(a.value("SELECT @v").unwrap(), "A");
+    assert_eq!(b.value("SELECT @v").unwrap(), "B");
+    // A のトランザクションの間、B は待ち、時間を過ぎたら 1205
+    a.one("BEGIN");
+    a.one("UPDATE t SET x = 2");
+    match b.one("SELECT x FROM t") {
+        Reply::Err { code, .. } => assert_eq!(code, 1205),
+        r => panic!("{r:?}"),
+    }
+    // A が確定すると B も読める
+    a.one("COMMIT");
+    assert_eq!(b.value("SELECT x FROM t").unwrap(), "2");
+    // A が確定しないまま切れたら取り消して、B は進める
+    a.one("BEGIN; UPDATE t SET x = 3");
+    drop(a);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(b.value("SELECT x FROM t").unwrap(), "2");
+    // autocommit = 0 でも同じ
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("SET autocommit = 0");
+    c.one("UPDATE t SET x = 4");
+    assert!(matches!(b.one("SELECT x FROM t"), Reply::Err { code: 1205, .. }));
+    c.one("COMMIT");
+    assert_eq!(b.value("SELECT x FROM t").unwrap(), "4");
+    let _ = std::fs::remove_dir_all(dir);
+}

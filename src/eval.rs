@@ -792,8 +792,43 @@ fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -
         }
         _ => {}
     }
-    let want = if name == "GROUP_CONCAT" { 2 } else { 1 };
-    if args.len() != want {
+    if name == "GROUP_CONCAT" {
+        // [式, 区切り, 並べ替えの式, 降順か, ...]
+        let sep = match args.get(1) {
+            Some(Expr::Literal(Value::Text(s))) => s.clone(),
+            _ => ",".into(),
+        };
+        let order: Vec<(&Expr, bool)> = args[2..].chunks(2).map(|c| (&c[0], matches!(c.get(1), Some(Expr::Literal(Value::Bool(true)))))).collect();
+        let mut items = Vec::new();
+        for r in rows {
+            let c = Ctx::row(ctx.scope, r, ctx.sub);
+            let v = eval(&args[0], &c)?;
+            if v.is_null() {
+                continue;
+            }
+            let keys = order.iter().map(|(e, _)| eval(e, &c)).collect::<Result<Vec<_>>>()?;
+            items.push((keys, v));
+        }
+        if distinct {
+            let mut seen = std::collections::HashSet::new();
+            items.retain(|(_, v)| seen.insert(value_key(v)));
+        }
+        items.sort_by(|a, b| {
+            for (i, (_, desc)) in order.iter().enumerate() {
+                let o = crate::value::sort_cmp(&a.0[i], &b.0[i]);
+                let o = if *desc { o.reverse() } else { o };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        });
+        if items.is_empty() {
+            return Ok(Value::Null);
+        }
+        return Ok(Value::Text(items.iter().map(|(_, v)| v.to_string()).collect::<Vec<_>>().join(&sep)));
+    }
+    if args.len() != 1 {
         return exec_err(format!("{name} には引数が 1 つ必要です"));
     }
     let mut vals: Vec<Value> = per_row(&args[0])?.into_iter().filter(|v| !v.is_null()).collect();
@@ -804,16 +839,6 @@ fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -
     let n = vals.len();
     match name {
         "COUNT" => Ok(Value::Int(n as i64)),
-        "GROUP_CONCAT" => {
-            if vals.is_empty() {
-                return Ok(Value::Null);
-            }
-            let sep = match &args[1] {
-                Expr::Literal(Value::Text(s)) => s.clone(),
-                _ => ",".into(),
-            };
-            Ok(Value::Text(vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(&sep)))
-        }
         "SUM" => {
             if vals.is_empty() {
                 return Ok(Value::Null);

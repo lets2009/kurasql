@@ -3,11 +3,89 @@ use hakodb::{format::render_table, parse, Database, Output};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-const HELP: &str = "使い方: hakodb [データファイル] [-e \"SQL\"]
-  データファイル  省略時は hakodb.hdb（無ければ作ります）
-  -e \"SQL\"       SQL を実行して終わる";
+const HELP: &str = "使い方:
+  hakodb [データファイル] [-e \"SQL\"]       対話画面（-e なら SQL を実行して終わる）
+  hakodb serve [データファイル] [オプション]  MySQL の通信方式で待ち受ける
+    --port 番号        待ち受けるポート（既定 3306）
+    --bind アドレス    待ち受けるアドレス（既定 127.0.0.1 = このマシンからだけ）
+    --user 名前        ログインするユーザー名（既定 root）
+    --password 文字列  パスワード（既定は環境変数 HAKODB_PASSWORD、無ければ空）
+    --database 名前    データベース名（既定はデータファイルの名前）
+    --quiet            接続・切断を表示しない
+  データファイルを省略すると hakodb.hdb（無ければ作ります）";
+
+fn serve(args: Vec<String>) {
+    let mut path = String::from("hakodb.hdb");
+    let mut port: u16 = 3306;
+    let mut bind = String::from("127.0.0.1");
+    let mut cfg = hakodb::server::ServerConfig {
+        password: std::env::var("HAKODB_PASSWORD").unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut db_name = None;
+    let mut it = args.into_iter();
+    let need = |v: Option<String>, opt: &str| -> String {
+        v.unwrap_or_else(|| {
+            eprintln!("{opt} のあとに値を書いてください");
+            std::process::exit(2);
+        })
+    };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => {
+                port = need(it.next(), "--port").parse().unwrap_or_else(|_| {
+                    eprintln!("--port は数で書いてください");
+                    std::process::exit(2);
+                })
+            }
+            "--bind" => bind = need(it.next(), "--bind"),
+            "--user" => cfg.user = need(it.next(), "--user"),
+            "--password" => cfg.password = need(it.next(), "--password"),
+            "--database" => db_name = Some(need(it.next(), "--database")),
+            "--quiet" => cfg.quiet = true,
+            _ => path = a,
+        }
+    }
+    let mut db = match Database::open(&path) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("{path} を開けません: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(n) = db_name {
+        db.set_database_name(&n);
+    }
+    let listener = match std::net::TcpListener::bind((bind.as_str(), port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{bind}:{port} で待ち受けられません: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!(
+        "hakodb サーバ：{bind}:{port} で待ち受けます（データベース {}、ユーザー {}）",
+        db.database_name(),
+        cfg.user
+    );
+    if cfg.password.is_empty() {
+        eprintln!("注意：パスワードが空です。--password か環境変数 HAKODB_PASSWORD で決めてください");
+    }
+    if bind != "127.0.0.1" && bind != "localhost" && bind != "::1" {
+        eprintln!("注意：{bind} で待ち受けるので、ほかのマシンからも接続できます（通信は暗号化されません）");
+    }
+    if let Err(e) = hakodb::server::serve(listener, db, cfg) {
+        eprintln!("サーバが止まりました: {e}");
+        std::process::exit(1);
+    }
+}
 
 fn main() {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().is_some_and(|a| a == "serve") {
+        serve(all[1..].to_vec());
+        return;
+    }
     let mut path = String::from("hakodb.hdb");
     let mut exec: Option<String> = None;
     let mut args = std::env::args().skip(1);

@@ -433,7 +433,7 @@ impl Database {
     pub(crate) fn drop_tables(&mut self, names: Vec<String>, if_exists: bool) -> Result<Output> {
         let mut idx = Vec::new();
         for n in &names {
-            match self.catalog.find(n) {
+            match self.catalog.find(&self.norm_table(n)?) {
                 Some(i) => idx.push(i),
                 None if if_exists => {}
                 None => return exec_err(format!("テーブル {n} がありません")),

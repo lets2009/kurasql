@@ -173,6 +173,7 @@ impl Database {
             None => Ok(name.to_string()),
             Some((db, tb)) if db.eq_ignore_ascii_case(&self.db_name) => Ok(tb.to_string()),
             Some((db, tb)) if db.eq_ignore_ascii_case("information_schema") => Ok(format!("information_schema.{tb}")),
+            Some((db, tb)) if db.eq_ignore_ascii_case("performance_schema") => Ok(format!("information_schema.ps_{tb}")),
             Some((db, _)) => exec_err(format!("データベース {db} はありません（このファイルのデータベースは {}）", self.db_name)),
         }
     }
@@ -460,7 +461,28 @@ impl Database {
                 rows.push(vec![t("hakodb"), t("DEFAULT"), t("hakodb の保存方式"), t("YES"), t("NO"), t("YES")]);
                 cols(&["ENGINE", "SUPPORT", "COMMENT", "TRANSACTIONS", "XA", "SAVEPOINTS"])
             }
-            other => return exec_err(format!("information_schema.{other} はありません")),
+            // performance_schema（状態と変数だけ）
+            "ps_session_status" | "ps_global_status" => {
+                for (k, v) in [
+                    ("Threads_connected", "1"),
+                    ("Threads_running", "1"),
+                    ("Uptime", "1"),
+                    ("Questions", "0"),
+                    ("Connections", "1"),
+                ] {
+                    rows.push(vec![t(k), t(v)]);
+                }
+                cols(&["VARIABLE_NAME", "VARIABLE_VALUE"])
+            }
+            "ps_session_variables" | "ps_global_variables" => {
+                let mut vars: Vec<(String, Value)> = self.system_variables().into_iter().collect();
+                vars.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, v) in vars {
+                    rows.push(vec![t(&k), t(&v.to_string())]);
+                }
+                cols(&["VARIABLE_NAME", "VARIABLE_VALUE"])
+            }
+            other => return exec_err(format!("information_schema.{} はありません", other.trim_start_matches("ps_"))),
         };
         Ok((header, rows))
     }

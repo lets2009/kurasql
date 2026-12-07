@@ -13,6 +13,20 @@ cargo build --release
 
 対話画面で `help` と打つと使える SQL が出る。終了は `exit`。
 
+### MySQL のクライアントからつなぐ
+
+```sh
+HAKODB_PASSWORD=himitsu ./target/release/hakodb serve app.hdb --port 3306
+mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライアント
+```
+
+- PHP（PDO・mysqli）、Laravel、MySQL 8 の `mysql` コマンドからそのまま使える（`tests/compat/` 参照）
+- データベース名はファイル名（`app.hdb` → `app`）。`--database 名前` で変えられる
+- ログインは `caching_sha2_password`（MySQL 8 の既定）と `mysql_native_password`。ユーザーは 1 人（`--user`、既定 root）
+- 既定では `127.0.0.1` だけで待ち受ける。`--bind 0.0.0.0` でほかのマシンからも（通信は暗号化されないので注意）
+- 同時に何本でも接続できる。トランザクション中の接続がある間、ほかの接続は待つ（50 秒で `1205 Lock wait timeout`）
+- エラー番号は MySQL と同じ（1062 重複・1146 表が無い・1452 外部キー など）なので、アプリのエラー処理がそのまま効く
+
 ## SQL の対応状況
 
 方針：**MySQL 8 の SQL をおおむね全部使えるようにする**。この表で、済んだもの・まだのものを管理する。
@@ -41,7 +55,11 @@ cargo build --release
 | 関数（日付） | `NOW CURDATE CURTIME CURRENT_DATE CURRENT_TIMESTAMP UTC_TIMESTAMP DATE TIME YEAR MONTH DAY HOUR MINUTE SECOND QUARTER WEEK WEEKDAY DAYOFWEEK DAYOFYEAR LAST_DAY DAYNAME MONTHNAME EXTRACT DATE_ADD DATE_SUB ADDDATE SUBDATE ADDTIME SUBTIME DATEDIFF TIMEDIFF TIMESTAMPDIFF TIMESTAMPADD DATE_FORMAT TIME_FORMAT STR_TO_DATE UNIX_TIMESTAMP FROM_UNIXTIME MAKEDATE MAKETIME SEC_TO_TIME TIME_TO_SEC TO_DAYS FROM_DAYS` |
 | 関数（JSON） | `JSON_EXTRACT JSON_UNQUOTE JSON_OBJECT JSON_ARRAY JSON_QUOTE JSON_SET JSON_INSERT JSON_REPLACE JSON_REMOVE JSON_ARRAY_APPEND JSON_MERGE_PATCH JSON_CONTAINS JSON_CONTAINS_PATH JSON_KEYS JSON_LENGTH JSON_DEPTH JSON_TYPE JSON_VALID`、集計 `JSON_ARRAYAGG JSON_OBJECTAGG` |
 | 関数（その他） | `CAST CONVERT IF IFNULL NULLIF COALESCE ISNULL UUID DATABASE VERSION USER`、集計 `BIT_AND BIT_OR BIT_XOR STDDEV VARIANCE` など |
-| トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK` |
+| UPSERT など | `INSERT ... ON DUPLICATE KEY UPDATE`（`VALUES(列)`・`AS new` の両方）、`REPLACE`、`INSERT IGNORE`、`INSERT ... SET`、`INSERT ... DEFAULT VALUES`、`UPDATE`・`DELETE` の `ORDER BY ... LIMIT` |
+| トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
+| 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
+| データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
+| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続 |
 | hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -50,10 +68,10 @@ cargo build --release
 |---|---|
 | 式 | `= ANY (SELECT ...)`・`ALL`、`JSON_TABLE`、`REGEXP` の後方参照、`INTERVAL '1 2' DAY_HOUR` のような複合単位、`SET` 型の選択肢の検査、`MD5`・`SHA2` |
 | 表の定義 | 生成列（`GENERATED ALWAYS AS`）、`FULLTEXT` インデックス、`RENAME INDEX`、`ADD (列, 列)` の書き方、列ごとの `COLLATE`（今は受け付けて無視） |
-| 追加・更新 | `INSERT ... ON DUPLICATE KEY UPDATE`、`REPLACE`、`INSERT IGNORE`、`UPDATE`・`DELETE` の `ORDER BY`・`LIMIT`・複数表 |
+| 追加・更新 | 複数の表をまたぐ `UPDATE`・`DELETE`（`UPDATE a JOIN b ...`）、`UPDATE IGNORE` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
-| その他 | ビュー（`CREATE VIEW`）、`SAVEPOINT`、`SHOW CREATE TABLE`・`SHOW COLUMNS` など、`INFORMATION_SCHEMA` |
-| 接続 | MySQL の通信方式（`mysql` コマンド・PHP・Laravel から接続）、同時接続、ユーザーと権限 |
+| その他 | ビュー（`CREATE VIEW`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
+| 接続 | 暗号化（TLS）、複数のユーザーと権限（`CREATE USER`・`GRANT`）、読み取りどうしの同時実行（今は 1 本ずつ順番に動く） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
 ### MySQL と違うところ（わざと）
@@ -66,6 +84,9 @@ cargo build --release
 - `\|\|` は文字列をつなぐ（MySQL の既定は OR）
 - `ENUM` の並び順は文字の順（MySQL は選択肢の順）
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
+- トランザクションの分離レベルは常に SERIALIZABLE 相当（同時には 1 本ずつ動くため）
+- DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
+- `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
 - 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割るとエラー（MySQL は NULL）
 - `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ）
@@ -111,13 +132,13 @@ cargo build --release
 - 履歴の分だけファイルが大きくなる（`PURGE HISTORY` で減らす）。空いたページの一部はすぐには使い回さない
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
-- 接続は 1 つだけ（同時に複数から使う仕組みは段階 5）
+- 同時に接続できるが、文は 1 本ずつ順番に動く（トランザクション中はその接続が終わるまでほかは待つ）
 
 ## これからの段階
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 上の「まだ」の表を順に。並行して MySQL の通信方式 |
+| 次 | 上の「まだ」の表を順に（ウィンドウ関数・ビュー・複数表の UPDATE/DELETE など） |
 | その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）

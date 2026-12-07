@@ -1,0 +1,1030 @@
+//! MySQL の通信方式（クライアント・サーバ プロトコル）。
+//!
+//! mysql コマンド・PHP（PDO・mysqli）・各種ドライバからそのまま接続できるようにする。
+//! - ログイン：caching_sha2_password（MySQL 8 の既定）と mysql_native_password
+//! - 普通の問い合わせ（COM_QUERY）とプリペアド文（COM_STMT_*）
+//! - 接続ごとに変数・autocommit などを持つ。トランザクション中の接続がある間、ほかの接続は待つ
+use crate::error::DbError;
+use crate::infoschema::SERVER_VERSION;
+use crate::sha::{sha1, sha256};
+use crate::{parse, parse_bound, parse_with_params, Database, Output, Session, Statement, Value};
+use std::collections::HashMap;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub user: String,
+    pub password: String,
+    /// 接続・切断などを表示しない
+    pub quiet: bool,
+    /// ほかの接続のトランザクションを待つ時間
+    pub lock_wait: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig { user: "root".into(), password: String::new(), quiet: false, lock_wait: Duration::from_secs(50) }
+    }
+}
+
+// クライアントの機能のしるし
+const LONG_PASSWORD: u32 = 1;
+const FOUND_ROWS: u32 = 2;
+const LONG_FLAG: u32 = 4;
+const CONNECT_WITH_DB: u32 = 8;
+const IGNORE_SPACE: u32 = 256;
+const PROTOCOL_41: u32 = 512;
+const INTERACTIVE: u32 = 1024;
+const TRANSACTIONS: u32 = 8192;
+const SECURE_CONNECTION: u32 = 32768;
+const MULTI_STATEMENTS: u32 = 1 << 16;
+const MULTI_RESULTS: u32 = 1 << 17;
+const PS_MULTI_RESULTS: u32 = 1 << 18;
+const PLUGIN_AUTH: u32 = 1 << 19;
+const CONNECT_ATTRS: u32 = 1 << 20;
+const PLUGIN_AUTH_LENENC: u32 = 1 << 21;
+const SERVER_CAPS: u32 = LONG_PASSWORD
+    | FOUND_ROWS
+    | LONG_FLAG
+    | CONNECT_WITH_DB
+    | IGNORE_SPACE
+    | PROTOCOL_41
+    | INTERACTIVE
+    | TRANSACTIONS
+    | SECURE_CONNECTION
+    | MULTI_STATEMENTS
+    | MULTI_RESULTS
+    | PS_MULTI_RESULTS
+    | PLUGIN_AUTH
+    | CONNECT_ATTRS
+    | PLUGIN_AUTH_LENENC;
+
+// サーバの状態のしるし
+const STATUS_IN_TRANS: u16 = 1;
+const STATUS_AUTOCOMMIT: u16 = 2;
+const STATUS_MORE_RESULTS: u16 = 8;
+
+// 列の型
+const T_DECIMAL: u8 = 0xf6;
+const T_TINY: u8 = 1;
+const T_DOUBLE: u8 = 5;
+const T_LONGLONG: u8 = 8;
+const T_DATE: u8 = 10;
+const T_TIME: u8 = 11;
+const T_DATETIME: u8 = 12;
+const T_JSON: u8 = 0xf5;
+const T_BLOB: u8 = 0xfc;
+const T_VAR_STRING: u8 = 0xfd;
+
+const CHARSET_UTF8MB4: u16 = 255;
+const CHARSET_BINARY: u16 = 63;
+
+const SHA2_PLUGIN: &str = "caching_sha2_password";
+const NATIVE_PLUGIN: &str = "mysql_native_password";
+
+/// すべての接続で 1 つのデータベースを共有する
+struct Shared {
+    db: Mutex<Database>,
+    /// トランザクション中の接続（その接続の文が終わるまで、ほかは待つ）
+    owner: Mutex<Option<u32>>,
+    released: Condvar,
+    cfg: ServerConfig,
+    next_id: AtomicU32,
+}
+
+/// 待ち受けを始める（戻らない）
+pub fn serve(listener: TcpListener, db: Database, cfg: ServerConfig) -> io::Result<()> {
+    let shared = Arc::new(Shared {
+        db: Mutex::new(db),
+        owner: Mutex::new(None),
+        released: Condvar::new(),
+        cfg,
+        next_id: AtomicU32::new(1),
+    });
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("接続を受けられません: {e}");
+                continue;
+            }
+        };
+        let sh = shared.clone();
+        std::thread::spawn(move || {
+            let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
+            let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            let quiet = sh.cfg.quiet;
+            if !quiet {
+                eprintln!("[{id}] 接続：{peer}");
+            }
+            let mut c = match Conn::new(stream, sh, id) {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let r = c.run();
+            c.cleanup();
+            if !quiet {
+                match r {
+                    Ok(()) => eprintln!("[{id}] 切断"),
+                    Err(e) => eprintln!("[{id}] 切断（{e}）"),
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        let t = crate::time::now_micros() as u64;
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = (t >> (i % 8 * 8)) as u8 ^ (i as u8).wrapping_mul(37);
+        }
+    }
+    // 0 と記号を避けた、印字できる文字にする（MySQL と同じ）
+    b.iter().map(|x| 0x21 + x % 0x5e).collect()
+}
+
+fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
+    a.iter().zip(b).map(|(x, y)| x ^ y).collect()
+}
+
+fn put_lenenc_int(buf: &mut Vec<u8>, n: u64) {
+    if n < 251 {
+        buf.push(n as u8);
+    } else if n < 1 << 16 {
+        buf.push(0xfc);
+        buf.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < 1 << 24 {
+        buf.push(0xfd);
+        buf.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+    } else {
+        buf.push(0xfe);
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn put_lenenc_str(buf: &mut Vec<u8>, s: &[u8]) {
+    put_lenenc_int(buf, s.len() as u64);
+    buf.extend_from_slice(s);
+}
+
+/// 受け取ったパケットを読み進める
+struct Cursor<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn bytes(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let s = self.b.get(self.p..self.p + n).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "パケットが短すぎます"))?;
+        self.p += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
+    }
+    fn lenenc_int(&mut self) -> io::Result<u64> {
+        Ok(match self.u8()? {
+            0xfc => self.u16()? as u64,
+            0xfd => {
+                let b = self.bytes(3)?;
+                u32::from_le_bytes([b[0], b[1], b[2], 0]) as u64
+            }
+            0xfe => self.u64()?,
+            n => n as u64,
+        })
+    }
+    fn lenenc_bytes(&mut self) -> io::Result<&'a [u8]> {
+        let n = self.lenenc_int()? as usize;
+        self.bytes(n)
+    }
+    fn cstr(&mut self) -> io::Result<&'a [u8]> {
+        let rest = &self.b[self.p.min(self.b.len())..];
+        let n = rest.iter().position(|&x| x == 0).unwrap_or(rest.len());
+        self.p += n + 1;
+        Ok(&rest[..n])
+    }
+    fn rest(&mut self) -> &'a [u8] {
+        let r = &self.b[self.p.min(self.b.len())..];
+        self.p = self.b.len();
+        r
+    }
+    fn done(&self) -> bool {
+        self.p >= self.b.len()
+    }
+}
+
+/// hakodb のエラーを MySQL のエラー番号と SQLSTATE に
+fn error_code(e: &DbError) -> (u16, &'static str) {
+    let m = e.to_string();
+    let has = |a: &str| m.contains(a);
+    match e {
+        DbError::Syntax(_) => (1064, "42000"),
+        DbError::Io(_) | DbError::Corrupt(_) => (1105, "HY000"),
+        DbError::Exec(_) => {
+            if has("ロック待ち") {
+                (1205, "HY000")
+            } else if has("外部キー") && has("参照しているので") {
+                (1451, "23000")
+            } else if has("外部キー") && has("参照されている") {
+                (3730, "HY000")
+            } else if has("外部キー") && has("がありません") && has("：") {
+                (1452, "23000")
+            } else if (has("主キー") || has("一意インデックス")) && has("既にあります") {
+                (1062, "23000")
+            } else if has("テーブル") && has("既にあります") {
+                (1050, "42S01")
+            } else if has("テーブル") && has("がありません") {
+                (1146, "42S02")
+            } else if has("データベース") && has("ありません") {
+                (1049, "42000")
+            } else if has("列") && has("がありません") {
+                (1054, "42S22")
+            } else if has("NULL にできません") {
+                (1048, "23000")
+            } else if has("既定値がありません") {
+                (1364, "HY000")
+            } else if has("CHECK 制約") {
+                (3819, "HY000")
+            } else if has("0 で割る") {
+                (1365, "22012")
+            } else if has("文字まで") || has("バイトまで") {
+                (1406, "22001")
+            } else if has("範囲") {
+                (1264, "22003")
+            } else if has("入れられません") || has("変換できません") {
+                (1366, "HY000")
+            } else if has("どの表のものか") {
+                (1052, "23000")
+            } else if has("GROUP BY") {
+                (1055, "42000")
+            } else if has("システム変数") {
+                (1193, "HY000")
+            } else if has("関数") && has("はありません") {
+                (1305, "42000")
+            } else {
+                (1105, "HY000")
+            }
+        }
+    }
+}
+
+/// 列の型・長さなど（最初の NULL でない値から決める）
+struct ColInfo {
+    ty: u8,
+    charset: u16,
+    len: u32,
+    flags: u16,
+    decimals: u8,
+}
+
+fn col_info(rows: &[Vec<Value>], i: usize) -> ColInfo {
+    const NUM: u16 = 32768;
+    const BINARY: u16 = 128;
+    const BLOB: u16 = 16;
+    let first = rows.iter().map(|r| &r[i]).find(|v| !v.is_null());
+    let text = |ty| ColInfo { ty, charset: CHARSET_UTF8MB4, len: 262140, flags: 0, decimals: 0 };
+    match first {
+        None | Some(Value::Null) | Some(Value::Text(_)) => text(T_VAR_STRING),
+        Some(Value::Int(_)) => ColInfo { ty: T_LONGLONG, charset: CHARSET_BINARY, len: 20, flags: NUM, decimals: 0 },
+        Some(Value::Bool(_)) => ColInfo { ty: T_TINY, charset: CHARSET_BINARY, len: 1, flags: NUM, decimals: 0 },
+        Some(Value::Real(_)) => ColInfo { ty: T_DOUBLE, charset: CHARSET_BINARY, len: 22, flags: NUM, decimals: 31 },
+        Some(Value::Decimal(d)) => ColInfo { ty: T_DECIMAL, charset: CHARSET_BINARY, len: 67, flags: NUM, decimals: d.s },
+        Some(Value::Date(_)) => ColInfo { ty: T_DATE, charset: CHARSET_BINARY, len: 10, flags: BINARY, decimals: 0 },
+        Some(Value::DateTime(_) | Value::Time(_)) => {
+            // 秒の小数がある値が 1 つでもあれば 6 桁
+            let frac = rows.iter().any(|r| matches!(r[i], Value::DateTime(n) | Value::Time(n) if n % crate::time::SEC_US != 0));
+            let dt = matches!(first, Some(Value::DateTime(_)));
+            ColInfo {
+                ty: if dt { T_DATETIME } else { T_TIME },
+                charset: CHARSET_BINARY,
+                len: if dt { 19 } else { 10 } + if frac { 7 } else { 0 },
+                flags: BINARY,
+                decimals: if frac { 6 } else { 0 },
+            }
+        }
+        Some(Value::Blob(_)) => ColInfo { ty: T_BLOB, charset: CHARSET_BINARY, len: u32::MAX, flags: BINARY | BLOB, decimals: 0 },
+        Some(Value::Json(_)) => ColInfo { ty: T_JSON, charset: CHARSET_BINARY, len: u32::MAX, flags: BINARY | BLOB, decimals: 0 },
+    }
+}
+
+/// 文字で送るときの値
+fn value_bytes(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { b"1".to_vec() } else { b"0".to_vec() }),
+        Value::Blob(b) => Some(b.clone()),
+        v => Some(v.to_string().into_bytes()),
+    }
+}
+
+/// プリペアド文の結果の値（列の型に合わせたバイナリの形）
+fn binary_value(b: &mut Vec<u8>, v: &Value, ty: u8) {
+    use crate::time::{civil_from_days, DAY_US, SEC_US};
+    let as_text = |b: &mut Vec<u8>, v: &Value| {
+        if let Some(x) = value_bytes(v) {
+            put_lenenc_str(b, &x);
+        }
+    };
+    match (ty, v) {
+        (_, Value::Null) => {}
+        (T_LONGLONG, Value::Int(i)) => b.extend_from_slice(&i.to_le_bytes()),
+        (T_TINY, Value::Bool(x)) => b.push(*x as u8),
+        (T_DOUBLE, Value::Real(r)) => b.extend_from_slice(&r.to_le_bytes()),
+        (T_DATE, Value::Date(d)) => {
+            let (y, m, dd) = civil_from_days(*d);
+            b.push(4);
+            b.extend_from_slice(&(y as u16).to_le_bytes());
+            b.extend_from_slice(&[m as u8, dd as u8]);
+        }
+        (T_DATETIME, Value::DateTime(n)) => {
+            let (y, m, dd) = civil_from_days(n.div_euclid(DAY_US));
+            let rest = n.rem_euclid(DAY_US);
+            let s = rest / SEC_US;
+            let us = (rest % SEC_US) as u32;
+            b.push(if us == 0 { 7 } else { 11 });
+            b.extend_from_slice(&(y as u16).to_le_bytes());
+            b.extend_from_slice(&[m as u8, dd as u8, (s / 3600) as u8, (s / 60 % 60) as u8, (s % 60) as u8]);
+            if us != 0 {
+                b.extend_from_slice(&us.to_le_bytes());
+            }
+        }
+        (T_TIME, Value::Time(t)) => {
+            let a = t.unsigned_abs() as i64;
+            let s = a / SEC_US;
+            let us = (a % SEC_US) as u32;
+            b.push(if us == 0 { 8 } else { 12 });
+            b.push((*t < 0) as u8);
+            b.extend_from_slice(&((s / 86400) as u32).to_le_bytes());
+            b.extend_from_slice(&[(s / 3600 % 24) as u8, (s / 60 % 60) as u8, (s % 60) as u8]);
+            if us != 0 {
+                b.extend_from_slice(&us.to_le_bytes());
+            }
+        }
+        // 型が列の最初の値と違うとき（UNION など）も含め、ほかは文字で送る
+        (T_LONGLONG, v) => {
+            let i = match v.clone().coerce(crate::value::DataType::Int) {
+                Some(Value::Int(i)) => i,
+                _ => 0,
+            };
+            b.extend_from_slice(&i.to_le_bytes());
+        }
+        (T_DOUBLE, v) => {
+            let r = match v.clone().coerce(crate::value::DataType::Real) {
+                Some(Value::Real(r)) => r,
+                _ => 0.0,
+            };
+            b.extend_from_slice(&r.to_le_bytes());
+        }
+        (T_TINY, v) => b.push(matches!(v.clone().coerce(crate::value::DataType::Int), Some(Value::Int(i)) if i != 0) as u8),
+        (T_DATE | T_DATETIME | T_TIME, v) => {
+            // 日付の列に違う型の値：0 の日付として送る
+            let _ = v;
+            b.push(0);
+        }
+        (_, v) => as_text(b, v),
+    }
+}
+
+struct Prepared {
+    sql: String,
+    params: usize,
+    /// 前回の実行で受け取った値の型
+    types: Vec<(u8, bool)>,
+    /// COM_STMT_SEND_LONG_DATA で送られた値
+    long_data: HashMap<usize, Vec<u8>>,
+}
+
+struct Conn {
+    r: BufReader<TcpStream>,
+    w: BufWriter<TcpStream>,
+    seq: u8,
+    shared: Arc<Shared>,
+    id: u32,
+    caps: u32,
+    session: Session,
+    in_txn: bool,
+    stmts: HashMap<u32, Prepared>,
+    next_stmt: u32,
+}
+
+impl Conn {
+    fn new(stream: TcpStream, shared: Arc<Shared>, id: u32) -> io::Result<Conn> {
+        stream.set_nodelay(true)?;
+        Ok(Conn {
+            r: BufReader::new(stream.try_clone()?),
+            w: BufWriter::new(stream),
+            seq: 0,
+            shared,
+            id,
+            caps: 0,
+            session: Session::default(),
+            in_txn: false,
+            stmts: HashMap::new(),
+            next_stmt: 1,
+        })
+    }
+
+    // ---------- パケット ----------
+
+    fn read_packet(&mut self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let mut h = [0u8; 4];
+            self.r.read_exact(&mut h)?;
+            let len = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
+            self.seq = h[3].wrapping_add(1);
+            let start = out.len();
+            out.resize(start + len, 0);
+            self.r.read_exact(&mut out[start..])?;
+            if len < 0xFFFFFF {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn write_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mut rest = payload;
+        loop {
+            let n = rest.len().min(0xFFFFFF);
+            let mut h = (n as u32).to_le_bytes();
+            h[3] = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+            self.w.write_all(&h)?;
+            self.w.write_all(&rest[..n])?;
+            rest = &rest[n..];
+            if n < 0xFFFFFF {
+                return Ok(());
+            }
+        }
+    }
+
+    fn status(&self) -> u16 {
+        let mut s = 0;
+        if self.session.autocommit {
+            s |= STATUS_AUTOCOMMIT;
+        }
+        if self.in_txn {
+            s |= STATUS_IN_TRANS;
+        }
+        s
+    }
+
+    fn send_ok(&mut self, affected: u64, insert_id: u64, more: bool) -> io::Result<()> {
+        let mut b = vec![0x00];
+        put_lenenc_int(&mut b, affected);
+        put_lenenc_int(&mut b, insert_id);
+        let st = self.status() | if more { STATUS_MORE_RESULTS } else { 0 };
+        b.extend_from_slice(&st.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        self.write_packet(&b)
+    }
+
+    fn send_eof(&mut self, more: bool) -> io::Result<()> {
+        let st = self.status() | if more { STATUS_MORE_RESULTS } else { 0 };
+        let mut b = vec![0xfe];
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&st.to_le_bytes());
+        self.write_packet(&b)
+    }
+
+    fn send_err_code(&mut self, code: u16, state: &str, msg: &str) -> io::Result<()> {
+        let mut b = vec![0xff];
+        b.extend_from_slice(&code.to_le_bytes());
+        b.push(b'#');
+        b.extend_from_slice(state.as_bytes());
+        b.extend_from_slice(msg.as_bytes());
+        self.write_packet(&b)
+    }
+
+    fn send_err(&mut self, e: &DbError) -> io::Result<()> {
+        let (code, state) = error_code(e);
+        self.send_err_code(code, state, &e.to_string())
+    }
+
+    fn column_def(&mut self, table: &str, name: &str, c: &ColInfo) -> io::Result<()> {
+        let db = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).database_name().to_string();
+        let mut b = Vec::new();
+        put_lenenc_str(&mut b, b"def");
+        put_lenenc_str(&mut b, db.as_bytes());
+        put_lenenc_str(&mut b, table.as_bytes());
+        put_lenenc_str(&mut b, table.as_bytes());
+        put_lenenc_str(&mut b, name.as_bytes());
+        put_lenenc_str(&mut b, name.as_bytes());
+        b.push(0x0c);
+        b.extend_from_slice(&c.charset.to_le_bytes());
+        b.extend_from_slice(&c.len.to_le_bytes());
+        b.push(c.ty);
+        b.extend_from_slice(&c.flags.to_le_bytes());
+        b.push(c.decimals);
+        b.extend_from_slice(&[0, 0]);
+        self.write_packet(&b)
+    }
+
+    // ---------- ログイン ----------
+
+    fn handshake(&mut self) -> io::Result<bool> {
+        let scramble = random_bytes(20);
+        let mut b = vec![10u8];
+        b.extend_from_slice(SERVER_VERSION.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&self.id.to_le_bytes());
+        b.extend_from_slice(&scramble[..8]);
+        b.push(0);
+        b.extend_from_slice(&(SERVER_CAPS as u16).to_le_bytes());
+        b.push(CHARSET_UTF8MB4 as u8);
+        b.extend_from_slice(&STATUS_AUTOCOMMIT.to_le_bytes());
+        b.extend_from_slice(&((SERVER_CAPS >> 16) as u16).to_le_bytes());
+        b.push(21);
+        b.extend_from_slice(&[0; 10]);
+        b.extend_from_slice(&scramble[8..]);
+        b.push(0);
+        b.extend_from_slice(SHA2_PLUGIN.as_bytes());
+        b.push(0);
+        self.seq = 0;
+        self.write_packet(&b)?;
+        self.w.flush()?;
+
+        let pkt = self.read_packet()?;
+        let mut c = Cursor { b: &pkt, p: 0 };
+        let caps = c.u32()?;
+        if caps & PROTOCOL_41 == 0 {
+            self.send_err_code(1251, "08004", "古い MySQL クライアントには対応していません")?;
+            return Ok(false);
+        }
+        self.caps = caps;
+        c.bytes(4 + 1 + 23)?;
+        let user = String::from_utf8_lossy(c.cstr()?).to_string();
+        let mut auth = if caps & PLUGIN_AUTH_LENENC != 0 {
+            c.lenenc_bytes()?.to_vec()
+        } else if caps & SECURE_CONNECTION != 0 {
+            let n = c.u8()? as usize;
+            c.bytes(n)?.to_vec()
+        } else {
+            c.cstr()?.to_vec()
+        };
+        let db_name = if caps & CONNECT_WITH_DB != 0 && !c.done() {
+            Some(String::from_utf8_lossy(c.cstr()?).to_string())
+        } else {
+            None
+        };
+        let mut plugin = if caps & PLUGIN_AUTH != 0 && !c.done() {
+            String::from_utf8_lossy(c.cstr()?).to_string()
+        } else {
+            NATIVE_PLUGIN.to_string()
+        };
+        // 知らない方式なら caching_sha2_password に切り替えてもらう
+        if plugin != SHA2_PLUGIN && plugin != NATIVE_PLUGIN {
+            let mut sw = vec![0xfe];
+            sw.extend_from_slice(SHA2_PLUGIN.as_bytes());
+            sw.push(0);
+            sw.extend_from_slice(&scramble);
+            sw.push(0);
+            self.write_packet(&sw)?;
+            self.w.flush()?;
+            auth = self.read_packet()?;
+            plugin = SHA2_PLUGIN.into();
+        }
+        // 応答が空なら、同じ方式で答え直してもらう（mysql --default-auth=mysql_native_password など）
+        if auth.is_empty() && !self.shared.cfg.password.is_empty() {
+            let mut sw = vec![0xfe];
+            sw.extend_from_slice(plugin.as_bytes());
+            sw.push(0);
+            sw.extend_from_slice(&scramble);
+            sw.push(0);
+            self.write_packet(&sw)?;
+            self.w.flush()?;
+            auth = self.read_packet()?;
+        }
+        if std::env::var("HAKODB_DEBUG").is_ok() {
+            eprintln!("[{}] ログイン：user={user} plugin={plugin} auth={} バイト caps={caps:#x}", self.id, auth.len());
+        }
+        let pw = self.shared.cfg.password.clone().into_bytes();
+        let ok_pw = if pw.is_empty() {
+            auth.is_empty() || auth == [0]
+        } else if plugin == SHA2_PLUGIN {
+            let h1 = sha256(&pw);
+            let h2 = sha256(&h1);
+            let mut m = h2.to_vec();
+            m.extend_from_slice(&scramble);
+            auth == xor(&h1, &sha256(&m))
+        } else {
+            let h1 = sha1(&pw);
+            let h2 = sha1(&h1);
+            let mut m = scramble.clone();
+            m.extend_from_slice(&h2);
+            auth == xor(&h1, &sha1(&m))
+        };
+        if user != self.shared.cfg.user || !ok_pw {
+            self.send_err_code(1045, "28000", &format!("Access denied for user '{user}'（ユーザー名かパスワードが違います）"))?;
+            return Ok(false);
+        }
+        if let Some(d) = db_name.filter(|d| !d.is_empty()) {
+            let r = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).use_database(&d);
+            if let Err(e) = r {
+                self.send_err_code(1049, "42000", &e.to_string())?;
+                return Ok(false);
+            }
+        }
+        if plugin == SHA2_PLUGIN && !pw.is_empty() {
+            // 速い照合で通った
+            self.write_packet(&[0x01, 0x03])?;
+        }
+        self.send_ok(0, 0, false)?;
+        self.w.flush()?;
+        Ok(true)
+    }
+
+    // ---------- 実行 ----------
+
+    /// ほかの接続のトランザクションが終わるのを待って、順番を取る
+    fn acquire(&self) -> bool {
+        let deadline = Instant::now() + self.shared.cfg.lock_wait;
+        let mut owner = self.shared.owner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match *owner {
+                None => {
+                    *owner = Some(self.id);
+                    return true;
+                }
+                Some(o) if o == self.id => return true,
+                _ => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            owner = self.shared.released.wait_timeout(owner, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    fn release(&self) {
+        let mut owner = self.shared.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner == Some(self.id) {
+            *owner = None;
+            self.shared.released.notify_all();
+        }
+    }
+
+    fn with_db<R>(&mut self, f: impl FnOnce(&mut Database) -> R) -> Result<R, DbError> {
+        if !self.acquire() {
+            return Err(DbError::Exec(format!(
+                "ロック待ちが {} 秒を超えました（ほかの接続のトランザクションが終わっていません）",
+                self.shared.cfg.lock_wait.as_secs()
+            )));
+        }
+        let shared = self.shared.clone();
+        let mut db: MutexGuard<Database> = shared.db.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut db.session, &mut self.session);
+        let r = f(&mut db);
+        self.in_txn = db.in_transaction();
+        std::mem::swap(&mut db.session, &mut self.session);
+        drop(db);
+        if !self.in_txn {
+            self.release();
+        }
+        Ok(r)
+    }
+
+    fn exec(&mut self, st: Statement) -> Result<Output, DbError> {
+        self.with_db(|db| db.execute_statement(st))?
+    }
+
+    /// 結果を送る（binary はプリペアド文の形）
+    fn send_output(&mut self, out: Output, more: bool, insert: bool, binary: bool) -> io::Result<()> {
+        match out {
+            Output::Affected(n) => {
+                let id = if insert { self.session.last_insert_id.max(0) as u64 } else { 0 };
+                self.send_ok(n as u64, id, more)
+            }
+            Output::Message(_) => self.send_ok(0, 0, more),
+            Output::Rows { columns, rows } => {
+                let mut b = Vec::new();
+                put_lenenc_int(&mut b, columns.len() as u64);
+                self.write_packet(&b)?;
+                let infos: Vec<ColInfo> = (0..columns.len()).map(|i| col_info(&rows, i)).collect();
+                for (name, ci) in columns.iter().zip(&infos) {
+                    self.column_def("", name, ci)?;
+                }
+                self.send_eof(false)?;
+                for r in &rows {
+                    let mut b = Vec::new();
+                    if binary {
+                        // 0x00 + NULL のしるし（2 ビットずらす）+ 値（すべて文字列で送る）
+                        b.push(0);
+                        let mut bitmap = vec![0u8; (r.len() + 7 + 2) / 8];
+                        for (i, v) in r.iter().enumerate() {
+                            if v.is_null() {
+                                bitmap[(i + 2) / 8] |= 1 << ((i + 2) % 8);
+                            }
+                        }
+                        b.extend_from_slice(&bitmap);
+                        for (v, ci) in r.iter().zip(&infos) {
+                            binary_value(&mut b, v, ci.ty);
+                        }
+                    } else {
+                        for v in r {
+                            match value_bytes(v) {
+                                Some(x) => put_lenenc_str(&mut b, &x),
+                                None => b.push(0xfb),
+                            }
+                        }
+                    }
+                    self.write_packet(&b)?;
+                }
+                self.send_eof(more)
+            }
+        }
+    }
+
+    fn handle_query(&mut self, sql: &str) -> io::Result<()> {
+        let stmts = match parse(sql) {
+            Ok(s) => s,
+            Err(e) => return self.send_err(&e),
+        };
+        if stmts.is_empty() {
+            return self.send_err_code(1065, "42000", "Query was empty（SQL がありません）");
+        }
+        let n = stmts.len();
+        for (i, st) in stmts.into_iter().enumerate() {
+            let insert = matches!(st, Statement::Insert(_));
+            match self.exec(st) {
+                Ok(out) => self.send_output(out, i + 1 < n, insert, false)?,
+                Err(e) => {
+                    self.send_err(&e)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_prepare(&mut self, sql: &str) -> io::Result<()> {
+        let (stmts, params) = match parse_with_params(sql) {
+            Ok(x) => x,
+            Err(e) => return self.send_err(&e),
+        };
+        if stmts.len() != 1 {
+            return self.send_err_code(1064, "42000", "プリペアド文には SQL 文を 1 つだけ書いてください");
+        }
+        let columns = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).prepare_columns(&stmts[0]);
+        let id = self.next_stmt;
+        self.next_stmt += 1;
+        let mut b = vec![0x00];
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+        b.extend_from_slice(&(params as u16).to_le_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        self.write_packet(&b)?;
+        let vs = ColInfo { ty: T_VAR_STRING, charset: CHARSET_UTF8MB4, len: 262140, flags: 0, decimals: 0 };
+        if params > 0 {
+            for _ in 0..params {
+                self.column_def("", "?", &vs)?;
+            }
+            self.send_eof(false)?;
+        }
+        if !columns.is_empty() {
+            for c in &columns {
+                self.column_def("", c, &vs)?;
+            }
+            self.send_eof(false)?;
+        }
+        self.stmts.insert(id, Prepared { sql: sql.to_string(), params, types: Vec::new(), long_data: HashMap::new() });
+        Ok(())
+    }
+
+    /// プリペアド文の値（バイナリの形）を読む
+    fn read_param(c: &mut Cursor, ty: u8, unsigned: bool) -> io::Result<Value> {
+        Ok(match ty {
+            0x06 => Value::Null,
+            0x01 => {
+                let b = c.u8()?;
+                Value::Int(if unsigned { b as i64 } else { b as i8 as i64 })
+            }
+            0x02 | 0x0d => {
+                let v = c.u16()?;
+                Value::Int(if unsigned { v as i64 } else { v as i16 as i64 })
+            }
+            0x03 | 0x09 => {
+                let v = c.u32()?;
+                Value::Int(if unsigned { v as i64 } else { v as i32 as i64 })
+            }
+            0x08 => {
+                let v = c.u64()?;
+                if unsigned && v > i64::MAX as u64 {
+                    Value::Decimal(crate::decimal::Decimal::new(v as i128, 0))
+                } else {
+                    Value::Int(v as i64)
+                }
+            }
+            0x04 => Value::Real(f32::from_le_bytes(c.bytes(4)?.try_into().unwrap()) as f64),
+            0x05 => Value::Real(f64::from_le_bytes(c.bytes(8)?.try_into().unwrap())),
+            0x0a | 0x07 | 0x0c => {
+                let n = c.u8()? as usize;
+                let b = c.bytes(n)?;
+                let g = |i: usize| b.get(i).copied().unwrap_or(0) as i64;
+                let (y, mo, d) = if n >= 4 { (u16::from_le_bytes([b[0], b[1]]) as i64, g(2), g(3)) } else { (0, 1, 1) };
+                let (h, mi, s) = (g(4), g(5), g(6));
+                let us = if n >= 11 { u32::from_le_bytes(b[7..11].try_into().unwrap()) as i64 } else { 0 };
+                let days = crate::time::days_from_civil(y, mo.max(1), d.max(1));
+                if ty == 0x0a {
+                    Value::Date(days)
+                } else {
+                    Value::DateTime(days * crate::time::DAY_US + (h * 3600 + mi * 60 + s) * crate::time::SEC_US + us)
+                }
+            }
+            0x0b => {
+                let n = c.u8()? as usize;
+                let b = c.bytes(n)?;
+                if n < 8 {
+                    Value::Time(0)
+                } else {
+                    let neg = b[0] == 1;
+                    let days = u32::from_le_bytes(b[1..5].try_into().unwrap()) as i64;
+                    let us = if n >= 12 { u32::from_le_bytes(b[8..12].try_into().unwrap()) as i64 } else { 0 };
+                    let t = ((days * 24 + b[5] as i64) * 3600 + b[6] as i64 * 60 + b[7] as i64) * crate::time::SEC_US + us;
+                    Value::Time(if neg { -t } else { t })
+                }
+            }
+            0xf6 | 0x00 => {
+                let s = String::from_utf8_lossy(c.lenenc_bytes()?).to_string();
+                crate::value::parse_number(&s).unwrap_or(Value::Text(s))
+            }
+            _ => {
+                let b = c.lenenc_bytes()?.to_vec();
+                match String::from_utf8(b) {
+                    Ok(s) => Value::Text(s),
+                    Err(e) => Value::Blob(e.into_bytes()),
+                }
+            }
+        })
+    }
+
+    fn handle_execute(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let mut c = Cursor { b: pkt, p: 1 };
+        let id = c.u32()?;
+        c.u8()?;
+        c.u32()?;
+        let Some(p) = self.stmts.get_mut(&id) else {
+            return self.send_err_code(1243, "HY000", "プリペアド文が見つかりません");
+        };
+        let n = p.params;
+        let mut vals = Vec::with_capacity(n);
+        if n > 0 {
+            let bitmap = c.bytes(n.div_ceil(8))?.to_vec();
+            if c.u8()? == 1 {
+                p.types = (0..n).map(|_| Ok((c.u8()?, c.u8()? & 0x80 != 0))).collect::<io::Result<_>>()?;
+            }
+            for i in 0..n {
+                if bitmap[i / 8] & (1 << (i % 8)) != 0 {
+                    vals.push(Value::Null);
+                } else if let Some(d) = p.long_data.remove(&i) {
+                    vals.push(match String::from_utf8(d) {
+                        Ok(s) => Value::Text(s),
+                        Err(e) => Value::Blob(e.into_bytes()),
+                    });
+                } else {
+                    let (ty, uns) = p.types.get(i).copied().unwrap_or((T_VAR_STRING, false));
+                    vals.push(Self::read_param(&mut c, ty, uns)?);
+                }
+            }
+        }
+        let sql = p.sql.clone();
+        let stmts = match parse_bound(&sql, &vals) {
+            Ok(s) => s,
+            Err(e) => return self.send_err(&e),
+        };
+        let Some(st) = stmts.into_iter().next() else {
+            return self.send_err_code(1065, "42000", "Query was empty");
+        };
+        let insert = matches!(st, Statement::Insert(_));
+        match self.exec(st) {
+            Ok(out) => self.send_output(out, false, insert, true),
+            Err(e) => self.send_err(&e),
+        }
+    }
+
+    fn handle_field_list(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let mut c = Cursor { b: pkt, p: 1 };
+        let table = String::from_utf8_lossy(c.cstr()?).to_string();
+        let cols = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).table_columns(&table);
+        match cols {
+            None => self.send_err_code(1146, "42S02", &format!("テーブル {table} がありません")),
+            Some(cols) => {
+                let vs = ColInfo { ty: T_VAR_STRING, charset: CHARSET_UTF8MB4, len: 262140, flags: 0, decimals: 0 };
+                for col in cols {
+                    self.column_def(&table, &col, &vs)?;
+                }
+                self.send_eof(false)
+            }
+        }
+    }
+
+    fn run(&mut self) -> io::Result<()> {
+        if !self.handshake()? {
+            self.w.flush()?;
+            return Ok(());
+        }
+        loop {
+            let pkt = match self.read_packet() {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let Some(&cmd) = pkt.first() else { continue };
+            match cmd {
+                0x01 => return Ok(()),
+                0x02 => {
+                    let name = String::from_utf8_lossy(&pkt[1..]).to_string();
+                    let r = self.with_db(|db| db.use_database(&name)).and_then(|r| r);
+                    match r {
+                        Ok(_) => self.send_ok(0, 0, false)?,
+                        Err(e) => self.send_err(&e)?,
+                    }
+                }
+                0x03 => {
+                    let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+                    self.handle_query(&sql)?;
+                }
+                0x04 => self.handle_field_list(&pkt)?,
+                0x09 => {
+                    let msg = format!("hakodb {} 接続中", SERVER_VERSION);
+                    self.write_packet(msg.as_bytes())?;
+                }
+                0x0e => self.send_ok(0, 0, false)?,
+                0x16 => {
+                    let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+                    self.handle_prepare(&sql)?;
+                }
+                0x17 => self.handle_execute(&pkt)?,
+                0x18 => {
+                    // COM_STMT_SEND_LONG_DATA（返事はしない）
+                    let mut c = Cursor { b: &pkt, p: 1 };
+                    let id = c.u32()?;
+                    let pi = c.u16()? as usize;
+                    let data = c.rest().to_vec();
+                    if let Some(p) = self.stmts.get_mut(&id) {
+                        p.long_data.entry(pi).or_default().extend_from_slice(&data);
+                    }
+                    continue;
+                }
+                0x19 => {
+                    // COM_STMT_CLOSE（返事はしない）
+                    if pkt.len() >= 5 {
+                        let id = u32::from_le_bytes(pkt[1..5].try_into().unwrap());
+                        self.stmts.remove(&id);
+                    }
+                    continue;
+                }
+                0x1a => {
+                    if pkt.len() >= 5 {
+                        let id = u32::from_le_bytes(pkt[1..5].try_into().unwrap());
+                        if let Some(p) = self.stmts.get_mut(&id) {
+                            p.long_data.clear();
+                        }
+                    }
+                    self.send_ok(0, 0, false)?;
+                }
+                0x1b => self.send_eof(false)?,
+                0x1f => {
+                    // COM_RESET_CONNECTION
+                    self.cleanup();
+                    self.session = Session::default();
+                    self.stmts.clear();
+                    self.send_ok(0, 0, false)?;
+                }
+                _ => self.send_err_code(1047, "08S01", &format!("この命令（{cmd:#x}）には対応していません"))?,
+            }
+            self.w.flush()?;
+        }
+    }
+
+    /// 切断時：確定していない変更を捨て、順番を返す
+    fn cleanup(&mut self) {
+        if self.in_txn {
+            let shared = self.shared.clone();
+            let mut db = shared.db.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut db.session, &mut self.session);
+            let _ = db.abandon_transaction();
+            std::mem::swap(&mut db.session, &mut self.session);
+            self.in_txn = false;
+        }
+        self.release();
+    }
+}

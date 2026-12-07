@@ -41,11 +41,40 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
 
 /// SQL を解析し、? の数も返す（プリペアド文用）
 pub fn parse_with_params(sql: &str) -> Result<(Vec<Statement>, usize)> {
-    let mut p = Parser {
-        toks: tokenize(sql)?,
-        pos: 0,
-        params: 0,
-    };
+    parse_tokens(tokenize(sql)?)
+}
+
+/// ? に値を入れてから解析する（プリペアド文の実行用）
+pub fn parse_bound(sql: &str, vals: &[Value]) -> Result<Vec<Statement>> {
+    let mut i = 0;
+    let mut toks = Vec::new();
+    for t in tokenize(sql)? {
+        if t != Token::Param {
+            toks.push(t);
+            continue;
+        }
+        let Some(v) = vals.get(i) else {
+            return syntax_err(format!("? が {} 個ありますが、値が {} 個しかありません", i + 1, vals.len()));
+        };
+        i += 1;
+        toks.push(match v {
+            Value::Null => Token::Ident("NULL".into()),
+            Value::Int(n) => Token::Int(*n),
+            Value::Real(r) => Token::Real(*r),
+            Value::Decimal(d) => Token::Dec(d.to_string()),
+            Value::Bool(b) => Token::Ident(if *b { "TRUE" } else { "FALSE" }.into()),
+            Value::Blob(b) => Token::Hex(b.clone()),
+            v => Token::Str(v.to_string()),
+        });
+    }
+    if i != vals.len() {
+        return syntax_err(format!("? は {i} 個ですが、値が {} 個あります", vals.len()));
+    }
+    Ok(parse_tokens(toks)?.0)
+}
+
+fn parse_tokens(toks: Vec<Token>) -> Result<(Vec<Statement>, usize)> {
+    let mut p = Parser { toks, pos: 0, params: 0 };
     let mut out = Vec::new();
     loop {
         while p.eat(&Token::Semi) {}
@@ -1830,9 +1859,18 @@ impl Parser {
             }
         }
         if name == "GROUP_CONCAT" {
-            if self.is_kw("ORDER") {
-                return syntax_err("GROUP_CONCAT の中の ORDER BY はまだ使えません");
+            // GROUP_CONCAT(式, ... ORDER BY 式 [DESC], ... SEPARATOR 'x')
+            // 引数は [式をつないだもの, 区切り, 並べ替えの式, 降順か, ...] の形で持つ
+            if args.len() > 1 {
+                let parts = std::mem::take(&mut args);
+                args.push(Self::func("CONCAT", parts));
             }
+            let order = if self.eat_kw("ORDER") {
+                self.expect_kw("BY")?;
+                self.order_list()?
+            } else {
+                Vec::new()
+            };
             let sep = if self.eat_kw("SEPARATOR") {
                 match self.advance() {
                     Token::Str(s) => s,
@@ -1842,6 +1880,10 @@ impl Parser {
                 ",".into()
             };
             args.push(Expr::Literal(Value::Text(sep)));
+            for (e, desc) in order {
+                args.push(e);
+                args.push(Expr::Literal(Value::Bool(desc)));
+            }
         }
         self.expect(&Token::RParen)?;
         Ok(f(args, false, distinct))

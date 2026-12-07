@@ -1195,14 +1195,28 @@ impl Database {
         scope
     }
 
+    /// SELECT の列名（実行せずに分かる範囲で。プリペアド文用）
+    pub(crate) fn select_headers(&self, q: &Select) -> Vec<String> {
+        let local: Vec<(String, Vec<String>)> = q
+            .with
+            .iter()
+            .map(|c| (c.name.clone(), c.columns.clone().unwrap_or_else(|| self.headers_of(&c.query, &[]))))
+            .collect();
+        self.headers_of(q, &local)
+    }
+
     fn headers_of(&self, q: &Select, local: &[(String, Vec<String>)]) -> Vec<String> {
         let mut out = Vec::new();
         for it in &q.items {
             match it {
                 SelectItem::Expr { expr, alias } => out.push(alias.clone().unwrap_or_else(|| header_of(expr))),
-                SelectItem::Wildcard => {
-                    out.extend(self.scope_of_from(&q.from, local).cols.into_iter().map(|c| c.name))
-                }
+                SelectItem::Wildcard => out.extend(
+                    self.scope_of_from(&q.from, local)
+                        .cols
+                        .into_iter()
+                        .filter(|c| c.name != SINCE && c.name != UNTIL)
+                        .map(|c| c.name),
+                ),
                 SelectItem::TableWildcard(t) => out.extend(
                     self.scope_of_from(&q.from, local)
                         .cols
