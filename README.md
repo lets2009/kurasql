@@ -120,7 +120,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - `TRUNCATE`・`DROP TABLE` は履歴も消す
 - `TIMESTAMP` は `DATETIME` と同じ扱い（時差の変換はしない）
 - `\|\|` は文字列をつなぐ（MySQL の既定は OR）
-- `==` は完全に一致の比較（MySQL では `=` と同じ意味）
+- `==`・`!==` は hakodb 独自の「完全に一致」の比較（MySQL には無い演算子で、構文エラーになる。なので MySQL 向けの SQL とはぶつからない）
 - `ENUM`・`SET` の並び順は文字の順（MySQL は選択肢の順）。`SET` に数（ビットの値）は入れられない
 - ビューは作るときに一度実行して誤りを確かめる。`WITH LOCAL CHECK OPTION` も `CASCADED` として扱う
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
