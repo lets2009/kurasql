@@ -137,7 +137,7 @@ fn column_constraints(d: &ColumnDef) -> Vec<TableConstraint> {
 fn constraint_order(c: &TableConstraint) -> u8 {
     match c.kind {
         ConstraintKind::PrimaryKey(_) => 0,
-        ConstraintKind::Unique { .. } | ConstraintKind::Index { .. } => 1,
+        ConstraintKind::Unique { .. } | ConstraintKind::Index { .. } | ConstraintKind::Fulltext { .. } => 1,
         ConstraintKind::ForeignKey { .. } => 2,
         ConstraintKind::Check(_) => 3,
     }
@@ -145,10 +145,11 @@ fn constraint_order(c: &TableConstraint) -> u8 {
 
 /// 重ならないインデックス名
 fn free_index_name(t: &TableMeta, base: &str) -> String {
-    if t.index_pos(base).is_none() {
+    let used = |n: &str| t.index_pos(n).is_some() || t.fulltext.iter().any(|f| f.name.eq_ignore_ascii_case(n));
+    if !used(base) {
         return base.to_string();
     }
-    (2..).map(|n| format!("{base}_{n}")).find(|n| t.index_pos(n).is_none()).unwrap()
+    (2..).map(|n| format!("{base}_{n}")).find(|n| !used(n)).unwrap()
 }
 
 /// NOT NULL の列を後から足したときに、今ある行に入れる値（MySQL と同じ）
@@ -242,6 +243,10 @@ fn remap_columns(t: &mut TableMeta, f: impl Fn(usize) -> Option<usize>) {
         ix.columns = ix.columns.iter().filter_map(|&c| f(c)).collect();
     }
     t.indexes.retain(|ix| !ix.columns.is_empty());
+    for ft in &mut t.fulltext {
+        ft.columns = ft.columns.iter().filter_map(|&c| f(c)).collect();
+    }
+    t.fulltext.retain(|f| !f.columns.is_empty());
     for fk in &mut t.fks {
         fk.columns = fk.columns.iter().filter_map(|&c| f(c)).collect();
     }
@@ -291,6 +296,17 @@ impl Database {
                 }
                 let name = free_index_name(t, &base);
                 t.indexes.push(IndexMeta { name, columns: cs, unique, root: 0 });
+            }
+            ConstraintKind::Fulltext { index, columns } => {
+                let cs = cols(t, &columns)?;
+                for &c in &cs {
+                    if t.columns[c].ty != crate::value::DataType::Text {
+                        return exec_err(format!("FULLTEXT インデックスは文字の列だけに付けられます（列 {}）", t.columns[c].name));
+                    }
+                }
+                let base = index.or(c.name).unwrap_or_else(|| t.columns[cs[0]].name.clone());
+                let name = free_index_name(t, &base);
+                t.fulltext.push(crate::catalog::FtIndex { name, columns: cs, root: 0, docs: 0 });
             }
             ConstraintKind::ForeignKey { columns, refs } => {
                 let cs = cols(t, &columns)?;
@@ -366,7 +382,8 @@ impl Database {
     /// root が 0 のインデックスを作り、今の行を入れる（一意も確かめる）
     fn fill_new_indexes(&mut self, ti: usize) -> Result<()> {
         let pending: Vec<usize> = (0..self.catalog.tables[ti].indexes.len()).filter(|&i| self.catalog.tables[ti].indexes[i].root == 0).collect();
-        if pending.is_empty() {
+        let ft_pending: Vec<usize> = (0..self.catalog.tables[ti].fulltext.len()).filter(|&i| self.catalog.tables[ti].fulltext[i].root == 0).collect();
+        if pending.is_empty() && ft_pending.is_empty() {
             return Ok(());
         }
         let rows = scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Current)?;
@@ -375,6 +392,14 @@ impl Database {
             self.catalog.tables[ti].indexes[i].root = root;
             for r in &rows {
                 index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &r.vals, r.rid)?;
+            }
+        }
+        for k in ft_pending {
+            let root = btree::create(&mut self.pager)?;
+            self.catalog.tables[ti].fulltext[k].root = root;
+            self.catalog.tables[ti].fulltext[k].docs = 0;
+            for r in &rows {
+                crate::fulltext::add(&mut self.pager, &mut self.catalog.tables[ti], k, &r.vals, r.rid)?;
             }
         }
         Ok(())
@@ -468,6 +493,7 @@ impl Database {
             checks: Vec::new(),
             fks: Vec::new(),
             comment: ct.comment.unwrap_or_default(),
+            fulltext: Vec::new(),
         };
         constraints.sort_by_key(constraint_order);
         for c in constraints {
@@ -492,6 +518,11 @@ impl Database {
         for ix in &t.indexes {
             if ix.root != 0 {
                 btree::free_all(&mut self.pager, ix.root)?;
+            }
+        }
+        for f in &t.fulltext {
+            if f.root != 0 {
+                btree::free_all(&mut self.pager, f.root)?;
             }
         }
         Ok(())
@@ -554,6 +585,9 @@ impl Database {
         t.auto_inc = 0;
         for ix in &mut t.indexes {
             ix.root = 0;
+        }
+        for f in &mut t.fulltext {
+            f.root = 0;
         }
         self.fill_new_indexes(ti)?;
         self.catalog.save(&mut self.pager)?;
@@ -688,6 +722,9 @@ impl Database {
 
     /// インデックスを外す（外部キーが使っていれば断る）。外した木の根を返す
     fn remove_index(&self, t: &mut TableMeta, name: &str) -> Result<u32> {
+        if let Some(k) = t.fulltext.iter().position(|f| f.name.eq_ignore_ascii_case(name)) {
+            return Ok(t.fulltext.remove(k).root);
+        }
         let i = t.index_pos(name).ok_or_else(|| DbError::Exec(format!("インデックス {name} がありません")))?;
         let ix = t.indexes[i].clone();
         let covered_elsewhere = |cols: &[usize]| {
@@ -973,6 +1010,10 @@ impl Database {
         for i in 0..self.catalog.tables[ti].indexes.len() {
             self.catalog.tables[ti].indexes[i].root = btree::create(&mut self.pager)?;
         }
+        for k in 0..self.catalog.tables[ti].fulltext.len() {
+            self.catalog.tables[ti].fulltext[k].root = btree::create(&mut self.pager)?;
+            self.catalog.tables[ti].fulltext[k].docs = 0;
+        }
         let cols = self.catalog.tables[ti].columns.clone();
         let defaults: Vec<Value> = cols
             .iter()
@@ -1015,6 +1056,9 @@ impl Database {
             if current {
                 for i in 0..self.catalog.tables[ti].indexes.len() {
                     index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &vals, rid)?;
+                }
+                for k in 0..self.catalog.tables[ti].fulltext.len() {
+                    crate::fulltext::add(&mut self.pager, &mut self.catalog.tables[ti], k, &vals, rid)?;
                 }
             }
         }
@@ -1136,6 +1180,27 @@ impl Database {
                 ]);
             }
         }
+        for f in &t.fulltext {
+            for (k, &c) in f.columns.iter().enumerate() {
+                rows.push(vec![
+                    Value::Text(t.name.clone()),
+                    Value::Int(1),
+                    Value::Text(f.name.clone()),
+                    Value::Int(k as i64 + 1),
+                    Value::Text(t.columns[c].name.clone()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Text(if t.columns[c].not_null { "" } else { "YES" }.into()),
+                    Value::Text("FULLTEXT".into()),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text("YES".into()),
+                    Value::Null,
+                ]);
+            }
+        }
         let cols = [
             "Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality", "Sub_part", "Packed",
             "Null", "Index_type", "Comment", "Index_comment", "Visible", "Expression",
@@ -1177,6 +1242,9 @@ impl Database {
             } else {
                 format!("  KEY {} ({cols})", quote(&ix.name))
             });
+        }
+        for f in &t.fulltext {
+            lines.push(format!("  FULLTEXT KEY {} ({})", quote(&f.name), quote_list(&t.col_names(&f.columns))));
         }
         for fk in &t.fks {
             let mut l = format!(

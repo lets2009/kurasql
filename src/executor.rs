@@ -284,6 +284,9 @@ pub(crate) fn insert_version(pager: &mut Pager, t: &mut TableMeta, ts: i64, vals
     for i in 0..t.indexes.len() {
         index_add(pager, t, i, vals, rid)?;
     }
+    for k in 0..t.fulltext.len() {
+        crate::fulltext::add(pager, t, k, vals, rid)?;
+    }
     Ok(rid)
 }
 
@@ -291,6 +294,9 @@ pub(crate) fn insert_version(pager: &mut Pager, t: &mut TableMeta, ts: i64, vals
 fn close_version(pager: &mut Pager, t: &TableMeta, r: &VRow, ts: i64) -> Result<()> {
     for ix in &t.indexes {
         btree::remove(pager, ix.root, &index_key(&r.vals, &ix.columns, r.rid))?;
+    }
+    for f in &t.fulltext {
+        crate::fulltext::remove(pager, f, &r.vals, r.rid)?;
     }
     if r.since >= ts {
         heap::delete(pager, r.rid)
@@ -686,7 +692,7 @@ impl Database {
     }
 
     /// 内部の行の位置から今の版を読む
-    fn current_row(&mut self, ti: usize, rid: RowId) -> Result<Option<VRow>> {
+    pub(crate) fn current_row(&mut self, ti: usize, rid: RowId) -> Result<Option<VRow>> {
         let ncols = self.catalog.tables[ti].columns.len();
         Ok(match heap::get(&mut self.pager, rid)? {
             Some(b) => {

@@ -362,3 +362,49 @@ fn updatable_views() {
     assert!(err(&mut db, "DELETE FROM agg").contains("集計"));
     assert!(rows(&mut db, "SHOW CREATE VIEW rich")[0][1].to_string().contains("CHECK OPTION"));
 }
+
+#[test]
+fn fulltext_index() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, title VARCHAR(100), body TEXT, FULLTEXT KEY ft (title, body) WITH PARSER ngram);
+         INSERT INTO a (title, body) VALUES ('東京都の天気', '明日の東京は晴れ'), ('京都の観光', '清水寺と金閣寺'),
+           ('MySQL Tutorial', 'DBMS stands for DataBase management system'), ('Rust 入門', 'Rust で データベース を作る'),
+           ('Optimizing MySQL','In this tutorial we show how to optimize mysql');",
+    )
+    .unwrap();
+    let ids = |db: &mut Database, sql: &str| -> Vec<i64> {
+        rows(db, sql).into_iter().map(|r| match r[0] { Value::Int(i) => i, _ => panic!() }).collect()
+    };
+    // かな・漢字は 2 文字ずつ（「京都」は「東京都」にも当たる。MySQL の ngram と同じ）
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('東京')"), [1]);
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('京都') ORDER BY id"), [1, 2]);
+    // ブールモード：+ - "語句" 語*
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('+mysql -optimizing' IN BOOLEAN MODE)"), [3]);
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('\"management system\"' IN BOOLEAN MODE)"), [3]);
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('tutor*' IN BOOLEAN MODE) ORDER BY id"), [3, 5]);
+    // 関連度の順
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('mysql tutorial') ORDER BY MATCH(title, body) AGAINST ('mysql tutorial') DESC, id"), [5, 3]);
+    // 索引で候補を絞る
+    let plan = rows(&mut db, "EXPLAIN SELECT id FROM a WHERE MATCH(title, body) AGAINST ('東京')")[0][0].to_string();
+    assert!(plan.contains("FULLTEXT"), "{plan}");
+    assert!(err(&mut db, "SELECT id FROM a WHERE MATCH(title) AGAINST ('東京')").contains("FULLTEXT"));
+    // 更新・削除・ALTER の後もそろっている
+    db.execute("UPDATE a SET body = '大阪は雨' WHERE id = 1").unwrap();
+    assert!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('晴れ')").is_empty());
+    db.execute("DELETE FROM a WHERE MATCH(title, body) AGAINST ('金閣寺')").unwrap();
+    db.execute("ALTER TABLE a ADD COLUMN x INT").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(title, body) AGAINST ('rust')"), [4]);
+    db.execute("CREATE FULLTEXT INDEX ft2 ON a (body)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM a WHERE MATCH(body) AGAINST ('大阪')"), [1]);
+    assert!(rows(&mut db, "SHOW CREATE TABLE a")[0][1].to_string().contains("FULLTEXT KEY `ft2`"));
+    db.execute("DROP INDEX ft2 ON a").unwrap();
+    db.execute("TRUNCATE a").unwrap();
+    db.execute("INSERT INTO a (title, body) VALUES ('全文検索', 'テスト')").unwrap();
+    // 開き直しても使える
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM a WHERE MATCH(title, body) AGAINST ('検索')"), vec![vec![Value::Int(1)]]);
+    assert!(err(&mut db, "CREATE FULLTEXT INDEX bad ON a (id)").contains("文字の列"));
+}

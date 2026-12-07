@@ -30,6 +30,7 @@ pub mod time;
 pub mod value;
 mod viewdml;
 mod jsontable;
+mod fulltext;
 mod loaddata;
 mod window;
 

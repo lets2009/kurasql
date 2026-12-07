@@ -1292,6 +1292,19 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 },
             })
         }
+        "MATCH" | "__MATCH" => {
+            // MATCH(モード, 語, 列...)・__MATCH(モード, 重み, 表, インデックス, 語, 列...)
+            let resolved = name == "__MATCH";
+            let boolean = vals[0].to_string() == "BOOLEAN";
+            let (weights, text, cols) = if resolved {
+                (crate::fulltext::decode_weights(&vals[1].to_string()), vals[4].to_string(), &vals[5..])
+            } else {
+                (std::collections::HashMap::new(), if vals[1].is_null() { String::new() } else { vals[1].to_string() }, &vals[2..])
+            };
+            let q = crate::fulltext::Query { terms: crate::fulltext::parse_query(&text, boolean), weights };
+            let texts: Vec<String> = cols.iter().filter(|v| !v.is_null()).map(|v| v.to_string()).collect();
+            Ok(Value::Real(crate::fulltext::score(&q, &texts)))
+        }
         "IS_TRUTH" => {
             let t = truth(&vals[0])?;
             let hit = match vals[1].to_string().as_str() {

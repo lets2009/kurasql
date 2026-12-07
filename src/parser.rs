@@ -253,6 +253,20 @@ impl Parser {
             if self.eat_kw("INDEX") || self.eat_kw("KEY") {
                 return self.create_index(false);
             }
+            if self.eat_kw("FULLTEXT") {
+                // CREATE FULLTEXT INDEX 名前 ON 表 (列) → ALTER TABLE 表 ADD FULLTEXT 名前 (列)
+                self.expect_kw("INDEX")?;
+                let name = self.ident()?;
+                self.expect_kw("ON")?;
+                let table = self.table_name()?;
+                let columns = self.index_columns()?;
+                if self.eat_kw("WITH") {
+                    self.expect_kw("PARSER")?;
+                    self.ident()?;
+                }
+                let c = TableConstraint { name: None, kind: ConstraintKind::Fulltext { index: Some(name), columns } };
+                return Ok(Statement::AlterTable { table, actions: vec![AlterAction::AddConstraint(c)] });
+            }
             self.expect_kw("TABLE")?;
             return self.create_table();
         }
@@ -1095,8 +1109,20 @@ impl Parser {
                 index,
                 columns: self.index_columns()?,
             }
-        } else if self.eat_kw("FULLTEXT") || self.eat_kw("SPATIAL") {
-            return syntax_err("FULLTEXT・SPATIAL インデックスはまだ使えません");
+        } else if self.eat_kw("FULLTEXT") {
+            if !self.eat_kw("KEY") {
+                self.eat_kw("INDEX");
+            }
+            let index = if self.peek() != &Token::LParen { Some(self.ident()?) } else { None };
+            let columns = self.index_columns()?;
+            // WITH PARSER ngram は受け付ける（hakodb はいつも かな・漢字を 2 文字ずつに切る）
+            if self.eat_kw("WITH") {
+                self.expect_kw("PARSER")?;
+                self.ident()?;
+            }
+            ConstraintKind::Fulltext { index, columns }
+        } else if self.eat_kw("SPATIAL") {
+            return syntax_err("SPATIAL インデックスはまだ使えません");
         } else if self.eat_kw("FOREIGN") {
             self.expect_kw("KEY")?;
             if self.peek() != &Token::LParen {
@@ -2332,6 +2358,45 @@ impl Parser {
                         let Token::Str(v) = self.advance() else { unreachable!() };
                         let ty = if up == "TIMESTAMP" { "DATETIME".to_string() } else { up };
                         return Ok(Self::func("CAST", vec![Expr::Literal(Value::Text(v)), Expr::Literal(Value::Text(ty))]));
+                    }
+                    // MATCH (列, ...) AGAINST ('語' [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE | WITH QUERY EXPANSION])
+                    "MATCH" if self.peek() == &Token::LParen => {
+                        self.advance();
+                        let mut args = vec![Expr::Literal(Value::Text(String::new())), Expr::Literal(Value::Null)];
+                        loop {
+                            args.push(self.primary()?);
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                        self.expect_kw("AGAINST")?;
+                        self.expect(&Token::LParen)?;
+                        args[1] = self.bitor_expr()?;
+                        let mode = if self.eat_kw("IN") {
+                            if self.eat_kw("BOOLEAN") {
+                                self.expect_kw("MODE")?;
+                                "BOOLEAN"
+                            } else {
+                                self.expect_kw("NATURAL")?;
+                                self.expect_kw("LANGUAGE")?;
+                                self.expect_kw("MODE")?;
+                                if self.eat_kw("WITH") {
+                                    self.expect_kw("QUERY")?;
+                                    self.expect_kw("EXPANSION")?;
+                                }
+                                "NATURAL"
+                            }
+                        } else {
+                            if self.eat_kw("WITH") {
+                                self.expect_kw("QUERY")?;
+                                self.expect_kw("EXPANSION")?;
+                            }
+                            "NATURAL"
+                        };
+                        self.expect(&Token::RParen)?;
+                        args[0] = Expr::Literal(Value::Text(mode.into()));
+                        return Ok(Self::func("MATCH", args));
                     }
                     "INTERVAL" => {
                         let n = self.bitor_expr()?;

@@ -381,6 +381,30 @@ impl Database {
                             ]);
                         }
                     }
+                    for f in &tb.fulltext {
+                        for (k, &c) in f.columns.iter().enumerate() {
+                            rows.push(vec![
+                                def.clone(),
+                                db.clone(),
+                                t(&tb.name),
+                                Value::Int(1),
+                                db.clone(),
+                                t(&f.name),
+                                Value::Int(k as i64 + 1),
+                                t(&tb.columns[c].name),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                t(if tb.columns[c].not_null { "" } else { "YES" }),
+                                t("FULLTEXT"),
+                                t(""),
+                                t(""),
+                                t("YES"),
+                                Value::Null,
+                            ]);
+                        }
+                    }
                 }
                 cols(&[
                     "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "NON_UNIQUE", "INDEX_SCHEMA", "INDEX_NAME", "SEQ_IN_INDEX",

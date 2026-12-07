@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v7";
+const VERSION: &str = "hakodb-catalog-v8";
+/// FULLTEXT インデックスが無い形式
+const VERSION_V7: &str = "hakodb-catalog-v7";
 /// 1 つ前の形式（生成列が無い）。読めるようにしておく
 const VERSION_V6: &str = "hakodb-catalog-v6";
 
@@ -56,6 +58,16 @@ pub struct IndexMeta {
     pub unique: bool,
     /// B+木の根のページ
     pub root: PageId,
+}
+
+/// FULLTEXT インデックス（語 → 行 の B+木）
+#[derive(Debug, Clone)]
+pub struct FtIndex {
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub root: PageId,
+    /// 入っている行の数（関連度の計算に使う）
+    pub docs: i64,
 }
 
 /// 主キーのインデックスの名前
@@ -125,6 +137,7 @@ pub struct TableMeta {
     pub checks: Vec<Check>,
     pub fks: Vec<ForeignKey>,
     pub comment: String,
+    pub fulltext: Vec<FtIndex>,
 }
 
 impl TableMeta {
@@ -315,6 +328,13 @@ impl Catalog {
                 w.u8(f.on_delete.to_u8());
                 w.u8(f.on_update.to_u8());
             }
+            w.u32(t.fulltext.len() as u32);
+            for f in &t.fulltext {
+                w.str(&f.name);
+                w.usizes(&f.columns);
+                w.u32(f.root);
+                w.i64(f.docs);
+            }
         }
         w.u32(self.views.len() as u32);
         for v in &self.views {
@@ -347,7 +367,8 @@ impl Catalog {
         let mut r = Reader { b: bytes, p: 0 };
         let v = r.str()?;
         let v6 = v == VERSION_V6;
-        if v != VERSION && !v6 {
+        let v7 = v == VERSION_V7;
+        if v != VERSION && !v6 && !v7 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -450,6 +471,16 @@ impl Catalog {
                     on_update,
                 });
             }
+            let mut fulltext = Vec::new();
+            if !v6 && !v7 {
+                for _ in 0..r.u32()? {
+                    let name = r.str()?;
+                    let columns = check_cols(r.usizes()?)?;
+                    let root = r.u32()?;
+                    let docs = r.i64()?;
+                    fulltext.push(FtIndex { name, columns, root, docs });
+                }
+            }
             tables.push(TableMeta {
                 name,
                 columns,
@@ -460,6 +491,7 @@ impl Catalog {
                 checks,
                 fks,
                 comment,
+                fulltext,
             });
         }
         let nv = r.u32()?;

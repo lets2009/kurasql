@@ -162,6 +162,7 @@ pub enum ConstraintKind {
     PrimaryKey(Vec<String>),
     Unique { index: Option<String>, columns: Vec<String> },
     Index { index: Option<String>, columns: Vec<String> },
+    Fulltext { index: Option<String>, columns: Vec<String> },
     ForeignKey { columns: Vec<String>, refs: FkRef },
     Check(Expr),
 }

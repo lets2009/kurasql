@@ -989,8 +989,20 @@ impl Database {
             let cond = and_all(std::mem::take(&mut pushed[j]));
             let rows: Rows = match &mut src.data {
                 SrcData::Table { ti, ver } => {
-                    let t = &self.catalog.tables[*ti];
+                    let ti = *ti;
+                    let ft_rows = if matches!(ver, Version::Current) && !self.catalog.tables[ti].fulltext.is_empty() {
+                        let n0 = self.notes.as_ref().map(|n| n.len());
+                        let r = self.match_rows(ti, cond.as_ref())?;
+                        if let (Some(n0), Some(ns)) = (n0, &mut self.notes) {
+                            notes.extend(ns.drain(n0..));
+                        }
+                        r
+                    } else {
+                        None
+                    };
+                    let t = &self.catalog.tables[ti];
                     let vrows = match ver {
+                        Version::Current if ft_rows.is_some() => ft_rows.unwrap(),
                         Version::Current => {
                             let p = plan(t, cond.as_ref());
                             notes.push(describe_plan(t, &p));
@@ -1067,6 +1079,107 @@ impl Database {
         self.with_sub(needs_sub, |sub| finish(&s, &scope, rows, rest, sub))
     }
 
+    /// MATCH (列) AGAINST (語) を、FULLTEXT インデックスから語の重みを求めた __MATCH にする
+    /// __MATCH(モード, 重み, 表の番号, インデックスの番号, 語, 列...)
+    fn resolve_match(&mut self, e: &mut Expr) -> Result<()> {
+        let Expr::Function { args, .. } = e else { return Ok(()) };
+        let boolean = matches!(&args[0], Expr::Literal(Value::Text(m)) if m == "BOOLEAN");
+        let q = eval(&args[1], &Ctx::none()).map_err(|_| DbError::Exec("AGAINST の中は定数にしてください（列は使えません）".into()))?;
+        let mut names = Vec::new();
+        let mut qual = None;
+        for c in &args[2..] {
+            match c {
+                Expr::Column { table, name } => {
+                    names.push(name.clone());
+                    if let Some(t) = table {
+                        qual = Some(t.clone());
+                    }
+                }
+                _ => return exec_err("MATCH の中には列を書いてください"),
+            }
+        }
+        // 列の並びに合う FULLTEXT インデックスを持つ表を探す
+        let mut hits = Vec::new();
+        for (ti, t) in self.catalog.tables.iter().enumerate() {
+            if qual.as_ref().is_some_and(|q| !q.eq_ignore_ascii_case(&t.name)) && self.catalog.find(qual.as_deref().unwrap_or("")).is_some() {
+                continue;
+            }
+            let cols: Option<Vec<usize>> = names.iter().map(|n| t.col_index(n)).collect();
+            if let Some(cols) = cols
+                && let Some(k) = crate::fulltext::find_index(t, &cols)
+            {
+                hits.push((ti, k));
+            }
+        }
+        let (ti, k) = match hits.as_slice() {
+            [one] => (one.0 as i64, one.1 as i64),
+            [] if !boolean => {
+                crate::fulltext::not_found(&names.join(", "))?;
+                unreachable!()
+            }
+            _ => (-1, -1),
+        };
+        let text = if q.is_null() { String::new() } else { q.to_string() };
+        let terms = crate::fulltext::parse_query(&text, boolean);
+        let weights = if ti >= 0 {
+            let f = self.catalog.tables[ti as usize].fulltext[k as usize].clone();
+            crate::fulltext::weights(&mut self.pager, &f, &terms)?
+        } else {
+            HashMap::new()
+        };
+        let mut new_args = vec![
+            args[0].clone(),
+            Expr::Literal(Value::Text(crate::fulltext::encode_weights(&weights))),
+            Expr::Literal(Value::Int(ti)),
+            Expr::Literal(Value::Int(k)),
+            Expr::Literal(Value::Text(text)),
+        ];
+        new_args.extend(args[2..].iter().cloned());
+        *e = Expr::Function { name: "__MATCH".into(), args: new_args, star: false, distinct: false };
+        Ok(())
+    }
+
+    /// WHERE の __MATCH から、FULLTEXT インデックスで当たりうる行だけを読む（None は使えない）
+    fn match_rows(&mut self, ti: usize, cond: Option<&Expr>) -> Result<Option<Vec<crate::executor::VRow>>> {
+        let Some(c) = cond else { return Ok(None) };
+        let mut conj = Vec::new();
+        split_and(c.clone(), &mut conj);
+        for x in &conj {
+            let m = match x {
+                Expr::Function { name, args, .. } if name == "__MATCH" => args,
+                Expr::Binary { op: BinaryOp::Gt, left, right } if matches!(&**right, Expr::Literal(Value::Int(0))) => match &**left {
+                    Expr::Function { name, args, .. } if name == "__MATCH" => args,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let (Expr::Literal(Value::Int(t)), Expr::Literal(Value::Int(k))) = (&m[2], &m[3]) else { continue };
+            if *t != ti as i64 || *k < 0 {
+                continue;
+            }
+            let boolean = matches!(&m[0], Expr::Literal(Value::Text(s)) if s == "BOOLEAN");
+            let text = match &m[4] {
+                Expr::Literal(Value::Text(s)) => s.clone(),
+                _ => continue,
+            };
+            let q = crate::fulltext::Query { terms: crate::fulltext::parse_query(&text, boolean), weights: HashMap::new() };
+            let f = self.catalog.tables[ti].fulltext[*k as usize].clone();
+            let Some(rids) = crate::fulltext::candidates(&mut self.pager, &f, &q)? else { continue };
+            let name = self.catalog.tables[ti].name.clone();
+            if let Some(ns) = &mut self.notes {
+                ns.push(format!("FULLTEXT インデックス {} で {name} の候補 {} 行を読む", f.name, rids.len()));
+            }
+            let mut out = Vec::new();
+            for r in rids {
+                if let Some(v) = self.current_row(ti, r)? {
+                    out.push(v);
+                }
+            }
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
     /// LATERAL・JSON_TABLE：左の行ごとに右の行を作ってつなぐ
     fn lateral_join(&mut self, lscope: &Scope, left: Rows, rscope: &Scope, src: &Source, kind: JoinKind, on: Option<Expr>) -> Result<Rows> {
         let combined = lscope.concat(rscope);
@@ -1123,6 +1236,9 @@ impl Database {
 
     /// 外側の列を参照しないサブクエリを実行して値に置き換える
     pub(crate) fn resolve_subqueries(&mut self, e: &mut Expr, scope: &Scope) -> Result<()> {
+        if matches!(e, Expr::Function { name, .. } if name == "MATCH") {
+            return self.resolve_match(e);
+        }
         let q = match e {
             Expr::Subquery(q) | Expr::Exists(q) => q,
             Expr::InSubquery { query, .. } => query,

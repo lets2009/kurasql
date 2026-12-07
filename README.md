@@ -47,7 +47,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 列の指定 | `NOT NULL`、`DEFAULT`（値・式・`CURRENT_TIMESTAMP`）、`AUTO_INCREMENT`（`LAST_INSERT_ID()`）、`ON UPDATE CURRENT_TIMESTAMP`、`COMMENT`、`PRIMARY KEY`・`UNIQUE`・`CHECK`・`REFERENCES` |
 | 制約 | 複数列の `PRIMARY KEY`・`UNIQUE`・`KEY`/`INDEX`、`FOREIGN KEY ... REFERENCES ... ON DELETE/UPDATE CASCADE・SET NULL・RESTRICT・NO ACTION`（自分の表への参照・連鎖も可）、`CHECK`、`CONSTRAINT 名前` |
 | ALTER TABLE | `ADD/DROP/MODIFY/CHANGE [COLUMN]`（`FIRST`・`AFTER`）、`RENAME COLUMN`・`RENAME INDEX`・`RENAME TO`、`ADD (列, 列)`、`ALTER COLUMN ... SET/DROP DEFAULT`、`ADD/DROP INDEX・UNIQUE・PRIMARY KEY・FOREIGN KEY・CHECK・CONSTRAINT`、`AUTO_INCREMENT=`、カンマでまとめて書ける。過去の版（履歴）もそろえて作り直す |
-| インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN` |
+| インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN`。`FULLTEXT`（`CREATE FULLTEXT INDEX`・`MATCH (...) AGAINST (...)`、自然言語モード・ブールモード `+ - "語句" 語*`、日本語は 2 文字ずつ） |
 | 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可）、`INSERT`・`UPDATE`・`DELETE` の `IGNORE`（失敗した行は飛ばして `SHOW WARNINGS` に残す）、`LOAD DATA [LOCAL] INFILE`（`FIELDS`・`LINES`・`IGNORE n LINES`・`(列, @変数)`・`SET`） |
 | SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合、`LATERAL (SELECT ...)`、`JSON_TABLE(...)`（`FOR ORDINALITY`・`EXISTS PATH`・`NESTED PATH`・`ON EMPTY`・`ON ERROR`） |
@@ -77,7 +77,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 分類 | 内容 |
 |---|---|
-| 表の定義 | `FULLTEXT` インデックス、列ごとの `COLLATE`（今は受け付けて無視） |
+| 表の定義 | `SPATIAL` インデックス、列ごとの `COLLATE`（今は受け付けて無視） |
 | 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
 | その他 | `LOAD XML`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
 | 接続 | 書き込みどうしの同時実行（行ごとのロック）、列ごとの権限、ロール（`CREATE ROLE`） |
@@ -143,6 +143,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
 - `LOAD DATA` は UTF-8 のファイルだけ。空の欄は、文字以外の列では NULL にする（MySQL は 0 にして警告）。`LOCAL` でないときはサーバーの上のファイルを読むので `FILE` 権限が要る
+- `FULLTEXT`：英数字は単語ごと、かな・漢字は 2 文字ずつに切る（MySQL の ngram は英数字も 2 文字ずつ）。関連度は tf × idf²（idf = ln(1 + 行数 / 語を含む行数)）で、数値は MySQL と違う。語が全部の行にあっても当たる。ストップワード・最短の語の長さは無い。`WITH QUERY EXPANSION` は受け付けて普通の検索をする
 - 生成列は `VIRTUAL` でも値をファイルに保存する（読むときに計算しない）
 - `UPDATE IGNORE` で `NOT NULL` の列に NULL を入れようとした行は飛ばす（MySQL は 0 や空文字にして入れる）
 - 書き込みは 1 本ずつ順番に動く（行ごとのロックは無く、トランザクション中はその接続が終わるまでほかの書き込みは待つ）
