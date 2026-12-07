@@ -34,6 +34,14 @@ enum Ph {
     Order(bool),
     /// 一番高い など（降順か）
     Sup(bool),
+    /// 新しい順・古い順（日付の列で並べる。降順か）
+    OrderDate(bool),
+    /// 最新・一番古い（日付の列。降順か）
+    SupDate(bool),
+    /// N 番目（並べ方：None・Some((降順か, 日付か))）
+    Nth(Option<(bool, bool)>),
+    /// 種類（DISTINCT）
+    Distinct,
     LimitPre,
     LimitUnit,
     ValUnit,
@@ -91,20 +99,35 @@ const PHRASES: &[(&str, Ph)] = &[
     ("に等しい", Ph::Cmp("=")),
     ("である", Ph::Cmp("=")),
     ("以外", Ph::Cmp("<>")),
+    ("を除いて", Ph::Cmp("<>")),
+    ("を除く", Ph::Cmp("<>")),
+    ("番目に高い", Ph::Nth(Some((true, false)))),
+    ("番目に大きい", Ph::Nth(Some((true, false)))),
+    ("番目に多い", Ph::Nth(Some((true, false)))),
+    ("番目に安い", Ph::Nth(Some((false, false)))),
+    ("番目に低い", Ph::Nth(Some((false, false)))),
+    ("番目に小さい", Ph::Nth(Some((false, false)))),
+    ("番目に少ない", Ph::Nth(Some((false, false)))),
+    ("番目に新しい", Ph::Nth(Some((true, true)))),
+    ("番目に古い", Ph::Nth(Some((false, true)))),
+    ("番目", Ph::Nth(None)),
+    ("上から", Ph::Filler),
+    ("何種類", Ph::Agg("COUNTD")),
+    ("種類", Ph::Distinct),
     ("でない", Ph::Cmp("<>")),
     ("じゃない", Ph::Cmp("<>")),
     ("ではない", Ph::Cmp("<>")),
     ("高い順", Ph::Order(true)),
     ("大きい順", Ph::Order(true)),
     ("多い順", Ph::Order(true)),
-    ("新しい順", Ph::Order(true)),
+    ("新しい順", Ph::OrderDate(true)),
     ("長い順", Ph::Order(true)),
     ("降順", Ph::Order(true)),
     ("安い順", Ph::Order(false)),
     ("低い順", Ph::Order(false)),
     ("小さい順", Ph::Order(false)),
     ("少ない順", Ph::Order(false)),
-    ("古い順", Ph::Order(false)),
+    ("古い順", Ph::OrderDate(false)),
     ("短い順", Ph::Order(false)),
     ("昇順", Ph::Order(false)),
     ("順", Ph::Order(false)),
@@ -112,13 +135,14 @@ const PHRASES: &[(&str, Ph)] = &[
     ("最も高い", Ph::Sup(true)),
     ("一番大きい", Ph::Sup(true)),
     ("一番多い", Ph::Sup(true)),
-    ("一番新しい", Ph::Sup(true)),
-    ("最新", Ph::Sup(true)),
+    ("一番新しい", Ph::SupDate(true)),
+    ("最新", Ph::SupDate(true)),
+    ("一番古い", Ph::SupDate(false)),
+    ("最古", Ph::SupDate(false)),
     ("一番安い", Ph::Sup(false)),
     ("最も安い", Ph::Sup(false)),
     ("一番小さい", Ph::Sup(false)),
     ("一番少ない", Ph::Sup(false)),
-    ("一番古い", Ph::Sup(false)),
     ("先頭", Ph::LimitPre),
     ("上位", Ph::LimitPre),
     ("最初の", Ph::LimitPre),
@@ -341,6 +365,8 @@ struct Query {
     group: Vec<String>,
     order: Vec<String>,
     limit: Option<String>,
+    offset: Option<i64>,
+    distinct: bool,
 }
 
 impl Database {
@@ -615,7 +641,11 @@ impl Database {
             // 名前の分からない語：区切りの文字か、次の名前・言い回し・数の手前まで
             let st = i;
             i += 1;
-            while i < fs.len() && !is_break(fs[i]) && !fs[i].is_ascii_digit() && dict.longest(&fs, i).is_none_or(|(l, _)| l < 2) {
+            while i < fs.len()
+                && !is_break(fs[i])
+                && !fs[i].is_ascii_digit()
+                && dict.longest(&fs, i).is_none_or(|(l, t)| l < 2 || t == Tok::P(Ph::Group))
+            {
                 i += 1;
             }
             toks.push(Tok::Word(src(st, i)));
@@ -645,7 +675,7 @@ impl Database {
             return exec_err("表をつないだ書き換えは、普段の言葉ではできません（SQL で書いてください）");
         }
         let mut sets: Vec<(String, String)> = Vec::new();
-        let mut q = Query { table: t.name.clone(), select: Vec::new(), conds: Vec::new(), or_next: false, group: Vec::new(), order: Vec::new(), limit: None };
+        let mut q = Query { table: t.name.clone(), select: Vec::new(), conds: Vec::new(), or_next: false, group: Vec::new(), order: Vec::new(), limit: None, offset: None, distinct: false };
         let colty = |n: &str| t.columns.iter().find(|c| c.name == n).map(|c| c.ty);
         let date_col = || -> Option<String> {
             let v: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Date | DataType::DateTime)).collect();
@@ -670,6 +700,22 @@ impl Database {
                 j += 1;
             }
             j
+        };
+        // 並べる列を選ぶ：日付なら日付の列、そうでなければ直前の列か、数の列が 1 つならそれ
+        let measures: Vec<String> = t
+            .columns
+            .iter()
+            .filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment)
+            .filter(|c| !(joined && !c.name.starts_with(&key(&main.name, ""))))
+            .filter(|c| !fk_cols.iter().any(|f| bare(&c.name) == f))
+            .map(|c| c.name.clone())
+            .collect();
+        let pick = |last: &Option<String>, by_date: bool| -> Option<String> {
+            if by_date {
+                last.clone().filter(|c| matches!(colty(c), Some(DataType::Date | DataType::DateTime))).or_else(date_col)
+            } else {
+                last.clone().or_else(|| (measures.len() == 1).then(|| measures[0].clone()))
+            }
         };
         while k < toks.len() {
             let tk = toks[k].clone();
@@ -732,6 +778,25 @@ impl Database {
                     let mut j = k + 1;
                     if matches!(toks.get(j), Some(Tok::P(Ph::Particle("が" | "は" | "の" | "に")))) {
                         j += 1;
+                    }
+                    // 列 が 3 番目に高い：数は条件ではなく「何番目か」
+                    if matches!(toks.get(j), Some(Tok::Num(_))) && matches!(toks.get(j + 1), Some(Tok::P(Ph::Nth(_)))) {
+                        for x in &mut used[k..j] {
+                            *x = true;
+                        }
+                        k = j;
+                        continue;
+                    }
+                    // 列 が 平均 より高い ／ 平均 以上
+                    if let (Some(Tok::P(Ph::Agg(f))), Some(Tok::P(Ph::Cmp(op)))) = (toks.get(j), toks.get(j + 1))
+                        && !matches!(*f, "COUNT" | "COUNTD")
+                    {
+                        q.add(format!("{} {op} (SELECT {f}({}) FROM {from})", quote_ident(c), quote_ident(c)));
+                        for x in &mut used[k..=j + 1] {
+                            *x = true;
+                        }
+                        k = j + 2;
+                        continue;
                     }
                     if let Some(v) = toks.get(j).and_then(|x| lit(x, Some(c))) {
                         let vj = j;
@@ -815,7 +880,7 @@ impl Database {
                     if matches!(toks.get(j), Some(Tok::P(Ph::Particle("の" | "が" | "で")))) {
                         j += 1;
                     }
-                    if let Some(Tok::P(Ph::Order(desc))) = toks.get(j) {
+                    if let Some(Tok::P(Ph::Order(desc) | Ph::OrderDate(desc))) = toks.get(j) {
                         q.order.push(format!("{}{}", quote_ident(c), if *desc { " DESC" } else { "" }));
                         for x in &mut used[k..=j] {
                             *x = true;
@@ -851,6 +916,16 @@ impl Database {
                     if !q.select.contains(c) {
                         q.select.push(c.clone());
                     }
+                }
+                Tok::P(Ph::Agg(f)) if !matches!(f, "COUNT" | "COUNTD") && matches!(toks.get(k + 1), Some(Tok::P(Ph::Cmp(_)))) => {
+                    // 平均より高い（列の名前なし）
+                    let Some(c) = pick(&last_col, false) else { return exec_err("何の平均（合計）と比べるのか分かりません（列の名前を入れてください）") };
+                    let Some(Tok::P(Ph::Cmp(op))) = toks.get(k + 1) else { unreachable!() };
+                    q.add(format!("{} {op} (SELECT {f}({}) FROM {from})", quote_ident(&c), quote_ident(&c)));
+                    used[k] = true;
+                    used[k + 1] = true;
+                    k += 2;
+                    continue;
                 }
                 Tok::P(Ph::Agg(f)) => {
                     used[k] = true;
@@ -903,8 +978,56 @@ impl Database {
                         }
                     };
                     let Some(c) = col else { return exec_err("何が一番なのか分かりません（列の名前を入れてください）") };
+                    // 空（NULL）の行は「一番」から外す（小さい順だと先頭に来るため）
+                    q.add(format!("{} IS NOT NULL", quote_ident(&c)));
                     q.order.push(format!("{}{}", quote_ident(&c), if desc { " DESC" } else { "" }));
                     q.limit = Some("1".into());
+                }
+                Tok::P(Ph::OrderDate(desc)) => {
+                    used[k] = true;
+                    let Some(c) = pick(&last_col, true) else { return exec_err("どの日付の列で並べるか分かりません（列の名前を入れてください）") };
+                    q.order.push(format!("{}{}", quote_ident(&c), if desc { " DESC" } else { "" }));
+                }
+                Tok::P(Ph::SupDate(desc)) => {
+                    used[k] = true;
+                    let col = match toks.get(k + 1..k + 3) {
+                        Some([Tok::P(Ph::Particle("の")), Tok::Col(c)]) if matches!(colty(c), Some(DataType::Date | DataType::DateTime)) => Some(c.clone()),
+                        _ => pick(&last_col, true),
+                    };
+                    let Some(c) = col else { return exec_err("どの日付の列で比べるか分かりません（列の名前を入れてください）") };
+                    q.add(format!("{} IS NOT NULL", quote_ident(&c)));
+                    q.order.push(format!("{}{}", quote_ident(&c), if desc { " DESC" } else { "" }));
+                    if q.limit.is_none() {
+                        q.limit = Some("1".into());
+                    }
+                }
+                Tok::P(Ph::Distinct) => {
+                    used[k] = true;
+                    q.distinct = true;
+                    if let Some(c) = last_col.clone()
+                        && !q.select.contains(&c)
+                    {
+                        q.select.push(c);
+                    }
+                }
+                Tok::Num(ref n) if matches!(toks.get(k + 1), Some(Tok::P(Ph::Nth(_)))) => {
+                    // 3 番目（に高い）
+                    let Some(Tok::P(Ph::Nth(dir))) = toks.get(k + 1).cloned() else { unreachable!() };
+                    let n: i64 = n.parse().unwrap_or(1);
+                    if n < 1 {
+                        return exec_err("何番目かは 1 以上にしてください");
+                    }
+                    if let Some((desc, by_date)) = dir {
+                        let Some(c) = pick(&last_col, by_date) else { return exec_err("何の順で数えるか分かりません（列の名前を入れてください）") };
+                        q.add(format!("{} IS NOT NULL", quote_ident(&c)));
+                        q.order.push(format!("{}{}", quote_ident(&c), if desc { " DESC" } else { "" }));
+                    }
+                    q.limit = Some("1".into());
+                    q.offset = Some(n - 1);
+                    used[k] = true;
+                    used[k + 1] = true;
+                    k += 2;
+                    continue;
                 }
                 Tok::P(Ph::Order(desc)) => {
                     // 列の無い「高い順」：直前の列
@@ -1001,6 +1124,54 @@ impl Database {
                         k += 2;
                         continue;
                     }
+                    // 値 以外 ／ 値 を除いて
+                    if let Some(Tok::P(Ph::Cmp("<>"))) = next
+                        && let Some(c) = self.find_text_column(&from, &t, w, false)?
+                    {
+                        q.add(format!("{} <> {}", quote_ident(&c), quote_str(w)));
+                        used[k] = true;
+                        used[k + 1] = true;
+                        k += 2;
+                        continue;
+                    }
+                    // りんご か みかん ／ りんご と みかん：同じ列の値なら IN にまとめる
+                    let mut vals = vec![w.clone()];
+                    let mut j = k + 1;
+                    while matches!(toks.get(j), Some(Tok::P(Ph::Particle("か" | "と") | Ph::Or)))
+                        && let Some(Tok::Word(v) | Tok::Str(v)) = toks.get(j + 1)
+                    {
+                        vals.push(v.clone());
+                        j += 2;
+                    }
+                    if vals.len() > 1
+                        && let Some(c) = self.find_text_column(&from, &t, w, false)?
+                    {
+                        let mut ok = true;
+                        for v in &vals[1..] {
+                            if self.find_text_column(&from, &t, v, false)?.as_deref() != Some(c.as_str()) {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            let list: Vec<String> = vals.iter().map(|v| quote_str(v)).collect();
+                            q.add(format!("{} IN ({})", quote_ident(&c), list.join(", ")));
+                            for x in &mut used[k..j] {
+                                *x = true;
+                            }
+                            k = j;
+                            continue;
+                        }
+                    }
+                    // 1 語に見えて実は「りんごかみかん」：か・と・や の位置で分けて、どれも同じ列の値なら IN
+                    if self.find_text_column(&from, &t, w, false)?.is_none()
+                        && let Some((c, parts)) = self.split_values(&from, &t, w)?
+                    {
+                        let list: Vec<String> = parts.iter().map(|v| quote_str(v)).collect();
+                        q.add(format!("{} IN ({})", quote_ident(&c), list.join(", ")));
+                        used[k] = true;
+                        k += 1;
+                        continue;
+                    }
                     let plain = strip_honorific(w).unwrap_or(w);
                     if let Some(c) = self.find_text_column(&from, &t, w, false)? {
                         q.add(format!("{} = {}", quote_ident(&c), quote_str(w)));
@@ -1085,6 +1256,7 @@ impl Database {
             for (f, c) in &aggs {
                 let label = match f.as_str() {
                     "COUNT" => "件数",
+                    "COUNTD" => "種類",
                     "SUM" => "合計",
                     "AVG" => "平均",
                     "MAX" => "最大",
@@ -1092,6 +1264,7 @@ impl Database {
                 };
                 items.push(match c {
                     None => format!("COUNT(*) AS `{label}`"),
+                    Some(c) if f == "COUNTD" => format!("COUNT(DISTINCT {}) AS `{label}_{}`", quote_ident(c), bare(c).replace('`', "")),
                     Some(c) => format!("{f}({}) AS `{label}_{}`", quote_ident(c), bare(c).replace('`', "")),
                 });
             }
@@ -1099,6 +1272,7 @@ impl Database {
         let _ = &q.table;
         // つないだ先の表の列だけを見せるなら、同じ行を 1 つに（「1000円以上の顧客の名前」）
         let distinct = joined && aggs.is_empty() && q.group.is_empty() && !q.select.is_empty() && q.select.iter().all(|c| !c.starts_with(&key(&main.name, "")));
+        let distinct = distinct || (q.distinct && aggs.is_empty());
         let mut sql = format!("SELECT {}{} FROM {from}", if distinct { "DISTINCT " } else { "" }, items.join(", "));
         if !q.conds.is_empty() {
             sql.push_str(&format!(" WHERE {}", q.conds.join("")));
@@ -1112,7 +1286,51 @@ impl Database {
         if let Some(n) = &q.limit {
             sql.push_str(&format!(" LIMIT {n}"));
         }
+        if let Some(o) = q.offset.filter(|o| *o > 0) {
+            sql.push_str(&format!(" OFFSET {o}"));
+        }
         Ok(sql)
+    }
+
+    /// 「りんごかみかん」を か・と・や の位置で分け、全部が同じ文字の列の値になる分け方（列, 値）
+    fn split_values(&mut self, from: &str, t: &crate::catalog::TableMeta, w: &str) -> Result<Option<(String, Vec<String>)>> {
+        let cs: Vec<char> = w.chars().collect();
+        let cuts: Vec<usize> = (1..cs.len().saturating_sub(1)).filter(|&i| matches!(cs[i], 'か' | 'と' | 'や')).collect();
+        if cuts.is_empty() || cuts.len() > 8 {
+            return Ok(None);
+        }
+        // 区切りの使い方を全部試す（少ない区切りから）
+        let mut masks: Vec<u32> = (1..(1u32 << cuts.len())).collect();
+        masks.sort_by_key(|m| m.count_ones());
+        for m in masks {
+            let mut parts = Vec::new();
+            let mut st = 0;
+            for (b, &i) in cuts.iter().enumerate() {
+                if m & (1 << b) != 0 {
+                    parts.push(cs[st..i].iter().collect::<String>());
+                    st = i + 1;
+                }
+            }
+            parts.push(cs[st..].iter().collect::<String>());
+            if parts.iter().any(|p| p.is_empty()) {
+                continue;
+            }
+            let mut col: Option<String> = None;
+            let mut ok = true;
+            for p in &parts {
+                match self.find_text_column(from, t, p, false)? {
+                    Some(c) if col.as_ref().is_none_or(|x| *x == c) => col = Some(c),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && let Some(c) = col {
+                return Ok(Some((c, parts)));
+            }
+        }
+        Ok(None)
     }
 
     /// 名前の分からない値が入っている文字の列（contains なら一部に含む列）。1 つに決まらなければ None

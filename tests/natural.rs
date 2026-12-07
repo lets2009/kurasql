@@ -57,7 +57,7 @@ fn reads_everyday_requests() {
         ("りんごの値段は？", "SELECT `価格` FROM `商品` WHERE `名前` = 'りんご'"),
         ("商品は全部で何件？", "SELECT COUNT(*) AS `件数` FROM `商品`"),
         ("分類ごとの平均の値段", "SELECT `分類`, AVG(`価格`) AS `平均_価格` FROM `商品` GROUP BY `分類`"),
-        ("一番安い商品", "SELECT * FROM `商品` ORDER BY `価格` LIMIT 1"),
+        ("一番安い商品", "SELECT * FROM `商品` WHERE `価格` IS NOT NULL ORDER BY `価格` LIMIT 1"),
         ("名前に「りんご」を含む商品", "SELECT * FROM `商品` WHERE `名前` LIKE '%りんご%'"),
         ("値段が100円から150円までの商品を安い順に", "SELECT * FROM `商品` WHERE `価格` BETWEEN 100 AND 150 ORDER BY `価格`"),
         ("果物の名前と値段", "SELECT `名前`, `価格` FROM `商品` WHERE `分類` = '果物'"),
@@ -70,7 +70,7 @@ fn reads_everyday_requests() {
         ("値段が１２０円の商品", "SELECT * FROM `商品` WHERE `価格` = 120"),
         ("1万円以下の商品は何件", "SELECT COUNT(*) AS `件数` FROM `商品` WHERE `価格` <= 10000"),
         ("分類ごとの件数", "SELECT `分類`, COUNT(*) AS `件数` FROM `商品` GROUP BY `分類`"),
-        ("果物の一番高いもの", "SELECT * FROM `商品` WHERE `分類` = '果物' ORDER BY `価格` DESC LIMIT 1"),
+        ("果物の一番高いもの", "SELECT * FROM `商品` WHERE `分類` = '果物' AND `価格` IS NOT NULL ORDER BY `価格` DESC LIMIT 1"),
         ("分類が飲料または果物の商品の名前", "SELECT `名前` FROM `商品` WHERE `分類` = '飲料' OR `分類` = '果物'"),
         ("値段が100円未満の名前は？", "SELECT `名前` FROM `商品` WHERE `価格` < 100"),
     ] {
@@ -154,4 +154,30 @@ fn writes_wait_for_confirmation() {
     assert_eq!(col(&mut db, "ぶどうの値段"), ["300"]);
     // 条件の無い削除・変更は受け付けない
     assert!(db.ask("商品を全部消して").unwrap_err().to_string().contains("全部の行"));
+}
+
+#[test]
+fn more_phrases() {
+    let (_f, mut db) = setup();
+    for (text, want) in [
+        ("果物以外の商品", "SELECT * FROM `商品` WHERE `分類` <> '果物'"),
+        ("りんごを除いて値段が100円以上の商品", "SELECT * FROM `商品` WHERE `名前` <> 'りんご' AND `価格` >= 100"),
+        ("値段が3番目に高い商品", "SELECT * FROM `商品` WHERE `価格` IS NOT NULL ORDER BY `価格` DESC LIMIT 1 OFFSET 2"),
+        ("上から2番目に安い商品の名前", "SELECT `名前` FROM `商品` WHERE `価格` IS NOT NULL ORDER BY `価格` LIMIT 1 OFFSET 1"),
+        ("値段が平均より高い商品", "SELECT * FROM `商品` WHERE `価格` > (SELECT AVG(`価格`) FROM `商品`)"),
+        ("平均以上の商品の名前", "SELECT `名前` FROM `商品` WHERE `価格` >= (SELECT AVG(`価格`) FROM `商品`)"),
+        ("りんごかみかんの値段", "SELECT `価格` FROM `商品` WHERE `名前` IN ('りんご', 'みかん')"),
+        ("りんごとバナナと牛乳の値段", "SELECT `価格` FROM `商品` WHERE `名前` IN ('りんご', 'バナナ', '牛乳')"),
+        ("分類の種類", "SELECT DISTINCT `分類` FROM `商品`"),
+        ("分類は何種類？", "SELECT COUNT(DISTINCT `分類`) AS `種類_分類` FROM `商品`"),
+        ("最新の3件", "SELECT * FROM `商品` WHERE `入荷日` IS NOT NULL ORDER BY `入荷日` DESC LIMIT 3"),
+        ("一番古い商品", "SELECT * FROM `商品` WHERE `入荷日` IS NOT NULL ORDER BY `入荷日` LIMIT 1"),
+        ("入荷日が新しい順に5件の名前", "SELECT `名前` FROM `商品` ORDER BY `入荷日` DESC LIMIT 5"),
+        ("2番目に新しい商品", "SELECT * FROM `商品` WHERE `入荷日` IS NOT NULL ORDER BY `入荷日` DESC LIMIT 1 OFFSET 1"),
+    ] {
+        assert_eq!(sql(&mut db, text), want, "{text}");
+    }
+    assert_eq!(col(&mut db, "値段が3番目に高い商品"), ["7"]);
+    assert_eq!(col(&mut db, "一番古い商品"), ["1"]);
+    assert_eq!(col(&mut db, "分類は何種類？"), ["3"]);
 }
