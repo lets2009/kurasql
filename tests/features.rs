@@ -325,3 +325,39 @@ fn load_data_from_file() {
     assert!(db.execute(&sql2).is_err());
     let _ = std::fs::remove_file(&csv);
 }
+
+#[test]
+fn optimize_table_shrinks_the_file() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(100), INDEX (name)); CREATE TABLE u (id INT PRIMARY KEY)").unwrap();
+    db.execute("BEGIN").unwrap();
+    for k in 0..40 {
+        let vals: Vec<String> = (0..500).map(|i| format!("({}, '{}')", k * 500 + i, "x".repeat(60))).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    }
+    db.execute("COMMIT; INSERT INTO u VALUES (1)").unwrap();
+    db.execute("UPDATE t SET name = 'keep' WHERE id % 100 = 0").unwrap();
+    let before = std::fs::metadata(&f.0).unwrap().len();
+    db.execute("DELETE FROM t WHERE id % 100 <> 0").unwrap();
+    // 履歴を残したままなら、詰めても版は全部残る
+    match db.execute("OPTIMIZE TABLE t").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert_eq!(rows[0][3], text("OK")),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t ALL VERSIONS"), int(20200));
+    // 履歴を消してから詰めると、ファイルが小さくなる
+    db.execute("PURGE HISTORY FROM t; VACUUM").unwrap();
+    let after = std::fs::metadata(&f.0).unwrap().len();
+    eprintln!("ファイル：{before} → {after} バイト");
+    assert!(after * 5 < before, "{before} → {after}");
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE name = 'keep'"), int(200));
+    assert_eq!(one(&mut db, "SELECT name FROM t WHERE id = 1500"), text("keep"));
+    // 開き直しても同じ。その後も書ける
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("INSERT INTO t VALUES (99999, 'new'); INSERT INTO u VALUES (2)").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(201));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM u"), int(2));
+    assert!(matches!(db.execute("ANALYZE TABLE t, u; CHECK TABLE t").unwrap().pop().unwrap(), Output::Rows { .. }));
+}

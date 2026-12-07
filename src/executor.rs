@@ -754,6 +754,7 @@ impl Database {
             Statement::Use(db) => self.use_database(&db),
             Statement::ShowDatabases => Ok(self.show_databases()),
             Statement::LoadData(ld) => self.load_data(*ld),
+            Statement::Maintain { op, tables } => self.maintain(&op, tables),
             // execute_statement で答える
             Statement::ShowWarnings => exec_err("SHOW WARNINGS はここでは使えません"),
             Statement::ShowVariables => Ok(self.show_variables()),

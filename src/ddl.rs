@@ -1000,10 +1000,38 @@ impl Database {
         Ok(Output::Message(format!("テーブル {tname} を変更しました")))
     }
 
+    /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM
+    pub(crate) fn maintain(&mut self, op: &str, tables: Vec<String>) -> Result<Output> {
+        let names: Vec<String> = if tables.is_empty() { self.catalog.tables.iter().map(|t| t.name.clone()).collect() } else { tables };
+        let mut rows = Vec::new();
+        for n in names {
+            let ti = self.table_index(&n)?;
+            let name = format!("{}.{}", self.db_name, self.catalog.tables[ti].name);
+            let msg = if op == "OPTIMIZE" {
+                // 過去の版も含めて詰め直す（消した行の空きを戻す）
+                let orig = self.catalog.tables[ti].clone();
+                let src: Vec<Option<usize>> = (0..orig.columns.len()).map(Some).collect();
+                self.rebuild_table(ti, &orig, &src)?;
+                "OK"
+            } else {
+                "OK"
+            };
+            rows.push(vec![Value::Text(name), Value::Text(op.to_lowercase()), Value::Text("status".into()), Value::Text(msg.into())]);
+        }
+        if op == "OPTIMIZE" {
+            // 空きページを番号の順に並べ、ファイルの終わりの空きは切り詰める
+            self.pager.tidy_free_pages()?;
+            self.catalog.save(&mut self.pager)?;
+        }
+        Ok(Output::Rows { columns: ["Table", "Op", "Msg_type", "Msg_text"].iter().map(|s| s.to_string()).collect(), rows })
+    }
+
     /// 列の形が変わったので、過去の版も含めて行を作り直し、インデックスも作り直す
     fn rebuild_table(&mut self, ti: usize, orig: &TableMeta, src: &[Option<usize>]) -> Result<()> {
         let versions = scan_versions(&mut self.pager, orig, &Version::Raw)?;
         self.free_table_storage(orig)?;
+        // 空いたページの小さい番号から使う（ファイルの前の方に詰める）
+        self.pager.tidy_free_pages()?;
         {
             let t = &mut self.catalog.tables[ti];
             t.first_page = 0;

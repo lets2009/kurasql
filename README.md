@@ -74,6 +74,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
 | 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
+| 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ） |
 | hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -150,7 +151,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 ## 今の制限
 
 - 履歴を見る検索（`AS OF`・`ALL VERSIONS`）はいつも全件を読む
-- 履歴の分だけファイルが大きくなる（`PURGE HISTORY` で減らす）。空いたページの一部はすぐには使い回さない
+- 履歴の分だけファイルが大きくなる（`PURGE HISTORY` で減らす）。消した行の空きは `OPTIMIZE TABLE`・`VACUUM` で詰めるまで使い回さない（詰めるとファイルの終わりも切り詰める）
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
 - `LOAD DATA` は UTF-8 のファイルだけ。空の欄は、文字以外の列では NULL にする（MySQL は 0 にして警告）。`LOCAL` でないときはサーバーの上のファイルを読むので `FILE` 権限が要る
@@ -164,7 +165,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
+| 次 | 履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）
 

@@ -38,6 +38,8 @@ pub enum Statement {
     LoadData(Box<LoadData>),
     /// 直前の文の警告
     ShowWarnings,
+    /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
+    Maintain { op: String, tables: Vec<String> },
     ShowVariables,
     /// SHOW ... LIKE 'x' / WHERE 式
     ShowFiltered(Box<Statement>, ShowFilter),
@@ -440,6 +442,7 @@ impl Statement {
             | Statement::ShowIndex(_)
             | Statement::Describe(_) => true,
             Statement::ShowFiltered(inner, _) | Statement::Explain(inner) => inner.is_read_only(),
+            Statement::Maintain { op, .. } => op != "OPTIMIZE",
             _ => false,
         }
     }

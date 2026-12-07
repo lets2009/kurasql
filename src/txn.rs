@@ -85,6 +85,9 @@ pub(crate) struct TxnTable {
 /// 表の形を変える文か（ひとり占めが要る）
 pub(crate) fn is_ddl(st: &crate::ast::Statement) -> bool {
     use crate::ast::Statement as S;
+    if let S::Maintain { op, .. } = st {
+        return op == "OPTIMIZE";
+    }
     matches!(
         st,
         S::CreateTable(_)

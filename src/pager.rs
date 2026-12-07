@@ -288,6 +288,39 @@ impl Pager {
         }
     }
 
+    /// 空きページのつながりを番号の小さい順に並べ直す。ファイルの終わりの空きページは数から外す
+    /// （確定のときにファイルを切り詰める）
+    pub fn tidy_free_pages(&mut self) -> Result<()> {
+        let mut ids = Vec::new();
+        let mut p = self.h.free_head;
+        while p != 0 {
+            ids.push(p);
+            p = get_u32(self.page(p)?, 0);
+            if ids.len() > self.h.page_count as usize {
+                return Err(DbError::Corrupt("空きページのつながりが循環しています".into()));
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        while ids.last().is_some_and(|&l| l + 1 == self.h.page_count) {
+            let l = ids.pop().unwrap();
+            self.note(l);
+            self.cache.remove(&l);
+            self.dirty.remove(&l);
+            self.h.page_count -= 1;
+        }
+        for i in 0..ids.len() {
+            let next = ids.get(i + 1).copied().unwrap_or(0);
+            put_u32(self.page_mut(ids[i])?, 0, next);
+        }
+        self.h.free_head = ids.first().copied().unwrap_or(0);
+        self.header_dirty = true;
+        Ok(())
+    }
+
     /// ひとり占めの始まり：ここからのページの変更を控える
     pub fn begin_capture(&mut self) {
         self.capture = Some(Undo { pages: HashMap::new(), header: self.h, header_dirty: self.header_dirty });
@@ -495,6 +528,11 @@ impl Pager {
                 self.file.write_all_at(&self.cache[id][..], *id as u64 * PAGE_SIZE as u64)?;
             }
             self.file.write_all_at(&hdr[..], 0)?;
+            // ページ数が減った（OPTIMIZE で終わりが空いた）ら、ファイルを切り詰める
+            let want = self.h.page_count as u64 * PAGE_SIZE as u64;
+            if self.file.metadata()?.len() > want {
+                self.file.set_len(want)?;
+            }
             self.file.sync_all()?;
         }
         // 本体に届いたので WAL は要らない（ここで落ちても、やり直しは同じ結果になる）

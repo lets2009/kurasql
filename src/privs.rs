@@ -194,6 +194,8 @@ impl Database {
             Statement::ShowCreateView(n) => vec![need("SHOW VIEW", n)],
             Statement::Describe(t) | Statement::ShowColumns(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
+            Statement::Maintain { op, tables } if tables.is_empty() => vec![global(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" })],
+            Statement::Maintain { op, tables } => tables.iter().map(|t| need(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" }, t)).collect(),
             Statement::LoadData(ld) => {
                 let mut v = vec![need("INSERT", &ld.table)];
                 if ld.replace {

@@ -396,6 +396,28 @@ impl Parser {
         if self.eat_kw("LOAD") {
             return self.load_data();
         }
+        if self.eat_kw("VACUUM") {
+            return Ok(Statement::Maintain { op: "OPTIMIZE".into(), tables: Vec::new() });
+        }
+        if (self.is_kw("OPTIMIZE") || self.is_kw("ANALYZE") || self.is_kw("CHECK") || self.is_kw("REPAIR"))
+            && (self.is_kw_at(1, "TABLE") || self.is_kw_at(1, "LOCAL") || self.is_kw_at(1, "NO_WRITE_TO_BINLOG"))
+        {
+            let Token::Ident(op) = self.advance() else { unreachable!() };
+            let _ = self.eat_kw("LOCAL") || self.eat_kw("NO_WRITE_TO_BINLOG");
+            self.expect_kw("TABLE")?;
+            let mut tables = Vec::new();
+            loop {
+                tables.push(self.table_name()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            // CHECK TABLE の FOR UPGRADE・QUICK などは受け取って捨てる
+            while !matches!(self.peek(), Token::Semi | Token::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Maintain { op: op.to_ascii_uppercase(), tables });
+        }
         if self.eat_kw("TRUNCATE") {
             self.eat_kw("TABLE");
             return Ok(Statement::Truncate(self.table_name()?));
