@@ -420,6 +420,8 @@ pub struct Select {
     pub offset: u64,
     /// FOR UPDATE・FOR SHARE・LOCK IN SHARE MODE（書き込みと同じ順番待ちで実行する）
     pub locking: bool,
+    /// FOR SHARE・LOCK IN SHARE MODE（ほかの共有ロックとは並べる）
+    pub share: bool,
 }
 
 impl Statement {

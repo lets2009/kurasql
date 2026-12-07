@@ -110,6 +110,8 @@ pub struct Database {
     txns: txn::TxnTable,
     /// SELECT ... FOR UPDATE などで押さえた行（表の名前（小文字）, 行の位置）→ トランザクションの番号
     locks: std::collections::HashMap<(String, heap::RowId), i64>,
+    /// FOR SHARE・外部キーの親の行の共有ロック（複数のトランザクションが同時に持てる）
+    share_locks: std::collections::HashMap<(String, heap::RowId), std::collections::HashSet<i64>>,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
@@ -140,6 +142,7 @@ impl Database {
             catalog,
             txns: txn::TxnTable::default(),
             locks: std::collections::HashMap::new(),
+            share_locks: std::collections::HashMap::new(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -164,6 +167,7 @@ impl Database {
             catalog,
             txns: txn::TxnTable::default(),
             locks: std::collections::HashMap::new(),
+            share_locks: std::collections::HashMap::new(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,

@@ -119,6 +119,10 @@ impl Database {
         if me != 0 {
             self.txns.active.remove(&me);
             self.locks.retain(|_, o| *o != me);
+            self.share_locks.retain(|_, s| {
+                s.remove(&me);
+                !s.is_empty()
+            });
             if self.txns.exclusive == Some(me) {
                 self.txns.exclusive = None;
                 self.pager.end_capture();

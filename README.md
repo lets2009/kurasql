@@ -97,7 +97,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - ビューは作るときに一度実行して誤りを確かめる。`WITH LOCAL CHECK OPTION` も `CASCADED` として扱う
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
 - トランザクションの見え方は READ COMMITTED（文ごとに、確定済みの内容と自分の変更が見える）。MySQL の既定の REPEATABLE READ とは違い、同じトランザクションの中でも、ほかの確定がすぐ見える
-- ロックは行（版）ごとだけで、範囲のロック（ギャップロック）は無い。`SELECT ... FOR SHARE` も `FOR UPDATE` と同じく行を押さえる
+- ロックは行（版）ごとだけで、範囲のロック（ギャップロック）は無い。`FOR SHARE`・`LOCK IN SHARE MODE` と、外部キーの子を入れたときの親の行は共有ロック（共有どうしは並び、書き換えは待つ）
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）

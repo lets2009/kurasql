@@ -191,3 +191,28 @@ fn unfinished_transactions_are_cleaned_on_open() {
     // A の入れかけた値は使える
     db.execute("INSERT INTO t VALUES (2, 2); UPDATE t SET v = 12 WHERE id = 1").unwrap();
 }
+
+#[test]
+fn foreign_key_parents_are_share_locked() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p(id)); INSERT INTO p VALUES (1), (2)").unwrap();
+    // A が親 1 を参照する子を入れかけている間は、B は親 1 を消せない（親のいない子を作らない）
+    t.a("BEGIN; INSERT INTO c VALUES (10, 1)").unwrap();
+    assert!(waits(t.b("DELETE FROM p WHERE id = 1")));
+    // 同じ親の子を入れるのは並べる（共有ロック）
+    t.b("BEGIN; INSERT INTO c VALUES (11, 1)").unwrap();
+    // 別の親は消せる
+    t.b("DELETE FROM p WHERE id = 2").unwrap();
+    t.a("COMMIT").unwrap();
+    t.b("COMMIT").unwrap();
+    assert!(t.b("DELETE FROM p WHERE id = 1").is_err());
+    // FOR SHARE どうしは並べ、書き込みは待つ
+    t.a("BEGIN; SELECT * FROM p WHERE id = 1 FOR SHARE").unwrap();
+    t.b("BEGIN; SELECT * FROM p WHERE id = 1 LOCK IN SHARE MODE").unwrap();
+    assert!(waits(t.b("UPDATE p SET id = 5 WHERE id = 1")));
+    assert!(waits(t.a("SELECT * FROM p WHERE id = 1 FOR UPDATE")));
+    t.a("ROLLBACK").unwrap();
+    t.b("ROLLBACK").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM c"), ["2"]);
+}

@@ -1024,7 +1024,11 @@ impl Database {
                         }
                         // FOR UPDATE・FOR SHARE：条件に合う行を押さえる（ほかのトランザクションが使っていれば待つ）
                         if s.locking && cond.as_ref().is_none_or(|c| eval(c, &Ctx::row(&src.scope, &v, None)).is_ok_and(|x| is_true(&x))) {
-                            self.lock_row(ti, rid)?;
+                            if s.share {
+                                self.share_row(ti, rid)?;
+                            } else {
+                                self.lock_row(ti, rid)?;
+                            }
                         }
                         out.push(v);
                     }

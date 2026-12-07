@@ -1568,6 +1568,7 @@ impl Parser {
         }
         // FOR UPDATE・FOR SHARE・LOCK IN SHARE MODE
         if self.is_kw("FOR") && (self.is_kw_at(1, "UPDATE") || self.is_kw_at(1, "SHARE")) {
+            first.share = self.is_kw_at(1, "SHARE");
             self.advance();
             self.advance();
             if self.eat_kw("OF") {
@@ -1583,6 +1584,7 @@ impl Parser {
             self.expect_kw("SHARE")?;
             self.expect_kw("MODE")?;
             first.locking = true;
+            first.share = true;
         }
         first.with = with;
         first.recursive = recursive;
@@ -1702,6 +1704,7 @@ impl Parser {
             limit: None,
             offset: 0,
             locking: false,
+            share: false,
         })
     }
 

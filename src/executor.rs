@@ -636,6 +636,32 @@ impl Database {
         {
             return Err(DbError::LockWait(o));
         }
+        if let Some(s) = self.share_locks.get(&key)
+            && let Some(&o) = s.iter().find(|&&o| o != me)
+        {
+            return Err(DbError::LockWait(o));
+        }
+        Ok(())
+    }
+
+    /// 共有ロック（FOR SHARE・外部キーの親）：ほかの共有ロックとは並べるが、書き換え中・FOR UPDATE なら待つ
+    pub(crate) fn share_row(&mut self, ti: usize, rid: RowId) -> Result<()> {
+        let me = self.session.txn.id;
+        if let Some((_, until)) = version_times(&mut self.pager, rid)?
+            && until < 0
+            && -until != me
+        {
+            return Err(DbError::LockWait(-until));
+        }
+        let key = (self.catalog.tables[ti].name.to_lowercase(), rid);
+        if let Some(&o) = self.locks.get(&key)
+            && o != me
+        {
+            return Err(DbError::LockWait(o));
+        }
+        if me != 0 {
+            self.share_locks.entry(key).or_default().insert(me);
+        }
         Ok(())
     }
 
@@ -825,6 +851,7 @@ impl Database {
             limit: None,
             offset: 0,
             locking: false,
+            share: false,
         };
         self.rowid_mode = true;
         let r = self.query(sel);
@@ -1251,7 +1278,12 @@ impl Database {
                 continue;
             }
             let (pti, pcols) = self.fk_parent(fk)?;
-            if self.find_current_eq(pti, &pcols, &key)?.is_empty() {
+            let parents = self.find_current_eq(pti, &pcols, &key)?;
+            // 親の行を共有ロックで押さえる（確定するまで、ほかのトランザクションに消させない）
+            if let Some(p) = parents.first() {
+                self.share_row(pti, p.rid)?;
+            }
+            if parents.is_empty() {
                 let shown: Vec<String> = key.iter().map(|v| v.to_sql()).collect();
                 return exec_err(format!(
                     "外部キー {}：{} に {} がありません",
