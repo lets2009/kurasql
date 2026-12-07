@@ -361,3 +361,54 @@ fn optimize_table_shrinks_the_file() {
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM u"), int(2));
     assert!(matches!(db.execute("ANALYZE TABLE t, u; CHECK TABLE t").unwrap().pop().unwrap(), Output::Rows { .. }));
 }
+
+#[test]
+fn history_lookups_use_the_primary_key() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, price INT)").unwrap();
+    let vals: Vec<String> = (0..2000).map(|i| format!("({i}, 100)")).collect();
+    db.execute(&format!("INSERT INTO p VALUES {}", vals.join(","))).unwrap();
+    let mut marks = Vec::new();
+    for k in 1..=5 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        marks.push(match one(&mut db, "SELECT NOW(6)") {
+            Value::DateTime(_) => one(&mut db, "SELECT CAST(NOW(6) AS CHAR)").to_string(),
+            v => v.to_string(),
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db.execute(&format!("UPDATE p SET price = {} WHERE id % 7 = {}", 100 + k, k % 7)).unwrap();
+    }
+    db.execute("DELETE FROM p WHERE id = 5; UPDATE p SET id = 99999 WHERE id = 12").unwrap();
+    let col = |db: &mut Database, sql: &str| -> Vec<String> {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows.iter().map(|r| r.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect(),
+            o => panic!("{o:?}"),
+        }
+    };
+    // 主キーで引いた結果は、全件を読んだ結果（id + 0 で主キーを使わせない）と同じ
+    for (q, tail) in [
+        ("SELECT id, price FROM p ALL VERSIONS WHERE {C} ORDER BY id, _since", ""),
+        ("SELECT id, price FROM p AS OF '{M}' WHERE {C} ORDER BY id", ""),
+    ] {
+        let _ = tail;
+        for m in &marks {
+            for c in ["id = 1", "id = 5", "id = 12", "id BETWEEN 3 AND 40", "id >= 1990"] {
+                let fast = col(&mut db, &q.replace("{M}", m).replace("{C}", c));
+                let slow = col(&mut db, &q.replace("{M}", m).replace("{C}", &c.replace("id", "id + 0")));
+                assert_eq!(fast, slow, "{q} {c} {m}");
+            }
+        }
+    }
+    // 中身も確かめる（1 回目の更新で id = 1 は 101 になった）
+    assert_eq!(col(&mut db, &format!("SELECT id, price FROM p AS OF '{}' WHERE id = 1", marks[0])), ["1|100"]);
+    assert_eq!(col(&mut db, &format!("SELECT id, price FROM p AS OF '{}' WHERE id = 1", marks[1])), ["1|101"]);
+    assert_eq!(col(&mut db, &format!("SELECT id FROM p AS OF '{}' WHERE id = 12", marks[4])), ["12"]);
+    assert!(col(&mut db, "SELECT id FROM p WHERE id = 12").is_empty());
+    let plan = col(&mut db, &format!("EXPLAIN SELECT * FROM p AS OF '{}' WHERE id = 1", marks[0])).join(" / ");
+    assert!(plan.contains("履歴のインデックス"), "{plan}");
+    // 履歴を消すと、履歴のインデックスからも消える。詰め直しても使える
+    db.execute("PURGE HISTORY FROM p; OPTIMIZE TABLE p").unwrap();
+    assert_eq!(col(&mut db, "SELECT price FROM p ALL VERSIONS WHERE id = 1"), ["101"]);
+    assert_eq!(col(&mut db, "SELECT price FROM p ALL VERSIONS WHERE id = 3"), ["103"]);
+}

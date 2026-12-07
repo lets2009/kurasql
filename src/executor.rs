@@ -129,7 +129,7 @@ pub(crate) enum Version {
 }
 
 impl Version {
-    fn sees(&self, r: &VRow) -> bool {
+    pub(crate) fn sees(&self, r: &VRow) -> bool {
         match self {
             Version::Current => visible_now(r.since, r.until),
             // 履歴は確定した版だけ（確定していない終わりは、まだ今の行）
@@ -548,14 +548,52 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
     let Plan::Index { ix, eq, lo, hi } = p else {
         return scan_versions(pager, t, &Version::Current);
     };
-    let ix = &t.indexes[*ix];
+    let ixm = &t.indexes[*ix];
+    let rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)?;
+    let mut out = Vec::with_capacity(rids.len());
+    for rid in rids {
+        let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
+        let r = decode_version(rid, &bytes, t.columns.len())?;
+        if visible_now(r.since, r.until) {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// 主キーの条件で、今の版と終わった版の両方から探す（履歴・REPEATABLE READ の古い時点用）。
+/// 主キーの計画でないか、履歴のインデックスが無ければ None
+pub(crate) fn fetch_versions(pager: &mut Pager, t: &TableMeta, p: &Plan, ver: &Version) -> Result<Option<Vec<VRow>>> {
+    let Plan::Index { ix, eq, lo, hi } = p else { return Ok(None) };
+    let ixm = &t.indexes[*ix];
+    if ixm.name != PRIMARY || t.hist_root == 0 {
+        return Ok(None);
+    }
+    let mut rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)?;
+    rids.extend(index_rids(pager, t, &ixm.columns, t.hist_root, eq, lo, hi)?);
+    rids.sort_by_key(|r| (r.page, r.slot));
+    rids.dedup();
+    let mut out = Vec::with_capacity(rids.len());
+    for rid in rids {
+        if let Some(bytes) = heap::get(pager, rid)? {
+            let r = decode_version(rid, &bytes, t.columns.len())?;
+            if ver.sees(&r) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// インデックス（根 root、列 cols）を eq で一致・次の列を lo〜hi で絞って、行の位置を集める
+fn index_rids(pager: &mut Pager, t: &TableMeta, cols: &[usize], root: crate::pager::PageId, eq: &[Value], lo: &Bound, hi: &Bound) -> Result<Vec<RowId>> {
     let mut prefix = Vec::new();
     for v in eq {
         btree::encode_value(v, &mut prefix);
     }
     let mut rids = Vec::new();
     if lo.is_none() && hi.is_none() {
-        btree::scan_from(pager, ix.root, &prefix, |k| {
+        btree::scan_from(pager, root, &prefix, |k| {
             if !k.starts_with(&prefix) {
                 return false;
             }
@@ -563,7 +601,7 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
             true
         })?;
     } else {
-        let tag = btree::type_tag(t.columns[ix.columns[eq.len()]].ty);
+        let tag = btree::type_tag(t.columns[cols[eq.len()]].ty);
         let with = |v: &Value| {
             let mut b = prefix.clone();
             btree::encode_value(v, &mut b);
@@ -577,7 +615,7 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
             b
         });
         let pl = prefix.len();
-        btree::scan_from(pager, ix.root, &start, |k| {
+        btree::scan_from(pager, root, &start, |k| {
             if !k.starts_with(&prefix) || k.get(pl) != Some(&tag) {
                 return false;
             }
@@ -600,15 +638,7 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
             true
         })?;
     }
-    let mut out = Vec::with_capacity(rids.len());
-    for rid in rids {
-        let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
-        let r = decode_version(rid, &bytes, t.columns.len())?;
-        if visible_now(r.since, r.until) {
-            out.push(r);
-        }
-    }
-    Ok(out)
+    Ok(rids)
 }
 
 fn keys_equal(a: &[Value], b: &[Value]) -> bool {
@@ -1638,13 +1668,16 @@ impl Database {
             Some(e) => history_time(&eval(&e, &Ctx::none())?)?,
         };
         let t = &self.catalog.tables[ti];
-        let old: Vec<RowId> = scan_versions(&mut self.pager, t, &Version::All)?
+        let old: Vec<VRow> = scan_versions(&mut self.pager, t, &Version::All)?
             .into_iter()
             .filter(|r| r.until >= 0 && r.until != CURRENT && r.until <= limit)
-            .map(|r| r.rid)
             .collect();
-        for rid in &old {
-            heap::delete(&mut self.pager, *rid)?;
+        let hist = t.primary().filter(|_| t.hist_root != 0).map(|p| (t.hist_root, p.columns.clone()));
+        for r in &old {
+            if let Some((root, cols)) = &hist {
+                btree::remove(&mut self.pager, *root, &index_key(&r.vals, cols, r.rid))?;
+            }
+            heap::delete(&mut self.pager, r.rid)?;
         }
         Ok(Output::Affected(old.len()))
     }

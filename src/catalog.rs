@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v8";
+const VERSION: &str = "hakodb-catalog-v9";
+/// 履歴のインデックスが無い形式
+const VERSION_V8: &str = "hakodb-catalog-v8";
 /// FULLTEXT インデックスが無い形式
 const VERSION_V7: &str = "hakodb-catalog-v7";
 /// 1 つ前の形式（生成列が無い）。読めるようにしておく
@@ -138,6 +140,8 @@ pub struct TableMeta {
     pub fks: Vec<ForeignKey>,
     pub comment: String,
     pub fulltext: Vec<FtIndex>,
+    /// 履歴のインデックス（主キー → 終わった版）の根。0 = 無い
+    pub hist_root: PageId,
 }
 
 impl TableMeta {
@@ -335,6 +339,7 @@ impl Catalog {
                 w.u32(f.root);
                 w.i64(f.docs);
             }
+            w.u32(t.hist_root);
         }
         w.u32(self.views.len() as u32);
         for v in &self.views {
@@ -368,7 +373,8 @@ impl Catalog {
         let v = r.str()?;
         let v6 = v == VERSION_V6;
         let v7 = v == VERSION_V7;
-        if v != VERSION && !v6 && !v7 {
+        let v8 = v == VERSION_V8;
+        if v != VERSION && !v6 && !v7 && !v8 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -481,6 +487,7 @@ impl Catalog {
                     fulltext.push(FtIndex { name, columns, root, docs });
                 }
             }
+            let hist_root = if !v6 && !v7 && !v8 { r.u32()? } else { 0 };
             tables.push(TableMeta {
                 name,
                 columns,
@@ -492,6 +499,7 @@ impl Catalog {
                 fks,
                 comment,
                 fulltext,
+                hist_root,
             });
         }
         let nv = r.u32()?;

@@ -1007,14 +1007,37 @@ impl Database {
                     let t = &self.catalog.tables[ti];
                     let vrows = match ver {
                         Version::Current if ft_rows.is_some() => ft_rows.unwrap(),
+                        Version::Current if stale => {
+                            // 見る時点より後に変わった表：主キーで引けるなら、今の版と終わった版の両方から探す
+                            let p = plan(t, cond.as_ref());
+                            match crate::executor::fetch_versions(&mut self.pager, t, &p, ver)? {
+                                Some(r) => {
+                                    notes.push(format!("{}（履歴のインデックスも見る）", describe_plan(t, &p)));
+                                    r
+                                }
+                                None => {
+                                    notes.push(format!("テーブル {} を全件読む（見る時点より後に変わったため）", t.name));
+                                    scan_versions(&mut self.pager, t, ver)?
+                                }
+                            }
+                        }
                         Version::Current => {
-                            let p = if stale { crate::executor::Plan::Full } else { plan(t, cond.as_ref()) };
+                            let p = plan(t, cond.as_ref());
                             notes.push(describe_plan(t, &p));
                             fetch(&mut self.pager, t, &p)?
                         }
                         v => {
-                            notes.push(format!("テーブル {} を履歴も含めて全件読む", t.name));
-                            scan_versions(&mut self.pager, t, v)?
+                            let p = plan(t, cond.as_ref());
+                            match crate::executor::fetch_versions(&mut self.pager, t, &p, v)? {
+                                Some(r) => {
+                                    notes.push(format!("{}（履歴のインデックスも見る）", describe_plan(t, &p)));
+                                    r
+                                }
+                                None => {
+                                    notes.push(format!("テーブル {} を履歴も含めて全件読む", t.name));
+                                    scan_versions(&mut self.pager, t, v)?
+                                }
+                            }
                         }
                     };
                     // REPEATABLE READ：自分が書いた行は、見る時点の古い版を見せない（自分の版だけ）

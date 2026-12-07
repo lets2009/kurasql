@@ -180,8 +180,18 @@ impl Database {
             return Ok(());
         }
         if mine_out {
-            // 終わらせた版のインデックスは、ここで消す
+            // 終わらせた版のインデックスは、ここで消す。履歴のインデックスへ移す
             unindex_version(&mut self.pager, &self.catalog.tables[ti], &r.vals, rid)?;
+            let t = &self.catalog.tables[ti];
+            if !mine_in
+                && t.hist_root != 0
+                && let Some(pk) = t.primary()
+            {
+                let key = crate::executor::index_key(&r.vals, &pk.columns, rid);
+                let mut root = t.hist_root;
+                crate::btree::insert(&mut self.pager, &mut root, key)?;
+                self.catalog.tables[ti].hist_root = root;
+            }
         }
         if mine_in && mine_out {
             // 同じトランザクションで入れて終わらせた版は、だれにも見えないので消す

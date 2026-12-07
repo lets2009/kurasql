@@ -384,7 +384,7 @@ impl Database {
         let pending: Vec<usize> = (0..self.catalog.tables[ti].indexes.len()).filter(|&i| self.catalog.tables[ti].indexes[i].root == 0).collect();
         let ft_pending: Vec<usize> = (0..self.catalog.tables[ti].fulltext.len()).filter(|&i| self.catalog.tables[ti].fulltext[i].root == 0).collect();
         if pending.is_empty() && ft_pending.is_empty() {
-            return Ok(());
+            return self.ensure_history_index(ti);
         }
         let rows = scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Current)?;
         for i in pending {
@@ -402,7 +402,7 @@ impl Database {
                 crate::fulltext::add(&mut self.pager, &mut self.catalog.tables[ti], k, &r.vals, r.rid)?;
             }
         }
-        Ok(())
+        self.ensure_history_index(ti)
     }
 
     /// AUTO_INCREMENT の列がキーになっているか、今の行が CHECK・外部キーに合うか
@@ -494,6 +494,7 @@ impl Database {
             fks: Vec::new(),
             comment: ct.comment.unwrap_or_default(),
             fulltext: Vec::new(),
+            hist_root: 0,
         };
         constraints.sort_by_key(constraint_order);
         for c in constraints {
@@ -525,7 +526,34 @@ impl Database {
                 btree::free_all(&mut self.pager, f.root)?;
             }
         }
+        if t.hist_root != 0 {
+            btree::free_all(&mut self.pager, t.hist_root)?;
+        }
         Ok(())
+    }
+
+    /// 履歴のインデックス（主キー → 終わった版）を、主キーがあれば作る・無ければ消す
+    pub(crate) fn ensure_history_index(&mut self, ti: usize) -> Result<()> {
+        let t = &self.catalog.tables[ti];
+        let pk = t.primary().map(|p| p.columns.clone());
+        match (pk, t.hist_root) {
+            (None, 0) | (Some(_), 1..) => Ok(()),
+            (None, root) => {
+                btree::free_all(&mut self.pager, root)?;
+                self.catalog.tables[ti].hist_root = 0;
+                Ok(())
+            }
+            (Some(cols), 0) => {
+                let mut root = btree::create(&mut self.pager)?;
+                for r in scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Raw)? {
+                    if r.since >= 0 && r.until >= 0 && r.until != CURRENT {
+                        btree::insert(&mut self.pager, &mut root, crate::executor::index_key(&r.vals, &cols, r.rid))?;
+                    }
+                }
+                self.catalog.tables[ti].hist_root = root;
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn drop_tables(&mut self, names: Vec<String>, if_exists: bool) -> Result<Output> {
@@ -589,6 +617,7 @@ impl Database {
         for f in &mut t.fulltext {
             f.root = 0;
         }
+        t.hist_root = 0;
         self.fill_new_indexes(ti)?;
         self.catalog.save(&mut self.pager)?;
         Ok(Output::Message(format!("テーブル {tname} を空にしました（履歴も消えます）")))
@@ -972,6 +1001,13 @@ impl Database {
                 }
             }
         }
+        // 主キーが変わったら、履歴のインデックスも作り直す
+        let pk_of = |t: &TableMeta| t.primary().map(|p| t.col_names(&p.columns));
+        if !rebuild && pk_of(&orig) != pk_of(&self.catalog.tables[ti]) && self.catalog.tables[ti].hist_root != 0 {
+            let r = self.catalog.tables[ti].hist_root;
+            btree::free_all(&mut self.pager, r)?;
+            self.catalog.tables[ti].hist_root = 0;
+        }
         if rebuild {
             self.rebuild_table(ti, &orig, &src)?;
         } else {
@@ -1030,6 +1066,7 @@ impl Database {
     fn rebuild_table(&mut self, ti: usize, orig: &TableMeta, src: &[Option<usize>]) -> Result<()> {
         let versions = scan_versions(&mut self.pager, orig, &Version::Raw)?;
         self.free_table_storage(orig)?;
+        self.catalog.tables[ti].hist_root = 0;
         // 空いたページの小さい番号から使う（ファイルの前の方に詰める）
         self.pager.tidy_free_pages()?;
         {
@@ -1093,7 +1130,7 @@ impl Database {
                 }
             }
         }
-        Ok(())
+        self.ensure_history_index(ti)
     }
 
     // ---------- 表の情報 ----------
