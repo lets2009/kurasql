@@ -35,11 +35,14 @@ pub(crate) struct ChangeLog {
     pub events: VecDeque<ChangeEvent>,
 }
 
+/// 主キーのキー → (主キーの値, 入れた, 終わらせた)
+type KeyMarks = BTreeMap<Vec<u8>, (Value, bool, bool)>;
+
 /// 確定の途中で、表ごとに集める（主キーの値 → 入れたか・終わらせたか）
 #[derive(Default)]
 pub(crate) struct Collect {
-    /// 表の名前 → (主キーがあるか, 主キー → (入れた, 終わらせた), 主キーが無いときの (入れた数, 終わらせた数))
-    pub tables: BTreeMap<String, (bool, BTreeMap<Vec<u8>, (Value, bool, bool)>, (i64, i64))>,
+    /// 表の名前 → (主キーがあるか, 主キーごとの印, 主キーが無いときの (入れた数, 終わらせた数))
+    pub tables: BTreeMap<String, (bool, KeyMarks, (i64, i64))>,
 }
 
 impl Collect {
