@@ -235,7 +235,8 @@ impl Database {
                 if t.fks.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
                     return exec_err(format!("外部キー {name} は既にあります"));
                 }
-                let parent: TableMeta = if refs.table.eq_ignore_ascii_case(&t.name) {
+                let ref_name = self.norm_table(&refs.table)?;
+                let parent: TableMeta = if ref_name.eq_ignore_ascii_case(&t.name) {
                     t.clone()
                 } else {
                     self.catalog.tables[self.table_index(&refs.table)?].clone()
@@ -342,7 +343,7 @@ impl Database {
     }
 
     pub(crate) fn create_table(&mut self, ct: CreateTable) -> Result<Output> {
-        let name = ct.name.clone();
+        let name = self.norm_table(&ct.name)?;
         if self.catalog.find(&name).is_some() {
             if ct.if_not_exists {
                 return Ok(Output::Message(format!("テーブル {name} は既にあります（作りませんでした）")));
@@ -438,7 +439,7 @@ impl Database {
                 None => return exec_err(format!("テーブル {n} がありません")),
             }
         }
-        if self.fk_checks {
+        if self.session.fk_checks {
             for &i in &idx {
                 let name = self.catalog.tables[i].name.clone();
                 for (cti, fk) in self.referencing(&name) {
@@ -470,7 +471,7 @@ impl Database {
     pub(crate) fn truncate(&mut self, name: &str) -> Result<Output> {
         let ti = self.table_index(name)?;
         let tname = self.catalog.tables[ti].name.clone();
-        if self.fk_checks
+        if self.session.fk_checks
             && let Some((cti, fk)) = self.referencing(&tname).into_iter().find(|(c, _)| *c != ti)
         {
             return exec_err(format!(
@@ -495,6 +496,7 @@ impl Database {
     pub(crate) fn rename_tables(&mut self, pairs: Vec<(String, String)>) -> Result<Output> {
         for (a, b) in &pairs {
             let ti = self.table_index(a)?;
+            let b = &self.norm_table(b)?;
             if self.catalog.find(b).is_some_and(|x| x != ti) {
                 return exec_err(format!("テーブル {b} は既にあります"));
             }

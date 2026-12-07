@@ -243,7 +243,9 @@ fn failed_statement_inside_transaction_keeps_earlier_changes() {
     assert!(db.in_transaction());
     db.execute("INSERT INTO t VALUES (3); COMMIT").unwrap();
     assert_eq!(rows(&mut db, "SELECT id FROM t ORDER BY id"), vec![vec![int(1)], vec![int(3)]]);
-    assert!(db.execute("BEGIN; BEGIN").is_err());
+    // 途中の BEGIN は、MySQL と同じく前のトランザクションを確定してから始める
+    db.execute("BEGIN; INSERT INTO t VALUES (7); BEGIN; INSERT INTO t VALUES (8); ROLLBACK").unwrap();
+    assert_eq!(rows(&mut db, "SELECT id FROM t ORDER BY id"), vec![vec![int(1)], vec![int(3)], vec![int(7)]]);
 }
 
 #[test]

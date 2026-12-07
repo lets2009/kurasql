@@ -41,6 +41,14 @@ pub enum Token {
     Shl,
     Shr,
     NullSafeEq,
+    /// @名前（ユーザー変数）
+    UserVar(String),
+    /// @@名前・@@session.名前（システム変数）
+    SysVar(String),
+    /// :=
+    Assign,
+    /// ?（プリペアド文の値の場所）
+    Param,
     Eof,
 }
 
@@ -80,6 +88,10 @@ impl fmt::Display for Token {
             Token::Shl => f.write_str("<<"),
             Token::Shr => f.write_str(">>"),
             Token::NullSafeEq => f.write_str("<=>"),
+            Token::UserVar(v) => write!(f, "@{v}"),
+            Token::SysVar(v) => write!(f, "@@{v}"),
+            Token::Assign => f.write_str(":="),
+            Token::Param => f.write_str("?"),
             Token::Eof => f.write_str("文の終わり"),
         }
     }
@@ -114,6 +126,47 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 return syntax_err("/* コメントが閉じられていません");
             }
             i += 2;
+            continue;
+        }
+        // @変数・@@システム変数
+        if c == '@' {
+            let sys = at(i + 1) == '@';
+            let mut j = i + if sys { 2 } else { 1 };
+            let name: String = if !sys && matches!(at(j), '\'' | '"' | '`') {
+                let q = cs[j];
+                j += 1;
+                let st = j;
+                while j < n && cs[j] != q {
+                    j += 1;
+                }
+                if j >= n {
+                    return syntax_err("@ の後の名前が閉じられていません");
+                }
+                let nm: String = cs[st..j].iter().collect();
+                j += 1;
+                nm
+            } else {
+                let st = j;
+                while j < n && (cs[j].is_alphanumeric() || matches!(cs[j], '_' | '.' | '$')) {
+                    j += 1;
+                }
+                cs[st..j].iter().collect()
+            };
+            if name.is_empty() {
+                return syntax_err("@ の後に名前が必要です");
+            }
+            out.push(if sys { Token::SysVar(name) } else { Token::UserVar(name) });
+            i = j;
+            continue;
+        }
+        if c == ':' && at(i + 1) == '=' {
+            out.push(Token::Assign);
+            i += 2;
+            continue;
+        }
+        if c == '?' {
+            out.push(Token::Param);
+            i += 1;
             continue;
         }
         // 16 進：X'0A0B' / 0x0A0B

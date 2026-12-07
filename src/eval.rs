@@ -149,6 +149,23 @@ impl<'a, 's> Ctx<'a, 's> {
 thread_local! {
     /// LAST_INSERT_ID() の値（文を実行する前に Database が入れる）
     pub static LAST_INSERT_ID: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// ROW_COUNT() の値
+    pub static ROW_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+    /// @変数（文の間は Database の session に戻す）
+    pub static USER_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
+    /// @@システム変数
+    pub static SYS_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// @@session.x・@@global.x の「x」だけにする
+pub fn sysvar_name(n: &str) -> String {
+    let l = n.to_ascii_lowercase();
+    for p in ["session.", "global.", "local.", "persist."] {
+        if let Some(r) = l.strip_prefix(p) {
+            return r.to_string();
+        }
+    }
+    l
 }
 
 /// WHERE を通るか（TRUE のときだけ通す。NULL は通さない）
@@ -378,6 +395,19 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
             star,
             distinct,
         } => call(name, args, *star, *distinct, ctx),
+        Expr::UserVar(n) => Ok(USER_VARS.with(|v| v.borrow().get(&n.to_lowercase()).cloned()).unwrap_or(Value::Null)),
+        Expr::AssignVar(n, e) => {
+            let v = eval(e, ctx)?;
+            USER_VARS.with(|m| m.borrow_mut().insert(n.to_lowercase(), v.clone()));
+            Ok(v)
+        }
+        Expr::SysVar(n) => {
+            let key = sysvar_name(n);
+            SYS_VARS
+                .with(|m| m.borrow().get(&key).cloned())
+                .ok_or_else(|| DbError::Exec(format!("システム変数 {n} はありません")))
+        }
+        Expr::Param(i) => exec_err(format!("{} 番目の ? に値が渡されていません", i + 1)),
         Expr::Subquery(q) => scalar(run_sub(q, ctx)?),
         Expr::Exists(q) => Ok(Value::Bool(!run_sub(q, ctx)?.is_empty())),
         Expr::InSubquery {
@@ -1677,8 +1707,10 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             }
             Ok(best)
         }
-        "DATABASE" | "SCHEMA" => Ok(Value::Text("hakodb".into())),
-        "VERSION" => Ok(Value::Text(format!("8.0.0-hakodb-{}", env!("CARGO_PKG_VERSION")))),
+        "DATABASE" | "SCHEMA" => Ok(SYS_VARS.with(|m| m.borrow().get("database").cloned()).unwrap_or(Value::Null)),
+        "ROW_COUNT" => Ok(Value::Int(ROW_COUNT.with(|c| c.get()))),
+        "FOUND_ROWS" => Ok(Value::Int(0)),
+        "VERSION" => Ok(SYS_VARS.with(|m| m.borrow().get("version").cloned()).unwrap_or(Value::Null)),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => Ok(Value::Text("root@localhost".into())),
         "CONNECTION_ID" => Ok(Value::Int(1)),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),

@@ -9,21 +9,31 @@ pub enum Statement {
         names: Vec<String>,
         if_exists: bool,
     },
-    Insert {
-        table: String,
-        columns: Option<Vec<String>>,
-        source: InsertSource,
-    },
+    Insert(Box<Insert>),
     Select(Box<Select>),
     Update {
         table: String,
         assignments: Vec<(String, Expr)>,
         where_: Option<Expr>,
+        order_by: Vec<(Expr, bool)>,
+        limit: Option<u64>,
     },
     Delete {
         table: String,
         where_: Option<Expr>,
+        order_by: Vec<(Expr, bool)>,
+        limit: Option<u64>,
     },
+    /// SET @x = 1, autocommit = 0, NAMES utf8mb4 ...
+    Set(Vec<(SetTarget, Expr)>),
+    Savepoint(String),
+    RollbackTo(String),
+    ReleaseSavepoint(String),
+    Use(String),
+    ShowDatabases,
+    ShowVariables,
+    /// SHOW ... LIKE 'x' / WHERE 式
+    ShowFiltered(Box<Statement>, ShowFilter),
     ShowTables,
     Describe(String),
     ShowCreateTable(String),
@@ -127,6 +137,36 @@ pub enum AlterAction {
     DropConstraint(String),
     AutoIncrement(i64),
     Comment(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Insert {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub source: InsertSource,
+    /// REPLACE INTO
+    pub replace: bool,
+    /// INSERT IGNORE
+    pub ignore: bool,
+    /// ON DUPLICATE KEY UPDATE（VALUES (...) AS 別名 の別名, 代入）
+    pub on_dup: Option<OnDuplicate>,
+}
+
+/// ON DUPLICATE KEY UPDATE の（別名, 代入）
+pub type OnDuplicate = (Option<String>, Vec<(String, Expr)>);
+/// ORDER BY の（式, 降順か）の並びと LIMIT
+pub type OrderLimit = (Vec<(Expr, bool)>, Option<u64>);
+
+#[derive(Debug, Clone)]
+pub enum SetTarget {
+    User(String),
+    System(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum ShowFilter {
+    Like(String),
+    Where(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +405,14 @@ pub enum Expr {
         negated: bool,
     },
     Exists(Box<Select>),
+    /// @変数
+    UserVar(String),
+    /// @@変数
+    SysVar(String),
+    /// @変数 := 式
+    AssignVar(String, Box<Expr>),
+    /// ?（n 番目、0 から）
+    Param(usize),
 }
 
 pub const AGGREGATES: &[&str] = &[
@@ -398,8 +446,14 @@ impl Expr {
     /// 直接の子の式（サブクエリの中には入らない）
     pub fn children(&self) -> Vec<&Expr> {
         match self {
-            Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists(_) => vec![],
-            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::InSubquery { expr, .. } => {
+            Expr::Literal(_)
+            | Expr::Column { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::UserVar(_)
+            | Expr::SysVar(_)
+            | Expr::Param(_) => vec![],
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::InSubquery { expr, .. } | Expr::AssignVar(_, expr) => {
                 vec![expr]
             }
             Expr::Binary { left, right, .. } => vec![left, right],
@@ -434,8 +488,14 @@ impl Expr {
     /// 直接の子の式（書き換え用）
     pub fn children_mut(&mut self) -> Vec<&mut Expr> {
         match self {
-            Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists(_) => vec![],
-            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::InSubquery { expr, .. } => {
+            Expr::Literal(_)
+            | Expr::Column { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::UserVar(_)
+            | Expr::SysVar(_)
+            | Expr::Param(_) => vec![],
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::InSubquery { expr, .. } | Expr::AssignVar(_, expr) => {
                 vec![expr]
             }
             Expr::Binary { left, right, .. } => vec![left, right],
@@ -615,6 +675,10 @@ impl fmt::Display for Expr {
                 write!(f, "{} {}IN (SELECT ...)", sub(expr), not(negated))
             }
             Expr::Exists(_) => f.write_str("EXISTS (SELECT ...)"),
+            Expr::UserVar(v) => write!(f, "@{v}"),
+            Expr::SysVar(v) => write!(f, "@@{v}"),
+            Expr::AssignVar(v, e) => write!(f, "@{v} := {}", sub(e)),
+            Expr::Param(_) => f.write_str("?"),
         }
     }
 }

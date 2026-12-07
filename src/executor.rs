@@ -3,7 +3,7 @@
 //! 行は「版」として保存する：[有効になった時刻 8][終わった時刻 8][値...]
 //! 終わった時刻が CURRENT の版が今の行。UPDATE・DELETE は古い版を消さずに終わらせる。
 //! インデックスには今の版だけを入れる。
-use crate::ast::{BinaryOp, Expr, InsertSource, Statement};
+use crate::ast::{BinaryOp, Expr, Insert, InsertSource, Statement};
 use crate::btree;
 use crate::catalog::{Column, FkAction, ForeignKey, IndexMeta, TableMeta, PRIMARY};
 use crate::error::{exec_err, DbError, Result};
@@ -23,6 +23,43 @@ pub const SINCE: &str = "_since";
 pub const UNTIL: &str = "_until";
 /// 外部キーの連鎖の深さの上限（MySQL と同じ）
 const MAX_CASCADE: usize = 15;
+
+/// INSERT の種類
+#[derive(Default)]
+pub(crate) struct InsertMode {
+    pub replace: bool,
+    pub ignore: bool,
+    /// ON DUPLICATE KEY UPDATE（別名, 代入）
+    pub on_dup: Option<ColumnAssigns>,
+}
+
+/// （別名, 列の番号と式）
+pub(crate) type ColumnAssigns = (Option<String>, Vec<(usize, Expr)>);
+
+/// ON DUPLICATE KEY UPDATE の式の VALUES(列)・別名.列 を、入れようとした値に置き換える
+fn bind_new_values(e: &mut Expr, t: &TableMeta, new: &[Value], alias: Option<&str>) {
+    let col_of = |name: &str| t.col_index(name);
+    match e {
+        Expr::Function { name, args, .. } if name == "VALUES" && args.len() == 1 => {
+            if let Expr::Column { name: c, .. } = &args[0]
+                && let Some(i) = col_of(c)
+            {
+                *e = Expr::Literal(new[i].clone());
+                return;
+            }
+        }
+        Expr::Column { table: Some(tb), name } if alias.is_some_and(|a| a.eq_ignore_ascii_case(tb)) => {
+            if let Some(i) = col_of(name) {
+                *e = Expr::Literal(new[i].clone());
+            }
+            return;
+        }
+        _ => {}
+    }
+    for c in e.children_mut() {
+        bind_new_values(c, t, new, alias);
+    }
+}
 
 /// 1 つの版
 #[derive(Debug, Clone)]
@@ -493,18 +530,26 @@ impl Database {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(*ct),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, if_exists),
-            Statement::Insert { table, columns, source } => self.insert(&table, columns, source),
+            Statement::Insert(ins) => self.insert(*ins),
+            Statement::Set(items) => self.set_vars(items),
+            Statement::Use(db) => self.use_database(&db),
+            Statement::ShowDatabases => Ok(self.show_databases()),
+            Statement::ShowVariables => Ok(self.show_variables()),
+            Statement::ShowFiltered(inner, f) => {
+                let out = self.run(*inner)?;
+                self.filter_show(out, f)
+            }
             Statement::Select(s) => {
                 let (columns, rows) = self.query(*s)?;
                 Ok(Output::Rows { columns, rows })
             }
-            Statement::Update { table, assignments, where_ } => self.update(&table, assignments, where_),
-            Statement::Delete { table, where_ } => self.delete(&table, where_),
+            Statement::Update { table, assignments, where_, order_by, limit } => self.update(&table, assignments, where_, order_by, limit),
+            Statement::Delete { table, where_, order_by, limit } => self.delete(&table, where_, order_by, limit),
             Statement::ShowTables => {
                 let mut names: Vec<String> = self.catalog.tables.iter().map(|t| t.name.clone()).collect();
                 names.sort_by(|a, b| crate::value::text_cmp(a, b));
                 Ok(Output::Rows {
-                    columns: vec!["テーブル".into()],
+                    columns: vec![format!("Tables_in_{}", self.db_name)],
                     rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
                 })
             }
@@ -519,14 +564,20 @@ impl Database {
             Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),
             Statement::PurgeHistory { table, before } => self.purge_history(&table, before),
-            Statement::Begin | Statement::Commit | Statement::Rollback => {
+            Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackTo(_)
+            | Statement::ReleaseSavepoint(_) => {
                 exec_err("BEGIN・COMMIT・ROLLBACK はここでは扱えません")
             }
         }
     }
 
     pub(crate) fn table_index(&self, name: &str) -> Result<usize> {
-        self.catalog.find(name).ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))
+        let n = self.norm_table(name)?;
+        self.catalog.find(&n).ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))
     }
 
     fn explain(&mut self, stmt: Statement) -> Result<Output> {
@@ -542,7 +593,7 @@ impl Database {
                     notes
                 }
             }
-            Statement::Update { table, where_, .. } | Statement::Delete { table, where_ } => {
+            Statement::Update { table, where_, .. } | Statement::Delete { table, where_, .. } => {
                 let t = &self.catalog.tables[self.table_index(&table)?];
                 vec![describe_plan(t, &plan(t, where_.as_ref()))]
             }
@@ -556,10 +607,10 @@ impl Database {
 
     // ---------- 追加 ----------
 
-    fn insert(&mut self, table: &str, columns: Option<Vec<String>>, source: InsertSource) -> Result<Output> {
-        let ti = self.table_index(table)?;
+    fn insert(&mut self, ins: Insert) -> Result<Output> {
+        let ti = self.table_index(&ins.table)?;
         // 値を先に計算する（None は DEFAULT）
-        let rows: Vec<Vec<Option<Value>>> = match source {
+        let rows: Vec<Vec<Option<Value>>> = match ins.source {
             InsertSource::Values(mut rows) => {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in &mut rows {
@@ -578,8 +629,21 @@ impl Database {
             }
             InsertSource::Select(s) => self.query(*s)?.1.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
         };
-        let targets = self.target_columns(ti, columns.as_deref())?;
-        self.insert_rows(ti, &targets, rows)
+        let targets = self.target_columns(ti, ins.columns.as_deref())?;
+        let on_dup = match ins.on_dup {
+            None => None,
+            Some((alias, assigns)) => {
+                let t = &self.catalog.tables[ti];
+                let mut v = Vec::new();
+                for (c, e) in assigns {
+                    let i = t.col_index(&c).ok_or_else(|| DbError::Exec(format!("列 {c} はテーブル {} にありません", t.name)))?;
+                    v.push((i, e));
+                }
+                Some((alias, v))
+            }
+        };
+        let mode = InsertMode { replace: ins.replace, ignore: ins.ignore, on_dup };
+        self.insert_rows_mode(ti, &targets, rows, &mode)
     }
 
     pub(crate) fn target_columns(&self, ti: usize, columns: Option<&[String]>) -> Result<Vec<usize>> {
@@ -601,10 +665,33 @@ impl Database {
     }
 
     pub(crate) fn insert_rows(&mut self, ti: usize, targets: &[usize], rows: Vec<Vec<Option<Value>>>) -> Result<Output> {
+        self.insert_rows_mode(ti, targets, rows, &InsertMode::default())
+    }
+
+    /// 一意のキー（主キー・UNIQUE）で、この値とぶつかる今の行
+    fn find_conflicts(&mut self, ti: usize, vals: &[Value]) -> Result<Vec<VRow>> {
+        let uniques: Vec<Vec<usize>> = self.catalog.tables[ti].indexes.iter().filter(|x| x.unique).map(|x| x.columns.clone()).collect();
+        let mut out: Vec<VRow> = Vec::new();
+        for cols in uniques {
+            let key: Vec<Value> = cols.iter().map(|&c| vals[c].clone()).collect();
+            if key.iter().any(|v| v.is_null()) {
+                continue;
+            }
+            for r in self.find_current_eq(ti, &cols, &key)? {
+                if !out.iter().any(|x| x.rid == r.rid) {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn insert_rows_mode(&mut self, ti: usize, targets: &[usize], rows: Vec<Vec<Option<Value>>>, mode: &InsertMode) -> Result<Output> {
         let ts = self.write_ts();
         let ncols = self.catalog.tables[ti].columns.len();
         let mut first_id = None;
-        let n = rows.len();
+        let mut affected = 0;
+        let plain = !mode.replace && !mode.ignore && mode.on_dup.is_none();
         for (ri, row) in rows.into_iter().enumerate() {
             if row.len() != targets.len() {
                 return exec_err(format!("{} 行目：値の数（{}）が列の数（{}）と合いません", ri + 1, row.len(), targets.len()));
@@ -613,15 +700,74 @@ impl Database {
             for (v, &ci) in row.into_iter().zip(targets) {
                 vals[ci] = v;
             }
-            let full = self.complete_row(ti, vals, &mut first_id)?;
-            insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
-            self.check_fk_child(ti, &full)?;
+            let mut row_id = None;
+            let full = self.complete_row(ti, vals, &mut row_id)?;
+            let conflicts = if plain { Vec::new() } else { self.find_conflicts(ti, &full)? };
+            if conflicts.is_empty() {
+                if mode.ignore && mode.on_dup.is_none() && self.check_fk_child(ti, &full).is_err() {
+                    continue;
+                }
+                insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
+                self.check_fk_child(ti, &full)?;
+                if first_id.is_none() {
+                    first_id = row_id;
+                }
+                affected += 1;
+            } else if let Some((alias, assigns)) = &mode.on_dup {
+                // ON DUPLICATE KEY UPDATE：ぶつかった行を書き換える
+                let target = conflicts.into_iter().next().unwrap();
+                let t = self.catalog.tables[ti].clone();
+                let scope = table_scope(&t, false);
+                let mut nr = target.vals.clone();
+                for (ci, e) in assigns {
+                    let mut e = e.clone();
+                    bind_new_values(&mut e, &t, &full, alias.as_deref());
+                    self.resolve_subqueries(&mut e, &scope)?;
+                    nr[*ci] = eval(&e, &Ctx::row(&scope, &target.vals, None))?;
+                }
+                let nr = check_row(&t, nr)?;
+                if nr != target.vals {
+                    let assigned: Vec<usize> = assigns.iter().map(|(i, _)| *i).collect();
+                    let mut changes = vec![(target, nr)];
+                    self.apply_on_update(ti, &assigned, &mut changes)?;
+                    self.apply_updates(ti, changes, ts, 0)?;
+                    affected += 2;
+                }
+            } else if mode.replace {
+                // REPLACE：ぶつかった行を消してから入れる
+                affected += conflicts.len();
+                self.delete_rows(ti, conflicts, ts, 0)?;
+                insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
+                self.check_fk_child(ti, &full)?;
+                if first_id.is_none() {
+                    first_id = row_id;
+                }
+                affected += 1;
+            }
+            // INSERT IGNORE でぶつかった行は入れない
         }
         if let Some(id) = first_id {
             self.set_last_insert_id(id);
         }
         self.catalog.save(&mut self.pager)?;
-        Ok(Output::Affected(n))
+        Ok(Output::Affected(affected))
+    }
+
+    /// ON UPDATE CURRENT_TIMESTAMP などを、代入していない列に入れる
+    fn apply_on_update(&mut self, ti: usize, assigned: &[usize], changes: &mut [(VRow, Vec<Value>)]) -> Result<()> {
+        let on_update: Vec<(usize, Value)> = self.catalog.tables[ti]
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| c.on_update.is_some() && !assigned.contains(i))
+            .map(|(i, c)| Ok((i, eval(&parse_expr(c.on_update.as_ref().unwrap())?, &Ctx::none())?)))
+            .collect::<Result<_>>()?;
+        for (_, nr) in changes.iter_mut() {
+            for (i, v) in &on_update {
+                nr[*i] = v.clone();
+            }
+        }
+        Ok(())
     }
 
     /// 足りない列を既定値・AUTO_INCREMENT で埋め、型と制約を確かめる
@@ -704,7 +850,7 @@ impl Database {
 
     /// 子の行の外部キーの値が、親の表にあるか
     pub(crate) fn check_fk_child(&mut self, ti: usize, vals: &[Value]) -> Result<()> {
-        if !self.fk_checks {
+        if !self.session.fk_checks {
             return Ok(());
         }
         let fks = self.catalog.tables[ti].fks.clone();
@@ -742,7 +888,7 @@ impl Database {
 
     /// 親の行を消した・キーを変えたときに、子の行を CASCADE・SET NULL・RESTRICT で扱う
     fn on_parent_change(&mut self, ti: usize, old: &[VRow], new: Option<&[Vec<Value>]>, ts: i64, depth: usize) -> Result<()> {
-        if !self.fk_checks {
+        if !self.session.fk_checks {
             return Ok(());
         }
         if depth > MAX_CASCADE {
@@ -849,7 +995,14 @@ impl Database {
     // ---------- 更新・削除 ----------
 
     /// UPDATE・DELETE の対象の行と、UPDATE なら新しい値（未検査）を計算する
-    fn plan_changes(&mut self, ti: usize, mut where_: Option<Expr>, mut assigns: Vec<(usize, Expr)>) -> Result<Vec<(VRow, Vec<Value>)>> {
+    fn plan_changes(
+        &mut self,
+        ti: usize,
+        mut where_: Option<Expr>,
+        mut assigns: Vec<(usize, Expr)>,
+        order_by: &[(Expr, bool)],
+        limit: Option<u64>,
+    ) -> Result<Vec<(VRow, Vec<Value>)>> {
         let t = self.catalog.tables[ti].clone();
         let history = where_.as_ref().is_some_and(mentions_history) || assigns.iter().any(|(_, e)| mentions_history(e));
         let scope = table_scope(&t, history);
@@ -863,7 +1016,36 @@ impl Database {
             .iter()
             .map(|(ci, e)| if is_default_marker(e) { Ok(Some(default_value(&t.columns[*ci])?.unwrap_or(Value::Null))) } else { Ok(None) })
             .collect::<Result<_>>()?;
-        let rows = fetch(&mut self.pager, &t, &plan(&t, where_.as_ref()))?;
+        let mut rows = fetch(&mut self.pager, &t, &plan(&t, where_.as_ref()))?;
+        // ORDER BY・LIMIT：先に WHERE で絞ってから並べて切る
+        if !order_by.is_empty() || limit.is_some() {
+            let mut kept = Vec::new();
+            for r in rows {
+                let vals = if history { ext_values(&r) } else { r.vals.clone() };
+                if let Some(w) = &where_
+                    && !w.has_subquery()
+                    && !is_true(&eval(w, &Ctx::row(&scope, &vals, None))?)
+                {
+                    continue;
+                }
+                let keys = order_by.iter().map(|(e, _)| eval(e, &Ctx::row(&scope, &vals, None))).collect::<Result<Vec<_>>>()?;
+                kept.push((keys, r));
+            }
+            kept.sort_by(|a, b| {
+                for (i, (_, desc)) in order_by.iter().enumerate() {
+                    let o = crate::value::sort_cmp(&a.0[i], &b.0[i]);
+                    let o = if *desc { o.reverse() } else { o };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            });
+            rows = kept.into_iter().map(|(_, r)| r).collect();
+            if let Some(n) = limit {
+                rows.truncate(n as usize);
+            }
+        }
         let needs_sub = where_.as_ref().is_some_and(|w| w.has_subquery()) || assigns.iter().any(|(_, e)| e.has_subquery());
         self.with_sub(needs_sub, |sub| {
             let mut out = Vec::new();
@@ -888,7 +1070,14 @@ impl Database {
         })
     }
 
-    fn update(&mut self, table: &str, assignments: Vec<(String, Expr)>, where_: Option<Expr>) -> Result<Output> {
+    fn update(
+        &mut self,
+        table: &str,
+        assignments: Vec<(String, Expr)>,
+        where_: Option<Expr>,
+        order_by: Vec<(Expr, bool)>,
+        limit: Option<u64>,
+    ) -> Result<Output> {
         let ti = self.table_index(table)?;
         let mut assigns = Vec::new();
         {
@@ -900,7 +1089,7 @@ impl Database {
         }
         let assigned: Vec<usize> = assigns.iter().map(|(i, _)| *i).collect();
         let mut changes = Vec::new();
-        for (r, nr) in self.plan_changes(ti, where_, assigns)? {
+        for (r, nr) in self.plan_changes(ti, where_, assigns, &order_by, limit)? {
             // 型をそろえてから、変わったかどうかを見る
             let nr = check_row(&self.catalog.tables[ti], nr)?;
             if nr == r.vals {
@@ -912,18 +1101,7 @@ impl Database {
             return Ok(Output::Affected(0));
         }
         // ON UPDATE CURRENT_TIMESTAMP など
-        let on_update: Vec<(usize, Value)> = self.catalog.tables[ti]
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| c.on_update.is_some() && !assigned.contains(i))
-            .map(|(i, c)| Ok((i, eval(&parse_expr(c.on_update.as_ref().unwrap())?, &Ctx::none())?)))
-            .collect::<Result<_>>()?;
-        for (_, nr) in &mut changes {
-            for (i, v) in &on_update {
-                nr[*i] = v.clone();
-            }
-        }
+        self.apply_on_update(ti, &assigned, &mut changes)?;
         let n = changes.len();
         let ts = self.write_ts();
         self.apply_updates(ti, changes, ts, 0)?;
@@ -931,9 +1109,9 @@ impl Database {
         Ok(Output::Affected(n))
     }
 
-    fn delete(&mut self, table: &str, where_: Option<Expr>) -> Result<Output> {
+    fn delete(&mut self, table: &str, where_: Option<Expr>, order_by: Vec<(Expr, bool)>, limit: Option<u64>) -> Result<Output> {
         let ti = self.table_index(table)?;
-        let hits: Vec<VRow> = self.plan_changes(ti, where_, Vec::new())?.into_iter().map(|(r, _)| r).collect();
+        let hits: Vec<VRow> = self.plan_changes(ti, where_, Vec::new(), &order_by, limit)?.into_iter().map(|(r, _)| r).collect();
         if hits.is_empty() {
             return Ok(Output::Affected(0));
         }

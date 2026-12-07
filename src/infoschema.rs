@@ -1,0 +1,467 @@
+//! システム変数・SET・USE・SHOW DATABASES・information_schema。
+//! MySQL につなぐツール（mysql コマンド・Laravel など）が最初に調べるものをそろえる。
+use crate::ast::{SetTarget, ShowFilter};
+use crate::catalog::{TableMeta, PRIMARY};
+use crate::error::{exec_err, DbError, Result};
+use crate::eval::{eval, is_true, sysvar_name, Ctx, Scope, USER_VARS};
+use crate::value::{DataType, Value};
+use crate::{Database, Output};
+use std::collections::HashMap;
+
+pub const SERVER_VERSION: &str = concat!("8.0.36-hakodb-", env!("CARGO_PKG_VERSION"));
+
+fn t(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+fn on_off(v: &Value) -> Option<bool> {
+    match v {
+        Value::Int(i) => Some(*i != 0),
+        Value::Bool(b) => Some(*b),
+        Value::Decimal(d) => Some(!d.is_zero()),
+        Value::Text(s) => match s.to_ascii_uppercase().as_str() {
+            "ON" | "1" | "TRUE" => Some(true),
+            "OFF" | "0" | "FALSE" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// MySQL の型名（小文字、かっこの前まで）
+fn data_type(info_display: &str) -> String {
+    info_display.split(['(', ' ']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+impl Database {
+    /// @@ で読めるシステム変数
+    pub(crate) fn system_variables(&self) -> HashMap<String, Value> {
+        let mut m: HashMap<String, Value> = HashMap::new();
+        let mut put = |k: &str, v: Value| {
+            m.insert(k.to_string(), v);
+        };
+        put("version", t(SERVER_VERSION));
+        put("version_comment", t("hakodb（自作のデータベース）"));
+        put("version_compile_os", t(std::env::consts::OS));
+        put("version_compile_machine", t(std::env::consts::ARCH));
+        put("auto_increment_increment", Value::Int(1));
+        put("auto_increment_offset", Value::Int(1));
+        for k in ["character_set_client", "character_set_connection", "character_set_results", "character_set_server", "character_set_database"] {
+            put(k, t("utf8mb4"));
+        }
+        put("character_set_system", t("utf8mb3"));
+        for k in ["collation_connection", "collation_server", "collation_database"] {
+            put(k, t("utf8mb4_0900_ai_ci"));
+        }
+        put("max_allowed_packet", Value::Int(67108864));
+        put("net_buffer_length", Value::Int(16384));
+        put(
+            "sql_mode",
+            t("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"),
+        );
+        put("time_zone", t("SYSTEM"));
+        put("system_time_zone", t(""));
+        put("transaction_isolation", t("SERIALIZABLE"));
+        put("tx_isolation", t("SERIALIZABLE"));
+        put("transaction_read_only", Value::Int(0));
+        put("tx_read_only", Value::Int(0));
+        put("lower_case_table_names", Value::Int(1));
+        put("wait_timeout", Value::Int(28800));
+        put("interactive_timeout", Value::Int(28800));
+        put("net_write_timeout", Value::Int(60));
+        put("net_read_timeout", Value::Int(30));
+        put("innodb_lock_wait_timeout", Value::Int(50));
+        put("lock_wait_timeout", Value::Int(50));
+        put("max_connections", Value::Int(151));
+        put("have_ssl", t("DISABLED"));
+        put("license", t("hakodb"));
+        put("init_connect", t(""));
+        put("performance_schema", Value::Int(0));
+        put("query_cache_size", Value::Int(0));
+        put("query_cache_type", t("OFF"));
+        put("sql_select_limit", Value::Int(i64::MAX));
+        put("sql_auto_is_null", Value::Int(0));
+        put("unique_checks", Value::Int(1));
+        put("default_storage_engine", t("hakodb"));
+        put("storage_engine", t("hakodb"));
+        put("explicit_defaults_for_timestamp", Value::Int(1));
+        put("div_precision_increment", Value::Int(4));
+        put("group_concat_max_len", Value::Int(1024));
+        put("default_week_format", Value::Int(0));
+        put("lc_messages", t("ja_JP"));
+        put("lc_time_names", t("en_US"));
+        put("port", Value::Int(3306));
+        put("hostname", t("localhost"));
+        put("warning_count", Value::Int(0));
+        put("error_count", Value::Int(0));
+        put("session_track_schema", Value::Int(1));
+        put("default_authentication_plugin", t("caching_sha2_password"));
+        put("protocol_version", Value::Int(10));
+        put("socket", t(""));
+        put("block_encryption_mode", t("aes-128-ecb"));
+        put("max_execution_time", Value::Int(0));
+        put("big_tables", Value::Int(0));
+        put("sql_safe_updates", Value::Int(0));
+        for (k, v) in &self.session.sys_vars {
+            m.insert(k.clone(), v.clone());
+        }
+        m.insert("autocommit".into(), Value::Int(self.session.autocommit as i64));
+        m.insert("foreign_key_checks".into(), Value::Int(self.session.fk_checks as i64));
+        m.insert("last_insert_id".into(), Value::Int(self.session.last_insert_id));
+        m.insert("identity".into(), Value::Int(self.session.last_insert_id));
+        m.insert("database".into(), t(&self.db_name));
+        m.insert("in_transaction".into(), Value::Int(self.in_txn as i64));
+        m
+    }
+
+    /// SET @x = 1, autocommit = 0, NAMES utf8mb4 ...
+    pub(crate) fn set_vars(&mut self, items: Vec<(SetTarget, crate::ast::Expr)>) -> Result<Output> {
+        for (target, mut e) in items {
+            self.resolve_subqueries(&mut e, &Scope::default())?;
+            let v = eval(&e, &Ctx::none())?;
+            match target {
+                SetTarget::User(n) => {
+                    USER_VARS.with(|m| m.borrow_mut().insert(n.to_lowercase(), v));
+                }
+                SetTarget::System(n) => {
+                    let key = sysvar_name(&n);
+                    let is_default = matches!(&v, Value::Text(s) if s == "DEFAULT");
+                    match key.as_str() {
+                        "autocommit" | "foreign_key_checks" => {
+                            let b = if is_default {
+                                true
+                            } else {
+                                on_off(&v).ok_or_else(|| DbError::Exec(format!("{key} には 0 か 1（ON・OFF）を指定してください")))?
+                            };
+                            if key == "autocommit" {
+                                self.session.autocommit = b;
+                            } else {
+                                self.session.fk_checks = b;
+                            }
+                        }
+                        "names" => {
+                            let cs = v.to_string().to_ascii_lowercase();
+                            if !matches!(cs.as_str(), "utf8mb4" | "utf8" | "utf8mb3" | "ascii" | "binary" | "default") {
+                                return exec_err(format!("文字コード {cs} は使えません（hakodb は utf8mb4 だけです）"));
+                            }
+                            for k in ["character_set_client", "character_set_connection", "character_set_results"] {
+                                self.session.sys_vars.insert(k.into(), t("utf8mb4"));
+                            }
+                        }
+                        "last_insert_id" | "insert_id" => {
+                            if let Some(Value::Int(i)) = v.coerce(DataType::Int) {
+                                self.set_last_insert_id(i);
+                            }
+                        }
+                        _ => {
+                            if is_default {
+                                self.session.sys_vars.remove(&key);
+                            } else {
+                                self.session.sys_vars.insert(key, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Output::Message("変数を設定しました".into()))
+    }
+
+    /// データベース名.表名 の「データベース名」を外す（information_schema はそのまま）
+    pub(crate) fn norm_table(&self, name: &str) -> Result<String> {
+        match name.split_once('.') {
+            None => Ok(name.to_string()),
+            Some((db, tb)) if db.eq_ignore_ascii_case(&self.db_name) => Ok(tb.to_string()),
+            Some((db, tb)) if db.eq_ignore_ascii_case("information_schema") => Ok(format!("information_schema.{tb}")),
+            Some((db, _)) => exec_err(format!("データベース {db} はありません（このファイルのデータベースは {}）", self.db_name)),
+        }
+    }
+
+    pub(crate) fn use_database(&mut self, name: &str) -> Result<Output> {
+        if name.eq_ignore_ascii_case(&self.db_name) || name.eq_ignore_ascii_case("information_schema") {
+            Ok(Output::Message(format!("データベース {name} を使います")))
+        } else {
+            exec_err(format!("データベース {name} はありません（このファイルのデータベースは {}）", self.db_name))
+        }
+    }
+
+    pub(crate) fn show_databases(&self) -> Output {
+        Output::Rows {
+            columns: vec!["Database".into()],
+            rows: vec![vec![t("information_schema")], vec![t(&self.db_name)]],
+        }
+    }
+
+    pub(crate) fn show_variables(&self) -> Output {
+        let mut vars: Vec<(String, Value)> = self.system_variables().into_iter().collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        Output::Rows {
+            columns: vec!["Variable_name".into(), "Value".into()],
+            rows: vars.into_iter().map(|(k, v)| vec![t(&k), Value::Text(v.to_string())]).collect(),
+        }
+    }
+
+    /// SHOW ... LIKE 'x' / WHERE 式
+    pub(crate) fn filter_show(&self, out: Output, filter: ShowFilter) -> Result<Output> {
+        let Output::Rows { columns, rows } = out else { return Ok(out) };
+        let scope = Scope::named(None, columns.clone());
+        let mut kept = Vec::new();
+        for r in rows {
+            let hit = match &filter {
+                ShowFilter::Like(p) => {
+                    let e = crate::ast::Expr::Like {
+                        expr: Box::new(crate::ast::Expr::Literal(r[0].clone())),
+                        pattern: Box::new(crate::ast::Expr::Literal(t(p))),
+                        negated: false,
+                    };
+                    is_true(&eval(&e, &Ctx::none())?)
+                }
+                ShowFilter::Where(e) => is_true(&eval(e, &Ctx::row(&scope, &r, None))?),
+            };
+            if hit {
+                kept.push(r);
+            }
+        }
+        Ok(Output::Rows { columns, rows: kept })
+    }
+
+    /// information_schema の表
+    pub(crate) fn info_schema_table(&self, table: &str) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+        let db = t(&self.db_name);
+        let def = t("def");
+        let tables: Vec<&TableMeta> = self.catalog.tables.iter().collect();
+        let cols = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let header = match table.to_ascii_lowercase().as_str() {
+            "schemata" => {
+                for s in ["information_schema", &self.db_name] {
+                    rows.push(vec![def.clone(), t(s), t("utf8mb4"), t("utf8mb4_0900_ai_ci"), Value::Null, t("NO")]);
+                }
+                cols(&["CATALOG_NAME", "SCHEMA_NAME", "DEFAULT_CHARACTER_SET_NAME", "DEFAULT_COLLATION_NAME", "SQL_PATH", "DEFAULT_ENCRYPTION"])
+            }
+            "tables" => {
+                for tb in &tables {
+                    rows.push(vec![
+                        def.clone(),
+                        db.clone(),
+                        t(&tb.name),
+                        t("BASE TABLE"),
+                        t("hakodb"),
+                        Value::Int(10),
+                        t("Dynamic"),
+                        Value::Null,
+                        Value::Int(0),
+                        Value::Int(0),
+                        Value::Int(0),
+                        if tb.auto_col().is_some() { Value::Int(tb.auto_inc + 1) } else { Value::Null },
+                        Value::Null,
+                        Value::Null,
+                        t("utf8mb4_0900_ai_ci"),
+                        t(&tb.comment),
+                    ]);
+                }
+                cols(&[
+                    "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE", "ENGINE", "VERSION", "ROW_FORMAT", "TABLE_ROWS",
+                    "AVG_ROW_LENGTH", "DATA_LENGTH", "INDEX_LENGTH", "AUTO_INCREMENT", "CREATE_TIME", "UPDATE_TIME", "TABLE_COLLATION",
+                    "TABLE_COMMENT",
+                ])
+            }
+            "columns" => {
+                for tb in &tables {
+                    for (i, c) in tb.columns.iter().enumerate() {
+                        let dt = data_type(&c.info.display);
+                        let text = c.ty == DataType::Text;
+                        let key = if c.primary_key {
+                            "PRI"
+                        } else if tb.indexes.iter().any(|x| x.unique && x.columns.first() == Some(&i)) {
+                            "UNI"
+                        } else if tb.indexes.iter().any(|x| x.columns.first() == Some(&i)) {
+                            "MUL"
+                        } else {
+                            ""
+                        };
+                        let default = match &c.default {
+                            None => Value::Null,
+                            Some(d) => match crate::parser::parse_expr(d) {
+                                Ok(crate::ast::Expr::Literal(v)) if !v.is_null() => Value::Text(v.to_string()),
+                                Ok(crate::ast::Expr::Literal(_)) => Value::Null,
+                                _ => t(d.trim_end_matches("()")),
+                            },
+                        };
+                        let mut extra = Vec::new();
+                        if c.auto_increment {
+                            extra.push("auto_increment".to_string());
+                        }
+                        if let Some(u) = &c.on_update {
+                            extra.push(format!("on update {}", u.trim_end_matches("()")));
+                        }
+                        let num_prec = match c.ty {
+                            DataType::Int => Value::Int(match c.info.int_bits {
+                                8 => 3,
+                                16 => 5,
+                                24 => 7,
+                                32 => 10,
+                                _ => 19,
+                            }),
+                            DataType::Decimal => Value::Int(c.info.prec as i64),
+                            DataType::Real => Value::Int(22),
+                            _ => Value::Null,
+                        };
+                        rows.push(vec![
+                            def.clone(),
+                            db.clone(),
+                            t(&tb.name),
+                            t(&c.name),
+                            Value::Int(i as i64 + 1),
+                            default,
+                            t(if c.not_null { "NO" } else { "YES" }),
+                            t(&dt),
+                            if text { Value::Int(c.info.len.map(|l| l as i64).unwrap_or(65535)) } else { Value::Null },
+                            if text { Value::Int(c.info.len.map(|l| l as i64 * 4).unwrap_or(65535)) } else { Value::Null },
+                            num_prec,
+                            match c.ty {
+                                DataType::Int => Value::Int(0),
+                                DataType::Decimal => Value::Int(c.info.scale as i64),
+                                _ => Value::Null,
+                            },
+                            if matches!(c.ty, DataType::DateTime | DataType::Time) { Value::Int(c.info.fsp as i64) } else { Value::Null },
+                            if text { t("utf8mb4") } else { Value::Null },
+                            if text { t("utf8mb4_0900_ai_ci") } else { Value::Null },
+                            t(&c.info.display.to_lowercase()),
+                            t(key),
+                            t(&extra.join(" ")),
+                            t("select,insert,update,references"),
+                            t(&c.comment),
+                            t(""),
+                        ]);
+                    }
+                }
+                cols(&[
+                    "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "COLUMN_DEFAULT", "IS_NULLABLE",
+                    "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH", "CHARACTER_OCTET_LENGTH", "NUMERIC_PRECISION", "NUMERIC_SCALE",
+                    "DATETIME_PRECISION", "CHARACTER_SET_NAME", "COLLATION_NAME", "COLUMN_TYPE", "COLUMN_KEY", "EXTRA", "PRIVILEGES",
+                    "COLUMN_COMMENT", "GENERATION_EXPRESSION",
+                ])
+            }
+            "statistics" => {
+                for tb in &tables {
+                    for ix in &tb.indexes {
+                        for (k, &c) in ix.columns.iter().enumerate() {
+                            rows.push(vec![
+                                def.clone(),
+                                db.clone(),
+                                t(&tb.name),
+                                Value::Int(!ix.unique as i64),
+                                db.clone(),
+                                t(&ix.name),
+                                Value::Int(k as i64 + 1),
+                                t(&tb.columns[c].name),
+                                t("A"),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                t(if tb.columns[c].not_null { "" } else { "YES" }),
+                                t("BTREE"),
+                                t(""),
+                                t(""),
+                                t("YES"),
+                                Value::Null,
+                            ]);
+                        }
+                    }
+                }
+                cols(&[
+                    "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "NON_UNIQUE", "INDEX_SCHEMA", "INDEX_NAME", "SEQ_IN_INDEX",
+                    "COLUMN_NAME", "COLLATION", "CARDINALITY", "SUB_PART", "PACKED", "NULLABLE", "INDEX_TYPE", "COMMENT",
+                    "INDEX_COMMENT", "IS_VISIBLE", "EXPRESSION",
+                ])
+            }
+            "table_constraints" => {
+                for tb in &tables {
+                    for ix in tb.indexes.iter().filter(|x| x.unique) {
+                        let kind = if ix.name == PRIMARY { "PRIMARY KEY" } else { "UNIQUE" };
+                        rows.push(vec![def.clone(), db.clone(), t(&ix.name), db.clone(), t(&tb.name), t(kind), t("YES")]);
+                    }
+                    for fk in &tb.fks {
+                        rows.push(vec![def.clone(), db.clone(), t(&fk.name), db.clone(), t(&tb.name), t("FOREIGN KEY"), t("YES")]);
+                    }
+                    for ch in &tb.checks {
+                        rows.push(vec![def.clone(), db.clone(), t(&ch.name), db.clone(), t(&tb.name), t("CHECK"), t("YES")]);
+                    }
+                }
+                cols(&["CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "TABLE_SCHEMA", "TABLE_NAME", "CONSTRAINT_TYPE", "ENFORCED"])
+            }
+            "key_column_usage" => {
+                for tb in &tables {
+                    for ix in tb.indexes.iter().filter(|x| x.unique) {
+                        for (k, &c) in ix.columns.iter().enumerate() {
+                            rows.push(vec![
+                                def.clone(), db.clone(), t(&ix.name), def.clone(), db.clone(), t(&tb.name), t(&tb.columns[c].name),
+                                Value::Int(k as i64 + 1), Value::Null, Value::Null, Value::Null, Value::Null,
+                            ]);
+                        }
+                    }
+                    for fk in &tb.fks {
+                        for (k, &c) in fk.columns.iter().enumerate() {
+                            rows.push(vec![
+                                def.clone(), db.clone(), t(&fk.name), def.clone(), db.clone(), t(&tb.name), t(&tb.columns[c].name),
+                                Value::Int(k as i64 + 1), Value::Int(k as i64 + 1), db.clone(), t(&fk.ref_table), t(&fk.ref_columns[k]),
+                            ]);
+                        }
+                    }
+                }
+                cols(&[
+                    "CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME",
+                    "COLUMN_NAME", "ORDINAL_POSITION", "POSITION_IN_UNIQUE_CONSTRAINT", "REFERENCED_TABLE_SCHEMA",
+                    "REFERENCED_TABLE_NAME", "REFERENCED_COLUMN_NAME",
+                ])
+            }
+            "referential_constraints" => {
+                for tb in &tables {
+                    for fk in &tb.fks {
+                        rows.push(vec![
+                            def.clone(), db.clone(), t(&fk.name), def.clone(), db.clone(), Value::Null, t("NONE"),
+                            t(fk.on_update.sql()), t(fk.on_delete.sql()), t(&tb.name), t(&fk.ref_table),
+                        ]);
+                    }
+                }
+                cols(&[
+                    "CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "UNIQUE_CONSTRAINT_CATALOG",
+                    "UNIQUE_CONSTRAINT_SCHEMA", "UNIQUE_CONSTRAINT_NAME", "MATCH_OPTION", "UPDATE_RULE", "DELETE_RULE", "TABLE_NAME",
+                    "REFERENCED_TABLE_NAME",
+                ])
+            }
+            "check_constraints" => {
+                for tb in &tables {
+                    for ch in &tb.checks {
+                        rows.push(vec![def.clone(), db.clone(), t(&ch.name), t(&ch.expr)]);
+                    }
+                }
+                cols(&["CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "CHECK_CLAUSE"])
+            }
+            // hakodb には無いものは空で返す
+            "views" => cols(&["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "CHECK_OPTION", "IS_UPDATABLE"]),
+            "routines" => cols(&["ROUTINE_SCHEMA", "ROUTINE_NAME", "ROUTINE_TYPE", "DATA_TYPE", "ROUTINE_DEFINITION"]),
+            "triggers" => cols(&["TRIGGER_SCHEMA", "TRIGGER_NAME", "EVENT_MANIPULATION", "EVENT_OBJECT_TABLE", "ACTION_STATEMENT"]),
+            "partitions" => cols(&["TABLE_SCHEMA", "TABLE_NAME", "PARTITION_NAME", "TABLE_ROWS"]),
+            "events" => cols(&["EVENT_SCHEMA", "EVENT_NAME"]),
+            "processlist" => cols(&["ID", "USER", "HOST", "DB", "COMMAND", "TIME", "STATE", "INFO"]),
+            "character_sets" => {
+                rows.push(vec![t("utf8mb4"), t("utf8mb4_0900_ai_ci"), t("UTF-8 Unicode"), Value::Int(4)]);
+                cols(&["CHARACTER_SET_NAME", "DEFAULT_COLLATE_NAME", "DESCRIPTION", "MAXLEN"])
+            }
+            "collations" => {
+                for (n, id) in [("utf8mb4_0900_ai_ci", 255), ("utf8mb4_bin", 46), ("utf8mb4_general_ci", 45), ("utf8mb4_unicode_ci", 224)] {
+                    rows.push(vec![t(n), t("utf8mb4"), Value::Int(id), t(if id == 255 { "Yes" } else { "" }), t("Yes"), Value::Int(0)]);
+                }
+                cols(&["COLLATION_NAME", "CHARACTER_SET_NAME", "ID", "IS_DEFAULT", "IS_COMPILED", "SORTLEN"])
+            }
+            "engines" => {
+                rows.push(vec![t("hakodb"), t("DEFAULT"), t("hakodb の保存方式"), t("YES"), t("NO"), t("YES")]);
+                cols(&["ENGINE", "SUPPORT", "COMMENT", "TRANSACTIONS", "XA", "SAVEPOINTS"])
+            }
+            other => return exec_err(format!("information_schema.{other} はありません")),
+        };
+        Ok((header, rows))
+    }
+}

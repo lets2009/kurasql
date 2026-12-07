@@ -14,6 +14,7 @@ pub mod error;
 mod eval;
 mod ddl;
 mod executor;
+mod infoschema;
 mod query;
 pub mod format;
 pub mod heap;
@@ -25,11 +26,12 @@ mod regex;
 pub mod time;
 pub mod value;
 
+use std::collections::HashMap;
 use std::path::Path;
 
 pub use ast::Statement;
 pub use error::{DbError, Result};
-pub use parser::parse;
+pub use parser::{parse, parse_with_params};
 pub use value::{DataType, Value};
 
 /// 1 つの文を実行した結果
@@ -46,26 +48,57 @@ pub enum Output {
     Message(String),
 }
 
+/// 接続ごとの状態（変数・autocommit など）
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// @変数（名前は小文字）
+    pub user_vars: HashMap<String, Value>,
+    /// SET で変えたシステム変数（名前は小文字）
+    pub sys_vars: HashMap<String, Value>,
+    pub autocommit: bool,
+    pub fk_checks: bool,
+    pub last_insert_id: i64,
+    /// 直前の文で変わった行数（ROW_COUNT()）
+    pub row_count: i64,
+}
+
+impl Default for Session {
+    fn default() -> Session {
+        Session {
+            user_vars: HashMap::new(),
+            sys_vars: HashMap::new(),
+            autocommit: true,
+            fk_checks: true,
+            last_insert_id: 0,
+            row_count: -1,
+        }
+    }
+}
+
 pub struct Database {
     pager: pager::Pager,
     catalog: catalog::Catalog,
-    /// BEGIN の後か
+    /// トランザクションの途中か（BEGIN の後、または autocommit = 0）
     in_txn: bool,
     /// このトランザクションで書き込む時刻（履歴用）
     txn_ts: Option<i64>,
+    /// SAVEPOINT
+    savepoints: Vec<(String, pager::Savepoint)>,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
     notes: Option<Vec<String>>,
-    /// 最後の INSERT で AUTO_INCREMENT が作った最初の値
-    last_insert_id: i64,
-    /// 外部キーを確かめるか（SET FOREIGN_KEY_CHECKS）
-    fk_checks: bool,
+    /// データベース名（ファイル名から。USE や データベース名.表名 で使う）
+    db_name: String,
+    /// 今の接続の状態
+    pub session: Session,
 }
 
 impl Database {
     /// データファイルを開く（無ければ作る）。前回落ちていたら直してから開く。
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
+        let path = path.as_ref();
+        let db_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "hakodb".into());
         let mut pager = pager::Pager::open(path)?;
         let catalog = catalog::Catalog::load(&mut pager)?;
         Ok(Database {
@@ -73,20 +106,29 @@ impl Database {
             catalog,
             in_txn: false,
             txn_ts: None,
+            savepoints: Vec::new(),
             ctes: Vec::new(),
             notes: None,
-            last_insert_id: 0,
-            fk_checks: true,
+            db_name,
+            session: Session::default(),
         })
+    }
+
+    pub fn database_name(&self) -> &str {
+        &self.db_name
+    }
+
+    pub fn set_database_name(&mut self, name: &str) {
+        self.db_name = name.to_string();
     }
 
     /// 最後の INSERT で AUTO_INCREMENT が作った最初の値（LAST_INSERT_ID()）
     pub fn last_insert_id(&self) -> i64 {
-        self.last_insert_id
+        self.session.last_insert_id
     }
 
     pub(crate) fn set_last_insert_id(&mut self, id: i64) {
-        self.last_insert_id = id;
+        self.session.last_insert_id = id;
         eval::LAST_INSERT_ID.with(|c| c.set(id));
     }
 
@@ -100,15 +142,52 @@ impl Database {
         Ok(())
     }
 
+    fn commit_txn(&mut self) -> Result<()> {
+        self.in_txn = false;
+        self.txn_ts = None;
+        self.savepoints.clear();
+        if let Err(e) = self.pager.commit() {
+            self.pager.rollback()?;
+            self.reload_catalog()?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn rollback_txn(&mut self) -> Result<()> {
+        self.in_txn = false;
+        self.txn_ts = None;
+        self.savepoints.clear();
+        self.pager.rollback()?;
+        self.reload_catalog()
+    }
+
     /// 1 つの文を実行する。
-    /// BEGIN の外では、文ごとに確定する（失敗したら何も変わらない）。
-    /// BEGIN の中で文が失敗したら、その文の変更だけを取り消す。
+    /// トランザクションの外では、文ごとに確定する（失敗したら何も変わらない）。
+    /// トランザクションの中で文が失敗したら、その文の変更だけを取り消す。
     pub fn execute_statement(&mut self, stmt: Statement) -> Result<Output> {
-        eval::LAST_INSERT_ID.with(|c| c.set(self.last_insert_id));
+        // 式の計算で使う変数を用意する
+        eval::LAST_INSERT_ID.with(|c| c.set(self.session.last_insert_id));
+        eval::ROW_COUNT.with(|c| c.set(self.session.row_count));
+        let vars = std::mem::take(&mut self.session.user_vars);
+        eval::USER_VARS.with(|v| *v.borrow_mut() = vars);
+        eval::SYS_VARS.with(|v| *v.borrow_mut() = self.system_variables());
+        let res = self.execute_inner(stmt);
+        self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        self.session.row_count = match &res {
+            Ok(Output::Affected(n)) => *n as i64,
+            Ok(Output::Rows { .. }) => -1,
+            _ => 0,
+        };
+        res
+    }
+
+    fn execute_inner(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::Begin => {
+                // MySQL と同じく、途中のトランザクションは確定してから始める
                 if self.in_txn {
-                    return error::exec_err("既にトランザクションの途中です（COMMIT か ROLLBACK で終えてください）");
+                    self.commit_txn()?;
                 }
                 self.in_txn = true;
                 self.txn_ts = None;
@@ -118,31 +197,56 @@ impl Database {
                 if !self.in_txn {
                     return Ok(Output::Message("トランザクションの外です（何もしませんでした）".into()));
                 }
-                self.in_txn = false;
-                self.txn_ts = None;
-                if let Err(e) = self.pager.commit() {
-                    self.pager.rollback()?;
-                    self.reload_catalog()?;
-                    return Err(e);
-                }
+                self.commit_txn()?;
                 Ok(Output::Message("確定しました".into()))
             }
             Statement::Rollback => {
                 if !self.in_txn {
                     return Ok(Output::Message("トランザクションの外です（何もしませんでした）".into()));
                 }
-                self.in_txn = false;
-                self.txn_ts = None;
-                self.pager.rollback()?;
-                self.reload_catalog()?;
+                self.rollback_txn()?;
                 Ok(Output::Message("取り消しました".into()))
             }
+            Statement::Savepoint(name) => {
+                if self.in_txn {
+                    self.savepoints.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                    let sp = self.pager.savepoint();
+                    self.savepoints.push((name.clone(), sp));
+                }
+                Ok(Output::Message(format!("SAVEPOINT {name} を作りました")))
+            }
+            Statement::RollbackTo(name) => {
+                let Some(pos) = self.savepoints.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+                    return error::exec_err(format!("SAVEPOINT {name} がありません"));
+                };
+                self.savepoints.truncate(pos + 1);
+                self.pager.restore_savepoint(&self.savepoints[pos].1);
+                self.reload_catalog()?;
+                Ok(Output::Message(format!("SAVEPOINT {name} まで戻しました")))
+            }
+            Statement::ReleaseSavepoint(name) => {
+                let Some(pos) = self.savepoints.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+                    return error::exec_err(format!("SAVEPOINT {name} がありません"));
+                };
+                self.savepoints.truncate(pos);
+                Ok(Output::Message(format!("SAVEPOINT {name} を消しました")))
+            }
             stmt => {
+                let was_autocommit = self.session.autocommit;
+                // autocommit = 0 なら、最初の文でトランザクションを始める
+                if !self.session.autocommit && !self.in_txn && !matches!(stmt, Statement::Set(_)) {
+                    self.in_txn = true;
+                    self.txn_ts = None;
+                }
                 self.pager.begin_statement();
                 let res = self.run(stmt);
                 match res {
                     Ok(o) => {
                         self.pager.end_statement();
+                        // SET autocommit = 1 にしたら、途中のトランザクションを確定する
+                        if self.session.autocommit && !was_autocommit && self.in_txn {
+                            self.commit_txn()?;
+                        }
                         if !self.in_txn {
                             self.txn_ts = None;
                             if let Err(e) = self.pager.commit() {
@@ -168,10 +272,15 @@ impl Database {
 
     /// SQL（; 区切りで複数可）を実行する。最初のエラーで止まる。
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
-        parse(sql)?
-            .into_iter()
-            .map(|s| self.execute_statement(s))
-            .collect()
+        parse(sql)?.into_iter().map(|s| self.execute_statement(s)).collect()
+    }
+
+    /// 接続が切れたとき：確定していない変更を捨てる
+    pub fn abandon_transaction(&mut self) -> Result<()> {
+        if self.in_txn {
+            self.rollback_txn()?;
+        }
+        Ok(())
     }
 
     /// ファイルのページ数（確認用）

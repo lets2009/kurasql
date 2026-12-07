@@ -25,6 +25,7 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = Parser {
         toks: tokenize(sql)?,
         pos: 0,
+        params: 0,
     };
     let e = p.expr()?;
     if p.peek() != &Token::Eof {
@@ -35,9 +36,15 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
 
 /// SQL（; 区切りで複数可）を解析する
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
+    Ok(parse_with_params(sql)?.0)
+}
+
+/// SQL を解析し、? の数も返す（プリペアド文用）
+pub fn parse_with_params(sql: &str) -> Result<(Vec<Statement>, usize)> {
     let mut p = Parser {
         toks: tokenize(sql)?,
         pos: 0,
+        params: 0,
     };
     let mut out = Vec::new();
     loop {
@@ -50,12 +57,14 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
             return p.err("; か文の終わり");
         }
     }
-    Ok(out)
+    Ok((out, p.params))
 }
 
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// ? の数
+    params: usize,
 }
 
 impl Parser {
@@ -136,6 +145,17 @@ impl Parser {
         }
     }
 
+    /// 表の名前（データベース名.表名 も可）
+    fn table_name(&mut self) -> Result<String> {
+        let a = self.ident()?;
+        if self.peek() == &Token::Dot && matches!(self.peek_at(1), Token::Ident(_) | Token::QIdent(_)) {
+            self.advance();
+            let b = self.ident()?;
+            return Ok(format!("{a}.{b}"));
+        }
+        Ok(a)
+    }
+
     /// 予約語でない名前が次にあるか（AS を省いた別名用）
     fn at_plain_name(&self) -> bool {
         match self.peek() {
@@ -174,7 +194,10 @@ impl Parser {
             } else {
                 false
             };
-            let names = self.ident_list()?;
+            let mut names = vec![self.table_name()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.table_name()?);
+            }
             self.eat_kw("RESTRICT");
             self.eat_kw("CASCADE");
             return Ok(Statement::DropTable { names, if_exists });
@@ -189,9 +212,9 @@ impl Parser {
             }
             let mut pairs = Vec::new();
             loop {
-                let a = self.ident()?;
+                let a = self.table_name()?;
                 self.expect_kw("TO")?;
-                pairs.push((a, self.ident()?));
+                pairs.push((a, self.table_name()?));
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -200,11 +223,29 @@ impl Parser {
         }
         if self.eat_kw("TRUNCATE") {
             self.eat_kw("TABLE");
-            return Ok(Statement::Truncate(self.ident()?));
+            return Ok(Statement::Truncate(self.table_name()?));
         }
         if self.eat_kw("INSERT") {
-            self.expect_kw("INTO")?;
-            return self.insert();
+            let ignore = self.eat_kw("IGNORE");
+            self.eat_kw("INTO");
+            return self.insert(false, ignore);
+        }
+        if self.eat_kw("REPLACE") {
+            self.eat_kw("INTO");
+            return self.insert(true, false);
+        }
+        if self.eat_kw("SET") {
+            return self.set_statement();
+        }
+        if self.eat_kw("SAVEPOINT") {
+            return Ok(Statement::Savepoint(self.ident()?));
+        }
+        if self.eat_kw("RELEASE") {
+            self.expect_kw("SAVEPOINT")?;
+            return Ok(Statement::ReleaseSavepoint(self.ident()?));
+        }
+        if self.eat_kw("USE") {
+            return Ok(Statement::Use(self.ident()?));
         }
         if self.at_query() || (self.peek() == &Token::LParen && matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("SELECT") || s.eq_ignore_ascii_case("WITH"))) {
             return Ok(Statement::Select(Box::new(self.select()?)));
@@ -213,10 +254,19 @@ impl Parser {
             return self.update();
         }
         if self.eat_kw("DELETE") {
+            self.eat_kw("LOW_PRIORITY");
+            self.eat_kw("QUICK");
+            if self.eat_kw("IGNORE") {
+                return syntax_err("DELETE IGNORE はまだ使えません");
+            }
             self.expect_kw("FROM")?;
-            let table = self.ident()?;
+            let table = self.table_name()?;
+            if self.is_kw("JOIN") || self.is_kw("USING") || self.peek() == &Token::Comma {
+                return syntax_err("複数の表をまたぐ DELETE はまだ使えません（サブクエリで書けます）");
+            }
             let where_ = self.opt_where()?;
-            return Ok(Statement::Delete { table, where_ });
+            let (order_by, limit) = self.order_limit()?;
+            return Ok(Statement::Delete { table, where_, order_by, limit });
         }
         if self.eat_kw("EXPLAIN") {
             return Ok(Statement::Explain(Box::new(self.statement()?)));
@@ -224,6 +274,10 @@ impl Parser {
         if self.eat_kw("BEGIN") || (self.is_kw("START") && self.is_kw_at(1, "TRANSACTION")) {
             if self.eat_kw("START") {
                 self.advance();
+                // READ ONLY・READ WRITE・WITH CONSISTENT SNAPSHOT は受け取って捨てる
+                while !matches!(self.peek(), Token::Semi | Token::Eof) {
+                    self.advance();
+                }
             } else if !self.eat_kw("WORK") {
                 self.eat_kw("TRANSACTION");
             }
@@ -235,6 +289,10 @@ impl Parser {
         }
         if self.eat_kw("ROLLBACK") {
             self.eat_kw("WORK");
+            if self.eat_kw("TO") {
+                self.eat_kw("SAVEPOINT");
+                return Ok(Statement::RollbackTo(self.ident()?));
+            }
             return Ok(Statement::Rollback);
         }
         if self.eat_kw("PURGE") {
@@ -245,32 +303,145 @@ impl Parser {
             return Ok(Statement::PurgeHistory { table, before });
         }
         if self.eat_kw("SHOW") {
-            self.eat_kw("FULL");
-            if self.eat_kw("TABLES") {
-                return Ok(Statement::ShowTables);
+            let inner = self.show()?;
+            if self.eat_kw("LIKE") {
+                return Ok(Statement::ShowFiltered(Box::new(inner), ShowFilter::Like(self.string()?)));
             }
-            if self.eat_kw("CREATE") {
-                self.expect_kw("TABLE")?;
-                return Ok(Statement::ShowCreateTable(self.ident()?));
+            if self.eat_kw("WHERE") {
+                return Ok(Statement::ShowFiltered(Box::new(inner), ShowFilter::Where(self.expr()?)));
             }
-            if self.eat_kw("COLUMNS") || self.eat_kw("FIELDS") {
-                if !self.eat_kw("FROM") {
-                    self.expect_kw("IN")?;
-                }
-                return Ok(Statement::ShowColumns(self.ident()?));
-            }
-            if self.eat_kw("INDEX") || self.eat_kw("INDEXES") || self.eat_kw("KEYS") {
-                if !self.eat_kw("FROM") {
-                    self.expect_kw("IN")?;
-                }
-                return Ok(Statement::ShowIndex(self.ident()?));
-            }
-            return self.err("TABLES・CREATE TABLE・COLUMNS・INDEX");
+            return Ok(inner);
         }
         if self.eat_kw("DESCRIBE") || self.eat_kw("DESC") {
-            return Ok(Statement::Describe(self.ident()?));
+            return Ok(Statement::Describe(self.table_name()?));
         }
         self.err("SQL 文（SELECT・INSERT・CREATE TABLE など）")
+    }
+
+    /// SHOW の後
+    fn show(&mut self) -> Result<Statement> {
+        self.eat_kw("FULL");
+        self.eat_kw("GLOBAL");
+        self.eat_kw("SESSION");
+        let from_db = |p: &mut Parser| -> Result<()> {
+            if p.eat_kw("FROM") || p.eat_kw("IN") {
+                p.ident()?;
+            }
+            Ok(())
+        };
+        if self.eat_kw("TABLES") {
+            from_db(self)?;
+            return Ok(Statement::ShowTables);
+        }
+        if self.eat_kw("DATABASES") || self.eat_kw("SCHEMAS") {
+            return Ok(Statement::ShowDatabases);
+        }
+        if self.eat_kw("VARIABLES") {
+            return Ok(Statement::ShowVariables);
+        }
+        if self.eat_kw("CREATE") {
+            self.expect_kw("TABLE")?;
+            return Ok(Statement::ShowCreateTable(self.table_name()?));
+        }
+        if self.eat_kw("COLUMNS") || self.eat_kw("FIELDS") {
+            if !self.eat_kw("FROM") {
+                self.expect_kw("IN")?;
+            }
+            let t = self.table_name()?;
+            from_db(self)?;
+            return Ok(Statement::ShowColumns(t));
+        }
+        if self.eat_kw("INDEX") || self.eat_kw("INDEXES") || self.eat_kw("KEYS") {
+            if !self.eat_kw("FROM") {
+                self.expect_kw("IN")?;
+            }
+            let t = self.table_name()?;
+            from_db(self)?;
+            return Ok(Statement::ShowIndex(t));
+        }
+        if self.eat_kw("WARNINGS") || self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
+            || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS")
+        {
+            // 中身の無い結果を返すだけ
+            from_db(self)?;
+            return Ok(Statement::Select(Box::new(Parser::empty_select())));
+        }
+        self.err("TABLES・DATABASES・CREATE TABLE・COLUMNS・INDEX・VARIABLES")
+    }
+
+    /// 0 行を返す SELECT（SHOW WARNINGS など用）
+    fn empty_select() -> Select {
+        let mut p = Parser { toks: tokenize("SELECT 1 FROM DUAL WHERE FALSE").unwrap(), pos: 0, params: 0 };
+        p.select().unwrap()
+    }
+
+    /// SET @x = 1, autocommit = 0, NAMES utf8mb4 COLLATE x, ...
+    fn set_statement(&mut self) -> Result<Statement> {
+        let mut items = Vec::new();
+        if self.eat_kw("TRANSACTION") || (self.is_kw("SESSION") && self.is_kw_at(1, "TRANSACTION")) {
+            // SET [SESSION] TRANSACTION ISOLATION LEVEL ... は受け取って捨てる
+            while !matches!(self.peek(), Token::Semi | Token::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Set(items));
+        }
+        loop {
+            if self.eat_kw("NAMES") {
+                let cs = if matches!(self.peek(), Token::Str(_)) { self.string()? } else { self.ident()? };
+                if self.eat_kw("COLLATE") {
+                    let co = if matches!(self.peek(), Token::Str(_)) { self.string()? } else { self.ident()? };
+                    items.push((SetTarget::System("collation_connection".into()), Expr::Literal(Value::Text(co))));
+                }
+                items.push((SetTarget::System("names".into()), Expr::Literal(Value::Text(cs))));
+            } else if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
+                self.advance();
+                self.advance();
+                let cs = if matches!(self.peek(), Token::Str(_)) { self.string()? } else { self.ident()? };
+                items.push((SetTarget::System("names".into()), Expr::Literal(Value::Text(cs))));
+            } else {
+                let target = match self.advance() {
+                    Token::UserVar(v) => SetTarget::User(v),
+                    Token::SysVar(v) => SetTarget::System(v),
+                    Token::Ident(v) => {
+                        let lv = v.to_ascii_lowercase();
+                        if matches!(lv.as_str(), "session" | "global" | "local" | "persist") {
+                            SetTarget::System(self.ident()?)
+                        } else {
+                            SetTarget::System(v)
+                        }
+                    }
+                    t => return syntax_err(format!("SET の後に変数が必要ですが '{t}' がありました")),
+                };
+                if !self.eat(&Token::Eq) {
+                    self.expect(&Token::Assign)?;
+                }
+                // SET x = ON のような書き方
+                let e = match self.peek().clone() {
+                    Token::Ident(w) if ["ON", "OFF", "DEFAULT"].iter().any(|k| k.eq_ignore_ascii_case(&w)) && matches!(target, SetTarget::System(_)) => {
+                        self.advance();
+                        Expr::Literal(Value::Text(w.to_ascii_uppercase()))
+                    }
+                    _ => self.expr()?,
+                };
+                items.push((target, e));
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Set(items))
+    }
+
+    /// [ORDER BY ...] [LIMIT n]（UPDATE・DELETE 用）
+    fn order_limit(&mut self) -> Result<OrderLimit> {
+        let order = if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            self.order_list()?
+        } else {
+            Vec::new()
+        };
+        let limit = if self.eat_kw("LIMIT") { Some(self.uint()?) } else { None };
+        Ok((order, limit))
     }
 
     fn opt_if_not_exists(&mut self) -> Result<bool> {
@@ -285,7 +456,7 @@ impl Parser {
 
     fn create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.opt_if_not_exists()?;
-        let name = self.ident()?;
+        let name = self.table_name()?;
         let mut ct = CreateTable {
             name,
             columns: Vec::new(),
@@ -297,7 +468,7 @@ impl Parser {
             as_select: None,
         };
         if self.eat_kw("LIKE") {
-            ct.like = Some(self.ident()?);
+            ct.like = Some(self.table_name()?);
             return Ok(Statement::CreateTable(Box::new(ct)));
         }
         if self.peek() == &Token::LParen && !self.columns_then_select() {
@@ -399,7 +570,7 @@ impl Parser {
 
     /// REFERENCES 表 (列, ...) [ON DELETE ...] [ON UPDATE ...]
     fn references(&mut self) -> Result<FkRef> {
-        let table = self.ident()?;
+        let table = self.table_name()?;
         let columns = self.index_columns()?;
         let mut r = FkRef {
             table,
@@ -550,7 +721,7 @@ impl Parser {
     }
 
     fn alter_table(&mut self) -> Result<Statement> {
-        let table = self.ident()?;
+        let table = self.table_name()?;
         let mut actions = Vec::new();
         loop {
             let a = if self.eat_kw("ADD") {
@@ -693,7 +864,7 @@ impl Parser {
             self.ident()?;
         }
         self.expect_kw("ON")?;
-        let table = self.ident()?;
+        let table = self.table_name()?;
         let columns = self.index_columns()?;
         if self.eat_kw("USING") {
             self.ident()?;
@@ -706,52 +877,104 @@ impl Parser {
         })
     }
 
-    fn insert(&mut self) -> Result<Statement> {
-        let table = self.ident()?;
-        let columns = if self.eat(&Token::LParen) {
-            let mut cs = Vec::new();
-            loop {
-                cs.push(self.ident()?);
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
-            }
-            self.expect(&Token::RParen)?;
-            Some(cs)
-        } else {
-            None
-        };
-        if self.at_query() || self.peek() == &Token::LParen && self.columns_then_select() {
-            return Ok(Statement::Insert {
-                table,
-                columns,
-                source: InsertSource::Select(Box::new(self.select()?)),
-            });
-        }
-        if !self.eat_kw("VALUES") && !self.eat_kw("VALUE") {
-            return self.err("VALUES か SELECT");
-        }
-        let mut rows = Vec::new();
-        loop {
-            self.expect(&Token::LParen)?;
+    fn insert(&mut self, replace: bool, ignore: bool) -> Result<Statement> {
+        let table = self.table_name()?;
+        let mut ins = Insert { table, columns: None, source: InsertSource::Values(Vec::new()), replace, ignore, on_dup: None };
+        let mut alias = None;
+        if self.eat_kw("SET") {
+            // INSERT INTO t SET a = 1, b = 2
+            let mut cols = Vec::new();
             let mut row = Vec::new();
             loop {
+                cols.push(self.ident()?);
+                self.expect(&Token::Eq)?;
                 row.push(self.expr()?);
                 if !self.eat(&Token::Comma) {
                     break;
                 }
             }
-            self.expect(&Token::RParen)?;
-            rows.push(row);
-            if !self.eat(&Token::Comma) {
-                break;
+            ins.columns = Some(cols);
+            ins.source = InsertSource::Values(vec![row]);
+        } else {
+            if self.peek() == &Token::LParen && !self.columns_then_select() {
+                self.advance();
+                let mut cs = Vec::new();
+                if !self.eat(&Token::RParen) {
+                    loop {
+                        cs.push(self.ident()?);
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                }
+                ins.columns = Some(cs);
+            }
+            if self.at_query() || self.peek() == &Token::LParen {
+                ins.source = InsertSource::Select(Box::new(self.select()?));
+            } else {
+                if !self.eat_kw("VALUES") && !self.eat_kw("VALUE") {
+                    if self.eat_kw("DEFAULT") {
+                        self.expect_kw("VALUES")?;
+                        ins.columns = Some(Vec::new());
+                        ins.source = InsertSource::Values(vec![vec![]]);
+                        return self.on_duplicate(ins, None);
+                    }
+                    return self.err("VALUES か SELECT");
+                }
+                let mut rows = Vec::new();
+                loop {
+                    self.eat_kw("ROW");
+                    self.expect(&Token::LParen)?;
+                    let mut row = Vec::new();
+                    if !self.eat(&Token::RParen) {
+                        loop {
+                            row.push(self.expr()?);
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    }
+                    rows.push(row);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                ins.source = InsertSource::Values(rows);
+                // VALUES (...) AS new
+                if self.is_kw("AS") {
+                    self.advance();
+                    alias = Some(self.ident()?);
+                    if self.peek() == &Token::LParen {
+                        return syntax_err("AS 別名 (列, ...) の書き方はまだ使えません");
+                    }
+                }
             }
         }
-        Ok(Statement::Insert {
-            table,
-            columns,
-            source: InsertSource::Values(rows),
-        })
+        self.on_duplicate(ins, alias)
+    }
+
+    fn on_duplicate(&mut self, mut ins: Insert, alias: Option<String>) -> Result<Statement> {
+        if self.eat_kw("ON") {
+            self.expect_kw("DUPLICATE")?;
+            self.expect_kw("KEY")?;
+            self.expect_kw("UPDATE")?;
+            let mut assigns = Vec::new();
+            loop {
+                let mut c = self.ident()?;
+                if self.eat(&Token::Dot) {
+                    c = self.ident()?;
+                }
+                self.expect(&Token::Eq)?;
+                assigns.push((c, self.expr()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            ins.on_dup = Some((alias, assigns));
+        }
+        Ok(Statement::Insert(Box::new(ins)))
     }
 
     fn at_query(&self) -> bool {
@@ -1029,7 +1252,7 @@ impl Parser {
             }
             return Ok(item);
         }
-        let name = self.ident()?;
+        let name = self.table_name()?;
         // 履歴：AS OF 時刻 / ALL VERSIONS / FOR SYSTEM_TIME ...
         let mut version = VersionSpec::Current;
         if self.is_kw("AS") && self.is_kw_at(1, "OF") {
@@ -1067,11 +1290,24 @@ impl Parser {
     }
 
     fn update(&mut self) -> Result<Statement> {
-        let table = self.ident()?;
+        self.eat_kw("LOW_PRIORITY");
+        if self.eat_kw("IGNORE") {
+            return syntax_err("UPDATE IGNORE はまだ使えません");
+        }
+        let table = self.table_name()?;
+        if self.at_plain_name() {
+            self.ident()?;
+        }
+        if self.is_kw("JOIN") || self.is_kw("INNER") || self.is_kw("LEFT") || self.peek() == &Token::Comma {
+            return syntax_err("複数の表をまたぐ UPDATE はまだ使えません（サブクエリで書けます）");
+        }
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
         loop {
-            let c = self.ident()?;
+            let mut c = self.ident()?;
+            if self.eat(&Token::Dot) {
+                c = self.ident()?;
+            }
             self.expect(&Token::Eq)?;
             assignments.push((c, self.expr()?));
             if !self.eat(&Token::Comma) {
@@ -1079,11 +1315,8 @@ impl Parser {
             }
         }
         let where_ = self.opt_where()?;
-        Ok(Statement::Update {
-            table,
-            assignments,
-            where_,
-        })
+        let (order_by, limit) = self.order_limit()?;
+        Ok(Statement::Update { table, assignments, where_, order_by, limit })
     }
 
     fn opt_where(&mut self) -> Result<Option<Expr>> {
@@ -1408,6 +1641,22 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Literal(Value::Blob(b)))
             }
+            Token::UserVar(v) => {
+                self.advance();
+                if self.eat(&Token::Assign) {
+                    return Ok(Expr::AssignVar(v, Box::new(self.expr()?)));
+                }
+                Ok(Expr::UserVar(v))
+            }
+            Token::SysVar(v) => {
+                self.advance();
+                Ok(Expr::SysVar(v))
+            }
+            Token::Param => {
+                self.advance();
+                self.params += 1;
+                Ok(Expr::Param(self.params - 1))
+            }
             Token::Str(s) => {
                 self.advance();
                 Ok(Expr::Literal(Value::Text(s)))
@@ -1437,6 +1686,13 @@ impl Parser {
                         return Ok(Expr::Exists(Box::new(q)));
                     }
                     "CASE" => return self.case_expr(),
+                    // ON DUPLICATE KEY UPDATE の VALUES(列)
+                    "VALUES" if self.peek() == &Token::LParen => {
+                        self.advance();
+                        let c = self.ident()?;
+                        self.expect(&Token::RParen)?;
+                        return Ok(Self::func("VALUES", vec![Expr::col(&c)]));
+                    }
                     // INSERT の VALUES (DEFAULT)・UPDATE SET x = DEFAULT
                     "DEFAULT" if self.peek() != &Token::LParen => return Ok(Self::func("DEFAULT", vec![])),
                     // DATE '2026-12-01' などの書き方

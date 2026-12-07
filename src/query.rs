@@ -719,6 +719,13 @@ impl Database {
     fn make_source(&mut self, f: FromItem, history: bool) -> Result<Src> {
         let (alias, scope, data) = match f.source {
             Source::Table { name, version } => {
+                let name = if name.contains('.') { self.norm_table(&name)? } else { name };
+                if let Some(tb) = name.strip_prefix("information_schema.") {
+                    let (h, rows) = self.info_schema_table(tb)?;
+                    let alias = f.alias.unwrap_or_else(|| tb.to_string());
+                    let scope = Scope::named(Some(&alias), h);
+                    return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on });
+                }
                 if let Some(c) = self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(&name)) {
                     if !matches!(version, VersionSpec::Current) {
                         return exec_err(format!("WITH の表 {name} に履歴の指定は使えません"));

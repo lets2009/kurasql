@@ -69,6 +69,13 @@ struct Undo {
     header_dirty: bool,
 }
 
+/// SAVEPOINT の時点の、確定していない変更の控え
+pub struct Savepoint {
+    pages: HashMap<PageId, Box<PageBuf>>,
+    header: Header,
+    header_dirty: bool,
+}
+
 pub struct Pager {
     file: File,
     wal_path: PathBuf,
@@ -312,6 +319,34 @@ impl Pager {
             self.h = u.header;
             self.header_dirty = u.header_dirty;
         }
+    }
+
+    // ---------- SAVEPOINT ----------
+
+    pub fn savepoint(&self) -> Savepoint {
+        Savepoint {
+            pages: self.dirty.iter().map(|id| (*id, self.cache[id].clone())).collect(),
+            header: self.h,
+            header_dirty: self.header_dirty,
+        }
+    }
+
+    pub fn restore_savepoint(&mut self, sp: &Savepoint) {
+        // 控えの後で書き換えたページは、ファイルの内容（控えの時点で未変更）に戻す
+        let now: Vec<PageId> = self.dirty.iter().copied().collect();
+        for id in now {
+            if !sp.pages.contains_key(&id) {
+                self.cache.remove(&id);
+                self.dirty.remove(&id);
+            }
+        }
+        for (id, b) in &sp.pages {
+            self.cache.insert(*id, b.clone());
+            self.dirty.insert(*id);
+        }
+        self.h = sp.header;
+        self.header_dirty = sp.header_dirty;
+        self.undo = None;
     }
 
     // ---------- 確定・取り消し ----------
