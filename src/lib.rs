@@ -29,6 +29,7 @@ pub(crate) mod sha;
 pub mod time;
 pub mod value;
 mod viewdml;
+pub mod nl;
 mod notify;
 pub mod txn;
 mod jsontable;
@@ -439,6 +440,11 @@ impl Database {
 
     /// SQL（; 区切りで複数可）を実行する。最初のエラーで止まる。
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
+        // 日本語で始まる文は、普段の言葉の問い合わせとして読む
+        if nl::is_natural(sql) {
+            let (q, out) = self.ask(sql)?;
+            return Ok(vec![Output::Message(format!("解釈：{q}")), out]);
+        }
         parse(sql)?.into_iter().map(|s| self.execute_statement(s)).collect()
     }
 

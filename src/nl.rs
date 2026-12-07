@@ -1,0 +1,887 @@
+//! 普段の言葉での問い合わせ（日本語のお願いを SQL に直す。今は読み取りだけ）。
+//!
+//! 例：「商品から値段が100円以下のものを抽出してほしい、先頭10件だけ出して」
+//!   → SELECT * FROM `商品` WHERE `価格` <= 100 LIMIT 10
+//!
+//! 読み方（規則で読む。AI は使わない）：
+//!   1. 文の中から実在する表の名前を探す（無ければ、出てくる列の名前から表を決める）
+//!   2. その表の列名・別名（列のコメントの「別名：値段、金額」）・数・「」で囲んだ値・決まった言い回しを、
+//!      長いものから順に当てて語に切る（かな・全角半角・大文字小文字の違いは無視）
+//!   3. 「列 が 値 以下」→ 条件、「列 の 高い順」→ 並べ方、「先頭 10 件」→ 件数、「件数・合計・平均」→ 集計、
+//!      「列 ごと」→ まとめ、のように当てはめる
+//!   4. 名前の分からない値（りんご など）は、表の文字の列を実際に探して、入っている列を見つける
+//!
+//! 読めない語が残ったら、当て推量せずに知らせる。
+use crate::ast::Statement;
+use crate::error::{exec_err, DbError, Result};
+use crate::value::{fold, fold_with_map, DataType, Value};
+use crate::{Database, Output};
+
+/// SQL ではなく普段の言葉の文か（日本語で始まる）
+pub fn is_natural(text: &str) -> bool {
+    let t = text.trim_start();
+    match t.chars().next() {
+        // 数字で始まっても、日本語があれば普段の言葉（「1万円以下の商品」など）
+        Some(c) if c.is_ascii_digit() => !t.is_ascii(),
+        Some(c) => !c.is_ascii() && c != '　',
+        None => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ph {
+    Cmp(&'static str),
+    Order(bool),
+    /// 一番高い など（降順か）
+    Sup(bool),
+    LimitPre,
+    LimitUnit,
+    ValUnit,
+    Agg(&'static str),
+    Group,
+    Contains,
+    Starts,
+    Ends,
+    Null(bool),
+    Date(&'static str),
+    Kara,
+    Made,
+    Or,
+    /// が・は・の・を など
+    Particle(&'static str),
+    Filler,
+    Sql,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Table,
+    Col(String),
+    Num(String),
+    Str(String),
+    Word(String),
+    P(Ph),
+}
+
+/// 言い回しの表（書いた形のまま。比べるときは fold する）
+const PHRASES: &[(&str, Ph)] = &[
+    ("以下", Ph::Cmp("<=")),
+    ("以上", Ph::Cmp(">=")),
+    ("未満", Ph::Cmp("<")),
+    ("より小さい", Ph::Cmp("<")),
+    ("より少ない", Ph::Cmp("<")),
+    ("より安い", Ph::Cmp("<")),
+    ("より低い", Ph::Cmp("<")),
+    ("より短い", Ph::Cmp("<")),
+    ("より前", Ph::Cmp("<")),
+    ("以前", Ph::Cmp("<=")),
+    ("を超える", Ph::Cmp(">")),
+    ("を超えた", Ph::Cmp(">")),
+    ("超え", Ph::Cmp(">")),
+    ("より大きい", Ph::Cmp(">")),
+    ("より多い", Ph::Cmp(">")),
+    ("より高い", Ph::Cmp(">")),
+    ("より長い", Ph::Cmp(">")),
+    ("より後", Ph::Cmp(">")),
+    ("より上", Ph::Cmp(">")),
+    ("以降", Ph::Cmp(">=")),
+    ("と同じ", Ph::Cmp("=")),
+    ("に等しい", Ph::Cmp("=")),
+    ("である", Ph::Cmp("=")),
+    ("以外", Ph::Cmp("<>")),
+    ("でない", Ph::Cmp("<>")),
+    ("じゃない", Ph::Cmp("<>")),
+    ("ではない", Ph::Cmp("<>")),
+    ("高い順", Ph::Order(true)),
+    ("大きい順", Ph::Order(true)),
+    ("多い順", Ph::Order(true)),
+    ("新しい順", Ph::Order(true)),
+    ("長い順", Ph::Order(true)),
+    ("降順", Ph::Order(true)),
+    ("安い順", Ph::Order(false)),
+    ("低い順", Ph::Order(false)),
+    ("小さい順", Ph::Order(false)),
+    ("少ない順", Ph::Order(false)),
+    ("古い順", Ph::Order(false)),
+    ("短い順", Ph::Order(false)),
+    ("昇順", Ph::Order(false)),
+    ("順", Ph::Order(false)),
+    ("一番高い", Ph::Sup(true)),
+    ("最も高い", Ph::Sup(true)),
+    ("一番大きい", Ph::Sup(true)),
+    ("一番多い", Ph::Sup(true)),
+    ("一番新しい", Ph::Sup(true)),
+    ("最新", Ph::Sup(true)),
+    ("一番安い", Ph::Sup(false)),
+    ("最も安い", Ph::Sup(false)),
+    ("一番小さい", Ph::Sup(false)),
+    ("一番少ない", Ph::Sup(false)),
+    ("一番古い", Ph::Sup(false)),
+    ("先頭", Ph::LimitPre),
+    ("上位", Ph::LimitPre),
+    ("最初の", Ph::LimitPre),
+    ("トップ", Ph::LimitPre),
+    ("件", Ph::LimitUnit),
+    ("個", Ph::LimitUnit),
+    ("つ", Ph::LimitUnit),
+    ("行", Ph::LimitUnit),
+    ("位", Ph::LimitUnit),
+    ("円", Ph::ValUnit),
+    ("ドル", Ph::ValUnit),
+    ("%", Ph::ValUnit),
+    ("％", Ph::ValUnit),
+    ("歳", Ph::ValUnit),
+    ("才", Ph::ValUnit),
+    ("人", Ph::ValUnit),
+    ("回", Ph::ValUnit),
+    ("点", Ph::ValUnit),
+    ("kg", Ph::ValUnit),
+    ("件数", Ph::Agg("COUNT")),
+    ("何件", Ph::Agg("COUNT")),
+    ("何個", Ph::Agg("COUNT")),
+    ("何人", Ph::Agg("COUNT")),
+    ("いくつ", Ph::Agg("COUNT")),
+    ("総数", Ph::Agg("COUNT")),
+    ("数", Ph::Agg("COUNT")),
+    ("合計", Ph::Agg("SUM")),
+    ("総額", Ph::Agg("SUM")),
+    ("総計", Ph::Agg("SUM")),
+    ("平均", Ph::Agg("AVG")),
+    ("最大", Ph::Agg("MAX")),
+    ("最高", Ph::Agg("MAX")),
+    ("最小", Ph::Agg("MIN")),
+    ("最低", Ph::Agg("MIN")),
+    ("ごと", Ph::Group),
+    ("毎", Ph::Group),
+    ("別", Ph::Group),
+    ("を含む", Ph::Contains),
+    ("を含んだ", Ph::Contains),
+    ("が含まれる", Ph::Contains),
+    ("が入っている", Ph::Contains),
+    ("が入った", Ph::Contains),
+    ("で始まる", Ph::Starts),
+    ("から始まる", Ph::Starts),
+    ("で終わる", Ph::Ends),
+    ("が空でない", Ph::Null(false)),
+    ("が空", Ph::Null(true)),
+    ("が未入力", Ph::Null(true)),
+    ("今日", Ph::Date("今日")),
+    ("本日", Ph::Date("今日")),
+    ("昨日", Ph::Date("昨日")),
+    ("今週", Ph::Date("今週")),
+    ("先週", Ph::Date("先週")),
+    ("今月", Ph::Date("今月")),
+    ("先月", Ph::Date("先月")),
+    ("今年", Ph::Date("今年")),
+    ("去年", Ph::Date("去年")),
+    ("昨年", Ph::Date("去年")),
+    ("から", Ph::Kara),
+    ("まで", Ph::Made),
+    ("または", Ph::Or),
+    ("もしくは", Ph::Or),
+    ("か", Ph::Particle("か")),
+    ("が", Ph::Particle("が")),
+    ("は", Ph::Particle("は")),
+    ("を", Ph::Particle("を")),
+    ("の", Ph::Particle("の")),
+    ("に", Ph::Particle("に")),
+    ("で", Ph::Particle("で")),
+    ("と", Ph::Particle("と")),
+    ("や", Ph::Particle("と")),
+    ("、", Ph::Particle("と")),
+    (",", Ph::Particle("と")),
+    ("かつ", Ph::Particle("かつ")),
+    ("って", Ph::Particle("は")),
+    ("という", Ph::Particle("の")),
+    ("っていう", Ph::Particle("の")),
+    ("sqlにして", Ph::Sql),
+    ("sqlで", Ph::Sql),
+    ("sqlだと", Ph::Sql),
+    ("削除", Ph::Write),
+    ("消して", Ph::Write),
+    ("追加", Ph::Write),
+    ("登録", Ph::Write),
+    ("変更", Ph::Write),
+    ("更新", Ph::Write),
+    ("変えて", Ph::Write),
+    ("抽出してほしい", Ph::Filler),
+    ("抽出して", Ph::Filler),
+    ("抽出", Ph::Filler),
+    ("してほしい", Ph::Filler),
+    ("してください", Ph::Filler),
+    ("ください", Ph::Filler),
+    ("下さい", Ph::Filler),
+    ("見せて", Ph::Filler),
+    ("出して", Ph::Filler),
+    ("出す", Ph::Filler),
+    ("表示して", Ph::Filler),
+    ("表示", Ph::Filler),
+    ("教えて", Ph::Filler),
+    ("知りたい", Ph::Filler),
+    ("調べて", Ph::Filler),
+    ("探して", Ph::Filler),
+    ("一覧", Ph::Filler),
+    ("全部で", Ph::Filler),
+    ("全部", Ph::Filler),
+    ("全て", Ph::Filler),
+    ("すべて", Ph::Filler),
+    ("もの", Ph::Filler),
+    ("データ", Ph::Filler),
+    ("だけ", Ph::Filler),
+    ("ほしい", Ph::Filler),
+    ("欲しい", Ph::Filler),
+    ("して", Ph::Filler),
+    ("です", Ph::Filler),
+    ("ですか", Ph::Filler),
+    ("ある", Ph::Filler),
+    ("あります", Ph::Filler),
+    ("いる", Ph::Filler),
+    ("みて", Ph::Filler),
+    ("みたい", Ph::Filler),
+    ("ね", Ph::Filler),
+    ("よ", Ph::Filler),
+    ("？", Ph::Filler),
+    ("?", Ph::Filler),
+    ("。", Ph::Filler),
+    ("！", Ph::Filler),
+    ("!", Ph::Filler),
+    (" ", Ph::Filler),
+];
+
+/// 単語の区切りになる 1 文字（名前の分からない値は、ここまでを 1 語とする）
+fn is_break(c: char) -> bool {
+    matches!(c, 'が' | 'は' | 'を' | 'の' | 'に' | 'で' | 'と' | 'や' | 'も' | '、' | '。' | ',' | ' ' | '？' | '?' | '！' | '!' | '「' | '」' | '『' | '』')
+}
+
+fn quote_ident(n: &str) -> String {
+    format!("`{}`", n.replace('`', "``"))
+}
+
+fn quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''").replace('\\', "\\\\"))
+}
+
+/// 1 万・1,000・１２ などを数にする
+fn parse_num(s: &str) -> Option<String> {
+    let t: String = s.chars().filter(|c| *c != ',').collect();
+    let (num, mul) = if let Some(x) = t.strip_suffix('万') {
+        (x.to_string(), 10_000f64)
+    } else if let Some(x) = t.strip_suffix('千') {
+        (x.to_string(), 1_000f64)
+    } else {
+        (t.clone(), 1f64)
+    };
+    let v: f64 = num.parse().ok()?;
+    let r = v * mul;
+    Some(if r.fract() == 0.0 && r.abs() < 9e15 { format!("{}", r as i64) } else { format!("{r}") })
+}
+
+struct Dict {
+    /// (fold した名前, 何か)
+    names: Vec<(Vec<char>, Tok)>,
+}
+
+impl Dict {
+    fn longest(&self, s: &[char], i: usize) -> Option<(usize, Tok)> {
+        let mut best: Option<(usize, Tok)> = None;
+        for (n, t) in &self.names {
+            if !n.is_empty() && s.len() >= i + n.len() && s[i..i + n.len()] == n[..] && best.as_ref().is_none_or(|(l, _)| n.len() > *l) {
+                best = Some((n.len(), t.clone()));
+            }
+        }
+        best
+    }
+}
+
+/// 「入荷した」「登録された」のような言い方が、列の名前の頭（2 文字以上）と同じならその列
+fn column_by_stem(t: &crate::catalog::TableMeta, w: &str) -> Option<String> {
+    let f = fold(w);
+    let stem = ["された", "されている", "している", "した", "する", "の"].iter().find_map(|s| f.strip_suffix(&fold(s)))?;
+    if stem.chars().count() < 2 {
+        return None;
+    }
+    let hits: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| fold(&c.name).starts_with(stem)).collect();
+    (hits.len() == 1).then(|| hits[0].name.clone())
+}
+
+/// 列のコメントの「別名：値段、金額」から別名を取り出す
+fn aliases(comment: &str) -> Vec<String> {
+    let Some(i) = comment.find("別名") else { return Vec::new() };
+    let rest = comment[i + "別名".len()..].trim_start_matches([':', '：', ' ']);
+    rest.split(['、', ',', '，', ' ', '/', '・'])
+        .map(|w| w.trim().to_string())
+        .take_while(|w| !w.is_empty() && !w.contains(['。', '\n']))
+        .collect()
+}
+
+struct Query {
+    table: String,
+    select: Vec<String>,
+    conds: Vec<String>,
+    or_next: bool,
+    group: Vec<String>,
+    order: Vec<String>,
+    limit: Option<String>,
+}
+
+impl Database {
+    /// 普段の言葉の文を SQL にする（実行はしない）
+    pub fn natural_to_sql(&mut self, text: &str) -> Result<String> {
+        let (folded, map) = fold_with_map(text);
+        let orig: Vec<char> = text.chars().collect();
+        let fs: Vec<char> = folded.clone();
+
+        // 1. 表を決める（実在する表の名前、無ければ列の名前の当たりが多い表）
+        let mut best_t: Option<(usize, usize)> = None; // (表の番号, 名前の長さ)
+        for (ti, t) in self.catalog.tables.iter().enumerate() {
+            if !self.can_see(&t.name) {
+                continue;
+            }
+            let mut names = vec![t.name.clone()];
+            names.extend(aliases(&t.comment));
+            for n in names {
+                let f: Vec<char> = fold(&n).chars().collect();
+                if !f.is_empty() && fs.windows(f.len()).any(|w| w == f.as_slice()) && best_t.is_none_or(|(_, l)| f.len() > l) {
+                    best_t = Some((ti, f.len()));
+                }
+            }
+        }
+        let ti = match best_t {
+            Some((ti, _)) => ti,
+            None => {
+                let mut score: Vec<(usize, usize)> = Vec::new();
+                for (ti, t) in self.catalog.tables.iter().enumerate() {
+                    if !self.can_see(&t.name) {
+                        continue;
+                    }
+                    let hits = t
+                        .columns
+                        .iter()
+                        .filter(|c| {
+                            std::iter::once(c.name.clone()).chain(aliases(&c.comment)).any(|n| {
+                                let f: Vec<char> = fold(&n).chars().collect();
+                                f.len() > 1 && fs.windows(f.len()).any(|w| w == f.as_slice())
+                            })
+                        })
+                        .count();
+                    if hits > 0 {
+                        score.push((ti, hits));
+                    }
+                }
+                score.sort_by_key(|x| std::cmp::Reverse(x.1));
+                let visible: Vec<usize> = (0..self.catalog.tables.len()).filter(|&i| self.can_see(&self.catalog.tables[i].name)).collect();
+                match score.as_slice() {
+                    // 表が 1 つしか無ければ、その表
+                    [] if visible.len() == 1 => visible[0],
+                    [] => return exec_err("どの表のことか分かりませんでした（表の名前を入れてください）"),
+                    [a, b, ..] if a.1 == b.1 => {
+                        return exec_err(format!(
+                            "どの表のことか決められません（{} か {}）。表の名前を入れてください",
+                            self.catalog.tables[a.0].name, self.catalog.tables[b.0].name
+                        ))
+                    }
+                    [a, ..] => a.0,
+                }
+            }
+        };
+        let t = self.catalog.tables[ti].clone();
+
+        // 2. 語に切る
+        let mut dict = Dict { names: Vec::new() };
+        let mut tnames = vec![t.name.clone()];
+        tnames.extend(aliases(&t.comment));
+        for n in tnames {
+            dict.names.push((fold(&n).chars().collect(), Tok::Table));
+        }
+        for c in &t.columns {
+            dict.names.push((fold(&c.name).chars().collect(), Tok::Col(c.name.clone())));
+            for a in aliases(&c.comment) {
+                dict.names.push((fold(&a).chars().collect(), Tok::Col(c.name.clone())));
+            }
+        }
+        // 列の名前より言い回しを後に（同じ長さなら列の名前が勝つ）
+        for (p, ph) in PHRASES {
+            dict.names.push((fold(p).chars().collect(), Tok::P(*ph)));
+        }
+        let mut toks: Vec<Tok> = Vec::new();
+        let mut i = 0;
+        let src = |a: usize, b: usize| -> String {
+            // fold した位置 a..b を元の文字に戻す
+            let oa = map.get(a).copied().unwrap_or(orig.len());
+            let ob = map.get(b).copied().unwrap_or(orig.len());
+            orig[oa..ob].iter().collect()
+        };
+        while i < fs.len() {
+            let c = fs[i];
+            // 「」『』"" '' で囲んだ値
+            let close = match c {
+                '「' => Some('」'),
+                '『' => Some('』'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                '“' => Some('”'),
+                _ => None,
+            };
+            if let Some(cl) = close {
+                let st = i + 1;
+                let mut j = st;
+                while j < fs.len() && fs[j] != cl {
+                    j += 1;
+                }
+                let v = src(st, j);
+                // 「」で囲んだのが表や列の名前なら、その名前として扱う
+                let fv: Vec<char> = fold(&v).chars().collect();
+                match dict.names.iter().find(|(n, t)| *n == fv && !matches!(t, Tok::P(_))) {
+                    Some((_, t)) => toks.push(t.clone()),
+                    None => toks.push(Tok::Str(v)),
+                }
+                i = j + 1;
+                continue;
+            }
+            // 数
+            if c.is_ascii_digit() || (c == '-' && fs.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+                let st = i;
+                i += 1;
+                while i < fs.len() && (fs[i].is_ascii_digit() || fs[i] == '.' || fs[i] == ',') {
+                    i += 1;
+                }
+                if i < fs.len() && (fs[i] == '万' || fs[i] == '千') {
+                    i += 1;
+                }
+                let raw: String = fs[st..i].iter().collect();
+                match parse_num(&raw) {
+                    Some(n) => toks.push(Tok::Num(n)),
+                    None => toks.push(Tok::Word(raw)),
+                }
+                continue;
+            }
+            if let Some((len, tok)) = dict.longest(&fs, i) {
+                // 1 文字の助詞は、名前の分からない語の途中なら区切りにしない（「のり」など）
+                toks.push(tok);
+                i += len;
+                continue;
+            }
+            // 名前の分からない語：区切りの文字か、次の名前・言い回し・数の手前まで
+            let st = i;
+            i += 1;
+            while i < fs.len() && !is_break(fs[i]) && !fs[i].is_ascii_digit() && dict.longest(&fs, i).is_none_or(|(l, _)| l < 2) {
+                i += 1;
+            }
+            toks.push(Tok::Word(src(st, i)));
+        }
+
+        // 3. 組み立てる
+        if toks.contains(&Tok::P(Ph::Write)) {
+            return exec_err("普段の言葉で書けるのは、今は見る・数えるだけです（追加・変更・削除は SQL で書いてください）");
+        }
+        let mut q = Query { table: t.name.clone(), select: Vec::new(), conds: Vec::new(), or_next: false, group: Vec::new(), order: Vec::new(), limit: None };
+        let colty = |n: &str| t.columns.iter().find(|c| c.name == n).map(|c| c.ty);
+        let date_col = || -> Option<String> {
+            let v: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Date | DataType::DateTime)).collect();
+            (v.len() == 1).then(|| v[0].name.clone())
+        };
+        let lit = |tok: &Tok, col: Option<&str>| -> Option<String> {
+            match tok {
+                Tok::Num(n) => Some(if col.and_then(&colty) == Some(DataType::Text) { quote_str(n) } else { n.clone() }),
+                Tok::Str(s) | Tok::Word(s) => Some(quote_str(s)),
+                _ => None,
+            }
+        };
+        let mut used = vec![false; toks.len()];
+        let mut last_col: Option<String> = None;
+        let mut aggs: Vec<(String, Option<String>)> = Vec::new();
+        let mut k = 0;
+        // 値の後ろの単位（円 など）を飛ばす
+        let skip_unit = |toks: &[Tok], used: &mut [bool], j: usize| -> usize {
+            let mut j = j;
+            while j < toks.len() && toks[j] == Tok::P(Ph::ValUnit) {
+                used[j] = true;
+                j += 1;
+            }
+            j
+        };
+        while k < toks.len() {
+            let tk = toks[k].clone();
+            match tk {
+                Tok::Table => used[k] = true,
+                Tok::Col(ref c) => {
+                    used[k] = true;
+                    last_col = Some(c.clone());
+                    // 列 が/は/の 値 [単位] 比べ方
+                    let mut j = k + 1;
+                    if matches!(toks.get(j), Some(Tok::P(Ph::Particle("が" | "は" | "の" | "に")))) {
+                        j += 1;
+                    }
+                    if let Some(v) = toks.get(j).and_then(|x| lit(x, Some(c))) {
+                        let vj = j;
+                        let j2 = skip_unit(&toks, &mut used, j + 1);
+                        match toks.get(j2) {
+                            Some(Tok::P(Ph::Cmp(op))) => {
+                                q.add(format!("{} {op} {v}", quote_ident(c)));
+                                for x in &mut used[k..=j2] {
+                                    *x = true;
+                                }
+                                k = j2 + 1;
+                                continue;
+                            }
+                            Some(Tok::P(Ph::Kara)) => {
+                                // 列 が 値 から 値 まで
+                                let j3 = j2 + 1;
+                                if let Some(v2) = toks.get(j3).and_then(|x| lit(x, Some(c))) {
+                                    let j4 = skip_unit(&toks, &mut used, j3 + 1);
+                                    let end = if toks.get(j4) == Some(&Tok::P(Ph::Made)) { j4 } else { j4.saturating_sub(1) };
+                                    q.add(format!("{} BETWEEN {v} AND {v2}", quote_ident(c)));
+                                    for x in &mut used[k..=end.max(j3)] {
+                                        *x = true;
+                                    }
+                                    k = end.max(j3) + 1;
+                                    continue;
+                                }
+                                q.add(format!("{} >= {v}", quote_ident(c)));
+                                for x in &mut used[k..=j2] {
+                                    *x = true;
+                                }
+                                k = j2 + 1;
+                                continue;
+                            }
+                            Some(Tok::P(Ph::Made)) => {
+                                q.add(format!("{} <= {v}", quote_ident(c)));
+                                for x in &mut used[k..=j2] {
+                                    *x = true;
+                                }
+                                k = j2 + 1;
+                                continue;
+                            }
+                            Some(Tok::P(Ph::Contains)) | Some(Tok::P(Ph::Starts)) | Some(Tok::P(Ph::Ends)) => {
+                                let ph = toks[j2].clone();
+                                let raw = match &toks[vj] {
+                                    Tok::Str(s) | Tok::Word(s) | Tok::Num(s) => s.clone(),
+                                    _ => String::new(),
+                                };
+                                let pat = match ph {
+                                    Tok::P(Ph::Contains) => format!("%{raw}%"),
+                                    Tok::P(Ph::Starts) => format!("{raw}%"),
+                                    _ => format!("%{raw}"),
+                                };
+                                q.add(format!("{} LIKE {}", quote_ident(c), quote_str(&pat)));
+                                for x in &mut used[k..=j2] {
+                                    *x = true;
+                                }
+                                k = j2 + 1;
+                                continue;
+                            }
+                            _ if matches!(toks.get(k + 1), Some(Tok::P(Ph::Particle("が" | "は")))) => {
+                                // 列 が 値（等しい）
+                                q.add(format!("{} = {v}", quote_ident(c)));
+                                for x in &mut used[k..j2] {
+                                    *x = true;
+                                }
+                                k = j2;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    // 列 が 空
+                    if let Some(Tok::P(Ph::Null(is))) = toks.get(k + 1) {
+                        q.add(format!("{} IS {}NULL", quote_ident(c), if *is { "" } else { "NOT " }));
+                        used[k + 1] = true;
+                        k += 2;
+                        continue;
+                    }
+                    // 列 の 高い順 ／ 列 順
+                    let mut j = k + 1;
+                    if matches!(toks.get(j), Some(Tok::P(Ph::Particle("の" | "が" | "で")))) {
+                        j += 1;
+                    }
+                    if let Some(Tok::P(Ph::Order(desc))) = toks.get(j) {
+                        q.order.push(format!("{}{}", quote_ident(c), if *desc { " DESC" } else { "" }));
+                        for x in &mut used[k..=j] {
+                            *x = true;
+                        }
+                        k = j + 1;
+                        continue;
+                    }
+                    // 列 ごと
+                    let mut j = k + 1;
+                    if matches!(toks.get(j), Some(Tok::P(Ph::Particle("の")))) {
+                        j += 1;
+                    }
+                    if toks.get(j) == Some(&Tok::P(Ph::Group)) {
+                        q.group.push(c.clone());
+                        for x in &mut used[k..=j] {
+                            *x = true;
+                        }
+                        k = j + 1;
+                        continue;
+                    }
+                    // 列 の 合計 ／ 合計 の 列 は集計の側で
+                    if let Some(Tok::P(Ph::Agg(f))) = toks.get(k + 2).filter(|_| toks.get(k + 1) == Some(&Tok::P(Ph::Particle("の"))))
+                        && *f != "COUNT"
+                    {
+                        aggs.push((f.to_string(), Some(c.clone())));
+                        for x in &mut used[k..=k + 2] {
+                            *x = true;
+                        }
+                        k += 3;
+                        continue;
+                    }
+                    // それ以外は、見せる列
+                    if !q.select.contains(c) {
+                        q.select.push(c.clone());
+                    }
+                }
+                Tok::P(Ph::Agg(f)) => {
+                    used[k] = true;
+                    // 合計 の 列
+                    if f != "COUNT"
+                        && toks.get(k + 1) == Some(&Tok::P(Ph::Particle("の")))
+                        && let Some(Tok::Col(c)) = toks.get(k + 2)
+                    {
+                        aggs.push((f.to_string(), Some(c.clone())));
+                        used[k + 1] = true;
+                        used[k + 2] = true;
+                        k += 3;
+                        continue;
+                    }
+                    match f {
+                        "COUNT" => aggs.push(("COUNT".into(), None)),
+                        _ => match last_col.clone().or_else(|| {
+                            let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment).collect();
+                            (nums.len() == 1).then(|| nums[0].name.clone())
+                        }) {
+                            Some(c) => {
+                                q.select.retain(|x| *x != c);
+                                aggs.push((f.to_string(), Some(c)))
+                            }
+                            None => return exec_err(format!("何の{}か分かりません（列の名前を入れてください）", if f == "SUM" { "合計" } else { "値" })),
+                        },
+                    }
+                }
+                Tok::P(Ph::Sup(desc)) => {
+                    // 一番高い 列（無ければ、数の列が 1 つならそれ）
+                    used[k] = true;
+                    let col = match toks.get(k + 1) {
+                        Some(Tok::Col(c)) => {
+                            used[k + 1] = true;
+                            Some(c.clone())
+                        }
+                        _ => {
+                            let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment).collect();
+                            last_col.clone().or_else(|| (nums.len() == 1).then(|| nums[0].name.clone()))
+                        }
+                    };
+                    let Some(c) = col else { return exec_err("何が一番なのか分かりません（列の名前を入れてください）") };
+                    q.order.push(format!("{}{}", quote_ident(&c), if desc { " DESC" } else { "" }));
+                    q.limit = Some("1".into());
+                }
+                Tok::P(Ph::Order(desc)) => {
+                    // 列の無い「高い順」：直前の列
+                    used[k] = true;
+                    let Some(c) = last_col.clone() else { return exec_err("何の順に並べるか分かりません（列の名前を入れてください）") };
+                    q.order.push(format!("{}{}", quote_ident(&c), if desc { " DESC" } else { "" }));
+                }
+                Tok::P(Ph::LimitPre) => {
+                    used[k] = true;
+                    if let Some(Tok::Num(n)) = toks.get(k + 1) {
+                        q.limit = Some(n.clone());
+                        used[k + 1] = true;
+                        if toks.get(k + 2) == Some(&Tok::P(Ph::LimitUnit)) {
+                            used[k + 2] = true;
+                        }
+                        k += 2;
+                        continue;
+                    }
+                }
+                Tok::Num(ref n) if {
+                    let j = skip_unit(&toks, &mut used.clone(), k + 1);
+                    matches!(toks.get(j), Some(Tok::P(Ph::Cmp(_) | Ph::Made)))
+                } =>
+                {
+                    // 列の名前の無い「1万円以下」：直前の列か、数の列が 1 つならその列
+                    let j = skip_unit(&toks, &mut used, k + 1);
+                    let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment).collect();
+                    let Some(c) = last_col.clone().filter(|c| matches!(colty(c), Some(DataType::Int | DataType::Real | DataType::Decimal))).or_else(|| (nums.len() == 1).then(|| nums[0].name.clone())) else {
+                        return exec_err(format!("{n} がどの列の値か分かりません（列の名前を入れてください）"));
+                    };
+                    let op = match &toks[j] {
+                        Tok::P(Ph::Cmp(op)) => *op,
+                        _ => "<=",
+                    };
+                    q.add(format!("{} {op} {n}", quote_ident(&c)));
+                    for x in &mut used[k..=j] {
+                        *x = true;
+                    }
+                    k = j + 1;
+                    continue;
+                }
+                Tok::Num(ref n) if toks.get(k + 1) == Some(&Tok::P(Ph::LimitUnit)) => {
+                    q.limit = Some(n.clone());
+                    used[k] = true;
+                    used[k + 1] = true;
+                    k += 2;
+                    continue;
+                }
+                Tok::P(Ph::Date(d)) => {
+                    // 今月 の 列 ／ 列 が 今月
+                    used[k] = true;
+                    let col = match toks.get(k + 1..k + 3) {
+                        Some([Tok::P(Ph::Particle("の")), Tok::Col(c)]) if matches!(colty(c), Some(DataType::Date | DataType::DateTime)) => Some(c.clone()),
+                        _ => last_col.clone().filter(|c| matches!(colty(c), Some(DataType::Date | DataType::DateTime))).or_else(date_col),
+                    };
+                    let Some(c) = col else { return exec_err(format!("「{d}」がどの日付の列のことか分かりません")) };
+                    let (a, b) = match d {
+                        "今日" => ("CURDATE()", "CURDATE() + INTERVAL 1 DAY"),
+                        "昨日" => ("CURDATE() - INTERVAL 1 DAY", "CURDATE()"),
+                        "今週" => ("CURDATE() - INTERVAL WEEKDAY(CURDATE()) DAY", "CURDATE() - INTERVAL WEEKDAY(CURDATE()) DAY + INTERVAL 7 DAY"),
+                        "先週" => ("CURDATE() - INTERVAL WEEKDAY(CURDATE()) DAY - INTERVAL 7 DAY", "CURDATE() - INTERVAL WEEKDAY(CURDATE()) DAY"),
+                        "今月" => ("CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY", "CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY + INTERVAL 1 MONTH"),
+                        "先月" => ("CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY - INTERVAL 1 MONTH", "CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY"),
+                        "今年" => ("MAKEDATE(YEAR(CURDATE()), 1)", "MAKEDATE(YEAR(CURDATE()) + 1, 1)"),
+                        _ => ("MAKEDATE(YEAR(CURDATE()) - 1, 1)", "MAKEDATE(YEAR(CURDATE()), 1)"),
+                    };
+                    q.add(format!("{} >= {a} AND {} < {b}", quote_ident(&c), quote_ident(&c)));
+                }
+                Tok::P(Ph::Or) => {
+                    used[k] = true;
+                    q.or_next = true;
+                }
+                Tok::Word(ref w) if column_by_stem(&t, w).is_some() => {
+                    // 「入荷した」→ 列「入荷日」のような、列の名前の頭と同じ言い方
+                    used[k] = true;
+                    last_col = column_by_stem(&t, w);
+                }
+                Tok::Word(ref w) | Tok::Str(ref w) => {
+                    // 名前の分からない値：「値 の 列」「値 は？」→ その値の入っている文字の列で探す
+                    // 値 を含む（列なし）も
+                    let next = toks.get(k + 1);
+                    if matches!(next, Some(Tok::P(Ph::Contains | Ph::Starts | Ph::Ends))) {
+                        let Some(c) = self.find_text_column(&t.name, &t, w, true)? else {
+                            return exec_err(format!("「{w}」がどの列のことか分かりません"));
+                        };
+                        let pat = match next {
+                            Some(Tok::P(Ph::Contains)) => format!("%{w}%"),
+                            Some(Tok::P(Ph::Starts)) => format!("{w}%"),
+                            _ => format!("%{w}"),
+                        };
+                        q.add(format!("{} LIKE {}", quote_ident(&c), quote_str(&pat)));
+                        used[k] = true;
+                        used[k + 1] = true;
+                        k += 2;
+                        continue;
+                    }
+                    if let Some(c) = self.find_text_column(&t.name, &t, w, false)? {
+                        q.add(format!("{} = {}", quote_ident(&c), quote_str(w)));
+                        used[k] = true;
+                    } else if let Some(c) = self.find_text_column(&t.name, &t, w, true)? {
+                        q.add(format!("{} LIKE {}", quote_ident(&c), quote_str(&format!("%{w}%"))));
+                        used[k] = true;
+                    }
+                }
+                Tok::P(Ph::Particle(_) | Ph::Filler | Ph::ValUnit | Ph::Kara | Ph::Made | Ph::LimitUnit | Ph::Sql | Ph::Group) => used[k] = true,
+                _ => {}
+            }
+            k += 1;
+        }
+        // 読めなかった語
+        let left: Vec<String> = toks
+            .iter()
+            .zip(&used)
+            .filter(|(_, u)| !**u)
+            .map(|(t, _)| match t {
+                Tok::Word(w) | Tok::Str(w) | Tok::Num(w) => format!("「{w}」"),
+                Tok::P(p) => PHRASES.iter().find(|(_, x)| x == p).map(|(w, _)| format!("「{w}」")).unwrap_or_default(),
+                _ => String::new(),
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !left.is_empty() {
+            return exec_err(format!("{} が分かりませんでした（表 {} の列の値でも、言い回しでもありません）", left.join("・"), t.name));
+        }
+
+        // 4. SQL にする
+        let mut items: Vec<String> = Vec::new();
+        if !q.group.is_empty() {
+            items.extend(q.group.iter().map(|g| quote_ident(g)));
+        }
+        if aggs.is_empty() {
+            if q.group.is_empty() {
+                if q.select.is_empty() {
+                    items.push("*".into());
+                } else {
+                    items.extend(q.select.iter().map(|c| quote_ident(c)));
+                }
+            } else {
+                items.push("COUNT(*) AS `件数`".into());
+            }
+        } else {
+            for (f, c) in &aggs {
+                let label = match f.as_str() {
+                    "COUNT" => "件数",
+                    "SUM" => "合計",
+                    "AVG" => "平均",
+                    "MAX" => "最大",
+                    _ => "最小",
+                };
+                items.push(match c {
+                    None => format!("COUNT(*) AS `{label}`"),
+                    Some(c) => format!("{f}({}) AS `{label}_{}`", quote_ident(c), c.replace('`', "")),
+                });
+            }
+        }
+        let mut sql = format!("SELECT {} FROM {}", items.join(", "), quote_ident(&q.table));
+        if !q.conds.is_empty() {
+            sql.push_str(&format!(" WHERE {}", q.conds.join("")));
+        }
+        if !q.group.is_empty() {
+            sql.push_str(&format!(" GROUP BY {}", q.group.iter().map(|g| quote_ident(g)).collect::<Vec<_>>().join(", ")));
+        }
+        if !q.order.is_empty() {
+            sql.push_str(&format!(" ORDER BY {}", q.order.join(", ")));
+        }
+        if let Some(n) = &q.limit {
+            sql.push_str(&format!(" LIMIT {n}"));
+        }
+        Ok(sql)
+    }
+
+    /// 名前の分からない値が入っている文字の列（contains なら一部に含む列）。1 つに決まらなければ None
+    fn find_text_column(&mut self, tname: &str, t: &crate::catalog::TableMeta, w: &str, contains: bool) -> Result<Option<String>> {
+        let mut hit = Vec::new();
+        for c in t.columns.iter().filter(|c| c.ty == DataType::Text) {
+            let cond = if contains { format!("{} LIKE {}", quote_ident(&c.name), quote_str(&format!("%{w}%"))) } else { format!("{} = {}", quote_ident(&c.name), quote_str(w)) };
+            let sql = format!("SELECT 1 FROM {} WHERE {cond} LIMIT 1", quote_ident(tname));
+            let Some(Statement::Select(s)) = crate::parser::parse(&sql)?.pop() else { continue };
+            if !self.query(*s)?.1.is_empty() {
+                hit.push(c.name.clone());
+            }
+        }
+        Ok(if hit.len() == 1 { hit.pop() } else { None })
+    }
+
+    /// 普段の言葉の文を実行する。（解釈した SQL, 結果）
+    pub fn ask(&mut self, text: &str) -> Result<(String, Output)> {
+        let only_sql = fold(text).contains("sql");
+        let sql = self.natural_to_sql(text)?;
+        if only_sql {
+            return Ok((sql.clone(), Output::Rows { columns: vec!["SQL".into()], rows: vec![vec![Value::Text(sql)]] }));
+        }
+        let mut st = crate::parser::parse(&sql)?;
+        let Some(st) = st.pop() else { return Err(DbError::Exec("SQL を作れませんでした".into())) };
+        let out = self.execute_statement(st)?;
+        self.session.warnings.insert(0, format!("解釈：{sql}"));
+        Ok((sql, out))
+    }
+}
+
+impl Query {
+    fn add(&mut self, c: String) {
+        if self.conds.is_empty() {
+            self.conds.push(c);
+        } else {
+            self.conds.push(format!(" {} {c}", if self.or_next { "OR" } else { "AND" }));
+        }
+        self.or_next = false;
+    }
+}

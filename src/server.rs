@@ -964,6 +964,14 @@ impl Conn {
     }
 
     fn handle_query(&mut self, sql: &str) -> io::Result<()> {
+        // 日本語で始まる文は、普段の言葉の問い合わせ（解釈した SQL は SHOW WARNINGS で見える）
+        if crate::nl::is_natural(sql) {
+            let r = self.with_db(|db| db.ask(sql)).and_then(|r| r);
+            return match r {
+                Ok((_, out)) => self.send_output(out, false, false, false),
+                Err(e) => self.send_err(&e),
+            };
+        }
         let stmts = match parse(sql) {
             Ok(s) => s,
             Err(e) => return self.send_err(&e),
