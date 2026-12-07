@@ -266,3 +266,62 @@ fn other_ddl() {
     ok(&mut db, "DROP TABLE IF EXISTS nothing, b2");
     assert!(err(&mut db, "DROP TABLE nothing").contains("ありません"));
 }
+
+#[test]
+fn generated_columns() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE item (id INT PRIMARY KEY AUTO_INCREMENT, price INT NOT NULL, qty INT NOT NULL,
+           total INT AS (price * qty) STORED,
+           label VARCHAR(50) GENERATED ALWAYS AS (CONCAT('#', price, ':', total)) VIRTUAL,
+           INDEX (total));
+         INSERT INTO item (price, qty) VALUES (100, 2), ('250', 3);
+         INSERT INTO item (price, qty, total) VALUES (1, 1, DEFAULT);",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT total, label FROM item ORDER BY id"),
+        vec![
+            vec![Value::Int(200), Value::Text("#100:200".into())],
+            vec![Value::Int(750), Value::Text("#250:750".into())],
+            vec![Value::Int(1), Value::Text("#1:1".into())],
+        ]
+    );
+    // 値は指定できない（DEFAULT はよい）
+    assert!(err(&mut db, "INSERT INTO item (price, qty, total) VALUES (1, 1, 5)").contains("値を指定できません"));
+    assert!(err(&mut db, "UPDATE item SET total = 3").contains("値を指定できません"));
+    db.execute("UPDATE item SET total = DEFAULT, qty = 10 WHERE id = 1").unwrap();
+    // 更新で計算し直し、インデックスでも引ける
+    assert_eq!(rows(&mut db, "SELECT id FROM item WHERE total = 1000"), vec![vec![Value::Int(1)]]);
+    assert!(rows(&mut db, "SELECT id FROM item WHERE total = 200").is_empty());
+    // 列を足すと、今ある行も計算する
+    db.execute("ALTER TABLE item ADD COLUMN tax INT AS (total DIV 10)").unwrap();
+    assert_eq!(rows(&mut db, "SELECT tax FROM item WHERE id = 2"), vec![vec![Value::Int(75)]]);
+    let ddl = rows(&mut db, "SHOW CREATE TABLE item")[0][1].to_string();
+    assert!(ddl.contains("GENERATED ALWAYS AS (price * qty) STORED"), "{ddl}");
+    // 作り直しても残る
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("UPDATE item SET price = 2 WHERE id = 3").unwrap();
+    assert_eq!(rows(&mut db, "SELECT total, tax FROM item WHERE id = 3"), vec![vec![Value::Int(2), Value::Int(0)]]);
+    // 使えない式
+    assert!(err(&mut db, "CREATE TABLE b1 (a INT, b INT AS (NOW()))").contains("NOW"));
+    assert!(err(&mut db, "CREATE TABLE b2 (a INT, b INT AS (c + 1))").contains("列 c"));
+    assert!(err(&mut db, "CREATE TABLE b3 (a INT AS (b), b INT AS (1))").contains("後ろ"));
+    assert!(err(&mut db, "CREATE TABLE b4 (a INT, b INT AS (a) DEFAULT 1)").contains("DEFAULT"));
+}
+
+#[test]
+fn rename_index_and_add_many_columns() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, INDEX ia (a)); INSERT INTO t VALUES (1, 5)").unwrap();
+    db.execute("ALTER TABLE t RENAME INDEX ia TO idx_a, ADD (b INT DEFAULT 7, c VARCHAR(10) DEFAULT 'x')").unwrap();
+    assert_eq!(rows(&mut db, "SELECT a, b, c FROM t"), vec![vec![Value::Int(5), Value::Int(7), Value::Text("x".into())]]);
+    let names: Vec<String> = rows(&mut db, "SHOW INDEX FROM t").into_iter().map(|r| r[2].to_string()).collect();
+    assert!(names.contains(&"idx_a".to_string()) && !names.contains(&"ia".to_string()), "{names:?}");
+    assert!(err(&mut db, "ALTER TABLE t RENAME KEY nai TO x").contains("ありません"));
+    assert!(err(&mut db, "ALTER TABLE t RENAME INDEX idx_a TO PRIMARY").contains("PRIMARY"));
+    db.execute("DROP INDEX idx_a ON t").unwrap();
+}

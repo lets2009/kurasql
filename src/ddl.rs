@@ -49,7 +49,70 @@ fn column_from_def(d: &ColumnDef) -> Result<Column> {
         c.on_update = Some(e.to_string());
     }
     c.comment = d.comment.clone().unwrap_or_default();
+    if let Some((e, stored)) = &d.generated {
+        if d.default.is_some() || d.auto_increment || d.on_update.is_some() {
+            return exec_err(format!("生成列 {} には DEFAULT・AUTO_INCREMENT・ON UPDATE を付けられません", c.name));
+        }
+        if e.has_subquery() {
+            return exec_err(format!("生成列 {} の式にサブクエリは使えません", c.name));
+        }
+        if let Some(f) = nondeterministic(e) {
+            return exec_err(format!("生成列 {} の式に {f} は使えません（毎回値が変わる関数）", c.name));
+        }
+        c.generated = Some(e.to_string());
+        c.stored = *stored;
+    }
     Ok(c)
+}
+
+/// 生成列に使えない（呼ぶたびに値が変わる）関数を探す
+fn nondeterministic(e: &crate::ast::Expr) -> Option<String> {
+    const BAD: [&str; 22] = [
+        "NOW", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP", "SYSDATE", "CURDATE", "CURRENT_DATE", "CURTIME",
+        "CURRENT_TIME", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP", "UNIX_TIMESTAMP", "RAND", "UUID", "UUID_SHORT",
+        "CONNECTION_ID", "LAST_INSERT_ID", "ROW_COUNT", "USER", "CURRENT_USER", "DATABASE",
+    ];
+    match e {
+        crate::ast::Expr::Function { name, args, .. }
+            if BAD.contains(&name.as_str()) && !(name == "UNIX_TIMESTAMP" && !args.is_empty()) =>
+        {
+            Some(name.clone())
+        }
+        crate::ast::Expr::UserVar(_) | crate::ast::Expr::AssignVar(..) => Some("@変数".into()),
+        crate::ast::Expr::Param(_) => Some("?".into()),
+        _ => e.children().into_iter().find_map(nondeterministic),
+    }
+}
+
+/// 生成列の式が参照する列を確かめる（ある列か・自分より後ろの生成列でないか・AUTO_INCREMENT でないか）
+fn check_generated(t: &TableMeta) -> Result<()> {
+    fn cols<'a>(e: &'a crate::ast::Expr, out: &mut Vec<&'a str>) {
+        if let crate::ast::Expr::Column { name, .. } = e {
+            out.push(name);
+        }
+        for c in e.children() {
+            cols(c, out);
+        }
+    }
+    for (i, c) in t.columns.iter().enumerate() {
+        let Some(g) = &c.generated else { continue };
+        let e = parse_expr(g)?;
+        let mut refs = Vec::new();
+        cols(&e, &mut refs);
+        for r in refs {
+            let j = t.col_index(r).ok_or_else(|| DbError::Exec(format!("生成列 {} の式の列 {r} がありません", c.name)))?;
+            if j == i {
+                return exec_err(format!("生成列 {} の式が自分自身を参照しています", c.name));
+            }
+            if t.columns[j].generated.is_some() && j > i {
+                return exec_err(format!("生成列 {} の式は、後ろにある生成列 {} を使えません", c.name, t.columns[j].name));
+            }
+            if t.columns[j].auto_increment {
+                return exec_err(format!("生成列 {} の式に AUTO_INCREMENT の列 {} は使えません", c.name, t.columns[j].name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 列に書いた PRIMARY KEY・UNIQUE・CHECK・REFERENCES を表の制約にする
@@ -320,6 +383,7 @@ impl Database {
     /// AUTO_INCREMENT の列がキーになっているか、今の行が CHECK・外部キーに合うか
     fn validate_table(&mut self, ti: usize, data: bool) -> Result<()> {
         let t = &self.catalog.tables[ti];
+        check_generated(t)?;
         let autos: Vec<usize> = (0..t.columns.len()).filter(|&i| t.columns[i].auto_increment).collect();
         if autos.len() > 1 {
             return exec_err("AUTO_INCREMENT の列は 1 つだけです");
@@ -786,6 +850,20 @@ impl Database {
                 AlterAction::RenameTable(n) => new_name = Some(n),
                 AlterAction::AddConstraint(c) => added.push(c),
                 AlterAction::DropIndex(name) => freed.push(self.remove_index(&mut t, &name)?),
+                AlterAction::RenameIndex(from, to) => {
+                    if from.eq_ignore_ascii_case(PRIMARY) || to.eq_ignore_ascii_case(PRIMARY) {
+                        return exec_err("PRIMARY という名前のインデックスは名前を変えられません");
+                    }
+                    if !from.eq_ignore_ascii_case(&to) && t.indexes.iter().any(|ix| ix.name.eq_ignore_ascii_case(&to)) {
+                        return exec_err(format!("インデックス {to} は既にあります"));
+                    }
+                    let ix = t
+                        .indexes
+                        .iter_mut()
+                        .find(|ix| ix.name.eq_ignore_ascii_case(&from))
+                        .ok_or_else(|| DbError::Exec(format!("インデックス {from} がありません")))?;
+                    ix.name = to;
+                }
                 AlterAction::DropPrimaryKey => {
                     if t.primary().is_none() {
                         return exec_err("主キーがありません");
@@ -926,6 +1004,11 @@ impl Database {
                 }
                 vals.push(x);
             }
+            if let Err(e) = crate::executor::fill_generated(&self.catalog.tables[ti], &mut vals)
+                && current
+            {
+                return Err(e);
+            }
             let rid = heap::insert(&mut self.pager, &mut self.catalog.tables[ti], &encode_version(v.since, v.until, &vals))?;
             if current {
                 for i in 0..self.catalog.tables[ti].indexes.len() {
@@ -968,6 +1051,9 @@ impl Database {
         }
         if let Some(u) = &c.on_update {
             v.push(format!("on update {}", u.trim_end_matches("()")));
+        }
+        if c.generated.is_some() {
+            v.push(if c.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_string());
         }
         v.join(" ")
     }
@@ -1063,10 +1149,11 @@ impl Database {
             if c.not_null {
                 l.push_str(" NOT NULL");
             }
-            match &c.default {
-                Some(d) => l.push_str(&format!(" DEFAULT {}", d.trim_end_matches("()"))),
-                None if !c.not_null && !c.auto_increment => l.push_str(" DEFAULT NULL"),
-                None => {}
+            match (&c.default, &c.generated) {
+                (_, Some(g)) => l.push_str(&format!(" GENERATED ALWAYS AS ({g}) {}", if c.stored { "STORED" } else { "VIRTUAL" })),
+                (Some(d), _) => l.push_str(&format!(" DEFAULT {}", d.trim_end_matches("()"))),
+                (None, _) if !c.not_null && !c.auto_increment => l.push_str(" DEFAULT NULL"),
+                (None, _) => {}
             }
             if c.auto_increment {
                 l.push_str(" AUTO_INCREMENT");

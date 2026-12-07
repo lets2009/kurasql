@@ -333,6 +333,8 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Exec(_) => {
             if has("権限がありません") && has("for table") {
                 (1142, "42000")
+            } else if has("生成列") && has("値を指定できません") {
+                (3105, "HY000")
             } else if has("権限がありません") {
                 (1227, "42000")
             } else if has("ロック待ち") {

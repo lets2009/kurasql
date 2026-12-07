@@ -304,6 +304,9 @@ impl Database {
                         if let Some(u) = &c.on_update {
                             extra.push(format!("on update {}", u.trim_end_matches("()")));
                         }
+                        if c.generated.is_some() {
+                            extra.push(if c.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_string());
+                        }
                         let num_prec = match c.ty {
                             DataType::Int => Value::Int(match c.info.int_bits {
                                 8 => 3,
@@ -341,7 +344,7 @@ impl Database {
                             t(&extra.join(" ")),
                             t("select,insert,update,references"),
                             t(&c.comment),
-                            t(""),
+                            t(c.generated.as_deref().unwrap_or("")),
                         ]);
                     }
                 }

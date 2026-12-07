@@ -165,6 +165,36 @@ fn is_default_marker(e: &Expr) -> bool {
     matches!(e, Expr::Function { name, args, .. } if name == "DEFAULT" && args.is_empty())
 }
 
+/// 生成列の値を式から計算して入れる（ほかの列は型に合わせてから使う）
+pub(crate) fn fill_generated(t: &TableMeta, row: &mut [Value]) -> Result<()> {
+    if t.columns.iter().all(|c| c.generated.is_none()) {
+        return Ok(());
+    }
+    for (i, c) in t.columns.iter().enumerate() {
+        if c.generated.is_none()
+            && let Ok(v) = row[i].clone().fit(c.ty, &c.info)
+        {
+            row[i] = v;
+        }
+    }
+    let scope = table_scope(t, false);
+    for (i, c) in t.columns.iter().enumerate() {
+        let Some(g) = &c.generated else { continue };
+        let e = crate::parser::parse_expr(g)?;
+        let v = eval(&e, &Ctx::row(&scope, row, None)).map_err(|x| DbError::Exec(format!("生成列 {}：{x}", c.name)))?;
+        row[i] = v.fit(c.ty, &c.info).map_err(|m| DbError::Exec(format!("生成列 {}：{m}", c.name)))?;
+    }
+    Ok(())
+}
+
+/// 生成列への代入を断る（DEFAULT だけはよい）
+fn reject_generated_assign(t: &TableMeta, ci: usize, e: &Expr) -> Result<()> {
+    if t.columns[ci].generated.is_some() && !is_default_marker(e) {
+        return exec_err(format!("生成列 {} には値を指定できません（表 {}）", t.columns[ci].name, t.name));
+    }
+    Ok(())
+}
+
 /// 列の型に合わせ、NOT NULL を確かめる
 pub(crate) fn check_row(t: &TableMeta, vals: Vec<Value>) -> Result<Vec<Value>> {
     t.columns
@@ -708,6 +738,7 @@ impl Database {
             let ci = self.catalog.tables[ti]
                 .col_index(&c)
                 .ok_or_else(|| DbError::Exec(format!("列 {c} は表 {alias} にありません")))?;
+            reject_generated_assign(&self.catalog.tables[ti], ci, &e)?;
             let k = match targets.iter().position(|x| x.eq_ignore_ascii_case(&alias)) {
                 Some(k) => k,
                 None => {
@@ -989,6 +1020,10 @@ impl Database {
             let t = &self.catalog.tables[ti];
             for (c, v) in t.columns.iter().zip(vals) {
                 out.push(match v {
+                    Some(_) if c.generated.is_some() => {
+                        return exec_err(format!("生成列 {} には値を指定できません（表 {}）", c.name, t.name));
+                    }
+                    None if c.generated.is_some() => Value::Null,
                     Some(v) => v,
                     None if c.auto_increment => Value::Null,
                     None => match default_value(c)? {
@@ -1023,6 +1058,7 @@ impl Database {
             }
         }
         let t = &self.catalog.tables[ti];
+        fill_generated(t, &mut out)?;
         let out = check_row(t, out)?;
         check_constraints(t, &out)?;
         Ok(out)
@@ -1178,8 +1214,9 @@ impl Database {
     fn apply_updates(&mut self, ti: usize, changes: Vec<(VRow, Vec<Value>)>, ts: i64, depth: usize) -> Result<()> {
         let mut olds = Vec::with_capacity(changes.len());
         let mut news = Vec::with_capacity(changes.len());
-        for (r, nv) in changes {
+        for (r, mut nv) in changes {
             let t = &self.catalog.tables[ti];
+            fill_generated(t, &mut nv)?;
             let nv = check_row(t, nv)?;
             check_constraints(t, &nv)?;
             olds.push(r);
@@ -1297,6 +1334,11 @@ impl Database {
             let t = &self.catalog.tables[ti];
             for (c, e) in assignments {
                 let i = t.col_index(&c).ok_or_else(|| DbError::Exec(format!("列 {c} はテーブル {} にありません", t.name)))?;
+                reject_generated_assign(t, i, &e)?;
+                if t.columns[i].generated.is_some() {
+                    // SET 生成列 = DEFAULT は何もしない
+                    continue;
+                }
                 assigns.push((i, e));
             }
         }

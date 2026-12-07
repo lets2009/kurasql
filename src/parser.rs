@@ -1049,7 +1049,21 @@ impl Parser {
                 self.ident()?;
             } else if self.eat_kw("VISIBLE") || self.eat_kw("INVISIBLE") || self.eat_kw("SIGNED") {
             } else if self.is_kw("GENERATED") || (self.is_kw("AS") && self.peek_at(1) == &Token::LParen) {
-                return syntax_err("生成列（GENERATED・AS (式)）はまだ使えません");
+                // [GENERATED ALWAYS] AS (式) [VIRTUAL | STORED]
+                if self.eat_kw("GENERATED") {
+                    self.expect_kw("ALWAYS")?;
+                }
+                self.expect_kw("AS")?;
+                self.expect(&Token::LParen)?;
+                let e = self.expr()?;
+                self.expect(&Token::RParen)?;
+                let stored = if self.eat_kw("STORED") || self.eat_kw("PERSISTENT") {
+                    true
+                } else {
+                    self.eat_kw("VIRTUAL");
+                    false
+                };
+                c.generated = Some((e, stored));
             } else {
                 break;
             }
@@ -1076,8 +1090,20 @@ impl Parser {
                     AlterAction::AddConstraint(c)
                 } else {
                     self.eat_kw("COLUMN");
-                    if self.peek() == &Token::LParen {
-                        return syntax_err("ADD (列, 列) の書き方はまだ使えません（ADD を列ごとに書いてください）");
+                    if self.eat(&Token::LParen) {
+                        // ADD (列, 列, ...)：最後に順に足す
+                        loop {
+                            let def = self.column_def()?;
+                            actions.push(AlterAction::AddColumn(def, ColumnPos::End));
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                        continue;
                     }
                     let def = self.column_def()?;
                     AlterAction::AddColumn(def, self.column_pos()?)
@@ -1115,7 +1141,9 @@ impl Parser {
                     self.expect_kw("TO")?;
                     AlterAction::RenameColumn(a, self.ident()?)
                 } else if self.eat_kw("INDEX") || self.eat_kw("KEY") {
-                    return syntax_err("RENAME INDEX はまだ使えません");
+                    let a = self.ident()?;
+                    self.expect_kw("TO")?;
+                    AlterAction::RenameIndex(a, self.ident()?)
                 } else {
                     if !self.eat_kw("TO") {
                         self.eat_kw("AS");

@@ -187,6 +187,8 @@ pub enum AlterAction {
     RenameTable(String),
     AddConstraint(TableConstraint),
     DropIndex(String),
+    /// RENAME INDEX 古い TO 新しい
+    RenameIndex(String, String),
     DropPrimaryKey,
     DropForeignKey(String),
     DropCheck(String),
@@ -270,6 +272,8 @@ pub struct ColumnDef {
     pub comment: Option<String>,
     pub check: Option<Expr>,
     pub references: Option<FkRef>,
+    /// 生成列：(式, STORED か)
+    pub generated: Option<(Expr, bool)>,
 }
 
 impl ColumnDef {
@@ -287,6 +291,7 @@ impl ColumnDef {
             comment: None,
             check: None,
             references: None,
+            generated: None,
         }
     }
 }

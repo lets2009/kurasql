@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v6";
+const VERSION: &str = "hakodb-catalog-v7";
+/// 1 つ前の形式（生成列が無い）。読めるようにしておく
+const VERSION_V6: &str = "hakodb-catalog-v6";
 
 #[derive(Debug, Clone)]
 pub struct Column {
@@ -22,6 +24,10 @@ pub struct Column {
     /// ON UPDATE の式（CURRENT_TIMESTAMP など）
     pub on_update: Option<String>,
     pub comment: String,
+    /// 生成列の式（GENERATED ALWAYS AS）
+    pub generated: Option<String>,
+    /// STORED（false は VIRTUAL。どちらも値は保存する）
+    pub stored: bool,
 }
 
 impl Column {
@@ -36,6 +42,8 @@ impl Column {
             auto_increment: false,
             on_update: None,
             comment: String::new(),
+            generated: None,
+            stored: false,
         }
     }
 }
@@ -265,10 +273,11 @@ impl Catalog {
             for c in &t.columns {
                 w.str(&c.name);
                 w.u8(c.ty.to_u8());
-                w.u8((c.primary_key as u8) | ((c.not_null as u8) << 1) | ((c.auto_increment as u8) << 2));
+                w.u8((c.primary_key as u8) | ((c.not_null as u8) << 1) | ((c.auto_increment as u8) << 2) | ((c.stored as u8) << 3));
                 w.opt(&c.default);
                 w.opt(&c.on_update);
                 w.str(&c.comment);
+                w.opt(&c.generated);
                 let i = &c.info;
                 w.str(&i.display);
                 w.u32(i.len.unwrap_or(u32::MAX));
@@ -334,7 +343,8 @@ impl Catalog {
     fn decode(bytes: &[u8]) -> Result<Catalog> {
         let mut r = Reader { b: bytes, p: 0 };
         let v = r.str()?;
-        if v != VERSION {
+        let v6 = v == VERSION_V6;
+        if v != VERSION && !v6 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -354,6 +364,7 @@ impl Catalog {
                 let default = r.opt()?;
                 let on_update = r.opt()?;
                 let ccomment = r.str()?;
+                let generated = if v6 { None } else { r.opt()? };
                 let display = r.str()?;
                 let len = r.u32()?;
                 let (prec, scale, fsp, int_bits, unsigned) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()? != 0);
@@ -381,6 +392,8 @@ impl Catalog {
                     default,
                     on_update,
                     comment: ccomment,
+                    generated,
+                    stored: flags & 8 != 0,
                 });
             }
             let ncols = columns.len();
