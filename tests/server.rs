@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static N: AtomicUsize = AtomicUsize::new(0);
 
@@ -465,4 +465,93 @@ fn load_data_local() {
         r => panic!("{r:?}"),
     }
     assert_eq!(c.value("SELECT GROUP_CONCAT(name ORDER BY id) FROM p").unwrap(), "あ,い");
+}
+
+#[test]
+fn row_locks_wait_and_deadlocks() {
+    let (port, dir) = start("", Duration::from_secs(5));
+    let mut a = Client::connect(port, "root", "", "app").unwrap();
+    let mut b = Client::connect(port, "root", "", "app").unwrap();
+    a.one("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 0), (2, 0)");
+    // 別の行は待たない
+    a.one("BEGIN");
+    b.one("BEGIN");
+    assert!(matches!(a.one("UPDATE t SET v = 1 WHERE id = 1"), Reply::Ok { .. }));
+    let t0 = Instant::now();
+    assert!(matches!(b.one("UPDATE t SET v = 2 WHERE id = 2"), Reply::Ok { .. }));
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    // B が A の行に触ると待ち、A が確定したら進む
+    let h = std::thread::spawn(move || {
+        let r = b.one("UPDATE t SET v = v + 10 WHERE id = 1");
+        (b, r)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    a.one("COMMIT");
+    let (mut b, r) = h.join().unwrap();
+    assert!(matches!(r, Reply::Ok { affected: 1, .. }), "{r:?}");
+    b.one("COMMIT");
+    assert_eq!(a.value("SELECT GROUP_CONCAT(v ORDER BY id) FROM t").unwrap(), "11,2");
+    // デッドロック：A は 1 → 2、B は 2 → 1 の順に触る
+    a.one("BEGIN");
+    b.one("BEGIN");
+    a.one("UPDATE t SET v = 100 WHERE id = 1");
+    b.one("UPDATE t SET v = 200 WHERE id = 2");
+    let h = std::thread::spawn(move || {
+        let r = a.one("UPDATE t SET v = 101 WHERE id = 2");
+        (a, r)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let rb = b.one("UPDATE t SET v = 201 WHERE id = 1");
+    let (mut a, ra) = h.join().unwrap();
+    // どちらか一方が 1213 で取り消され、もう一方は進む
+    let codes = [&ra, &rb].map(|r| match r {
+        Reply::Err { code, .. } => *code,
+        _ => 0,
+    });
+    assert!(codes.contains(&1213) && codes.contains(&0), "{ra:?} {rb:?}");
+    a.one("COMMIT");
+    b.one("COMMIT");
+    let v = a.value("SELECT GROUP_CONCAT(v ORDER BY id) FROM t").unwrap();
+    assert!(v == "100,101" || v == "201,200", "{v}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn concurrent_transfers_keep_the_total() {
+    let (port, dir) = start("", Duration::from_secs(10));
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("CREATE TABLE acc (id INT PRIMARY KEY, bal INT)");
+    let vals: Vec<String> = (0..20).map(|i| format!("({i}, 1000)")).collect();
+    c.one(&format!("INSERT INTO acc VALUES {}", vals.join(",")));
+    let mut hs = Vec::new();
+    for w in 0..8u64 {
+        hs.push(std::thread::spawn(move || {
+            let mut cl = Client::connect(port, "root", "", "app").unwrap();
+            let mut x = w * 7919 + 1;
+            let (mut ok, mut dead) = (0, 0);
+            while ok < 60 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let a = (x >> 33) % 20;
+                let b = (a + 1 + (x >> 40) % 19) % 20;
+                let amt = (x >> 50) % 50;
+                cl.one("BEGIN");
+                let r1 = cl.one(&format!("UPDATE acc SET bal = bal - {amt} WHERE id = {a}"));
+                let r2 = if matches!(r1, Reply::Ok { .. }) { cl.one(&format!("UPDATE acc SET bal = bal + {amt} WHERE id = {b}")) } else { r1 };
+                match r2 {
+                    Reply::Ok { .. } => {
+                        cl.one("COMMIT");
+                        ok += 1;
+                    }
+                    Reply::Err { code: 1213, .. } => dead += 1,
+                    r => panic!("{r:?}"),
+                }
+            }
+            dead
+        }));
+    }
+    let dead: u32 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(c.value("SELECT SUM(bal) FROM acc").unwrap(), "20000");
+    assert_eq!(c.value("SELECT COUNT(*) FROM acc").unwrap(), "20");
+    eprintln!("デッドロックで取り消し：{dead} 回");
+    let _ = std::fs::remove_dir_all(dir);
 }

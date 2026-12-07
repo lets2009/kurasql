@@ -14,7 +14,7 @@ const SLOT: usize = 4;
 /// 1 行の最大バイト数（今は 1 行が 1 ページに収まる必要がある）
 pub const MAX_ROW: usize = PAGE_SIZE - HDR - SLOT;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowId {
     pub page: PageId,
     pub slot: u16,

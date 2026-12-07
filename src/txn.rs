@@ -1,0 +1,307 @@
+//! トランザクション：書き込みどうしの同時実行（行ごとのロック）と、確定・取り消し。
+//!
+//! 書き込む版には「-番号」を書き（executor.rs の説明を参照）、確定のときに時刻へ書き換える。
+//! 取り消しは、入れた版を消し、終わらせた版を元に戻す（ページはほかのトランザクションと共有なので、
+//! ページを丸ごと戻すことはしない）。
+//!
+//! 表の形を変える文（CREATE・ALTER・DROP など）は「ひとり占め」で動く：ほかの書き込み中の
+//! トランザクションが終わるのを待ち、終わるまでほかの書き込みを待たせる。ひとり占めの間に
+//! 変えたページは控えておき、取り消すときはページごと戻す。
+use crate::error::{DbError, Result};
+use crate::executor::{read_version, unindex_version, CURRENT, VIEWER};
+use crate::heap::{self, RowId};
+use crate::time;
+use crate::Database;
+use std::collections::HashSet;
+
+/// 書き込んだ版の控え
+#[derive(Debug, Clone)]
+pub(crate) struct Touch {
+    table: String,
+    rid: RowId,
+    /// true = 入れた版、false = 終わらせた版
+    insert: bool,
+}
+
+/// 接続ごとのトランザクションの状態
+#[derive(Debug, Clone, Default)]
+pub struct TxnState {
+    /// トランザクションの途中か（BEGIN の後、または autocommit = 0）
+    pub(crate) in_txn: bool,
+    /// 番号（0 = まだ書き込みをしていない）
+    pub(crate) id: i64,
+    pub(crate) touches: Vec<Touch>,
+    /// SAVEPOINT（名前, その時の touches の数, その時の表の形を変えた回数）
+    pub(crate) savepoints: Vec<(String, usize, usize)>,
+    /// 表の形を変えた回数
+    pub(crate) ddl_count: usize,
+    /// ひとり占めを始めた時の touches の数
+    pub(crate) exclusive_at: Option<usize>,
+    /// ひとり占めの間の表の名前の変更（古い名前, 新しい名前）
+    pub(crate) renames: Vec<(String, String)>,
+}
+
+impl TxnState {
+    pub(crate) fn touch(&mut self, table: String, rid: RowId, insert: bool) {
+        self.touches.push(Touch { table, rid, insert });
+    }
+}
+
+/// 全部の接続で共有する、トランザクションの台帳
+#[derive(Debug, Default)]
+pub(crate) struct TxnTable {
+    /// 書き込み中のトランザクションの番号
+    pub active: HashSet<i64>,
+    pub next: i64,
+    /// ひとり占めしているトランザクション
+    pub exclusive: Option<i64>,
+}
+
+/// 表の形を変える文か（ひとり占めが要る）
+pub(crate) fn is_ddl(st: &crate::ast::Statement) -> bool {
+    use crate::ast::Statement as S;
+    matches!(
+        st,
+        S::CreateTable(_)
+            | S::DropTable { .. }
+            | S::AlterTable { .. }
+            | S::RenameTable(_)
+            | S::Truncate(_)
+            | S::CreateIndex { .. }
+            | S::DropIndex { .. }
+            | S::CreateView { .. }
+            | S::DropView { .. }
+            | S::PurgeHistory { .. }
+            | S::CreateUser { .. }
+            | S::DropUser { .. }
+            | S::SetPassword { .. }
+            | S::Grant { .. }
+            | S::Revoke { .. }
+    )
+}
+
+impl Database {
+    /// 書き込む文の前に：番号を決め、ひとり占めの決まりを守る
+    pub(crate) fn prepare_write(&mut self, ddl: bool) -> Result<()> {
+        let me = self.session.txn.id;
+        if let Some(x) = self.txns.exclusive
+            && x != me
+        {
+            return Err(DbError::LockWait(x));
+        }
+        if ddl
+            && self.txns.exclusive != Some(me)
+            && let Some(&other) = self.txns.active.iter().find(|&&t| t != me)
+        {
+            return Err(DbError::LockWait(other));
+        }
+        if me == 0 {
+            self.txns.next += 1;
+            let id = self.txns.next;
+            self.session.txn.id = id;
+            self.txns.active.insert(id);
+        }
+        if ddl {
+            self.session.txn.ddl_count += 1;
+            if self.txns.exclusive.is_none() {
+                self.txns.exclusive = Some(self.session.txn.id);
+                self.session.txn.exclusive_at = Some(self.session.txn.touches.len());
+                self.pager.begin_capture();
+            }
+        }
+        VIEWER.with(|v| v.set(self.session.txn.id));
+        Ok(())
+    }
+
+    /// 番号を手放す（確定・取り消しの後）
+    fn finish_txn(&mut self) {
+        let me = self.session.txn.id;
+        if me != 0 {
+            self.txns.active.remove(&me);
+            self.locks.retain(|_, o| *o != me);
+            if self.txns.exclusive == Some(me) {
+                self.txns.exclusive = None;
+                self.pager.end_capture();
+            }
+        }
+        let in_txn = self.session.txn.in_txn;
+        self.session.txn = TxnState { in_txn, ..Default::default() };
+        VIEWER.with(|v| v.set(0));
+    }
+
+    /// 今の表の名前（ひとり占めの間の名前の変更をたどる）
+    fn current_name(&self, name: &str) -> String {
+        let mut n = name.to_string();
+        for (a, b) in &self.session.txn.renames {
+            if a.eq_ignore_ascii_case(&n) {
+                n = b.clone();
+            }
+        }
+        n
+    }
+
+    /// 1 つの版を確定する（-番号 を時刻に）
+    fn finalize_version(&mut self, ti: usize, rid: RowId, me: i64, ts: i64) -> Result<()> {
+        let Some(r) = read_version(&mut self.pager, &self.catalog.tables[ti], rid)? else { return Ok(()) };
+        let (mine_in, mine_out) = (r.since == -me, r.until == -me);
+        if !mine_in && !mine_out {
+            return Ok(());
+        }
+        if mine_out {
+            // 終わらせた版のインデックスは、ここで消す
+            unindex_version(&mut self.pager, &self.catalog.tables[ti], &r.vals, rid)?;
+        }
+        if mine_in && mine_out {
+            // 同じトランザクションで入れて終わらせた版は、だれにも見えないので消す
+            return heap::delete(&mut self.pager, rid);
+        }
+        if mine_in {
+            heap::write_at(&mut self.pager, rid, 0, &ts.to_le_bytes())?;
+        }
+        if mine_out {
+            heap::write_at(&mut self.pager, rid, 8, &ts.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_txn(&mut self) -> Result<()> {
+        let wrote = self.session.txn.id != 0;
+        self.finalize_commit()?;
+        if wrote { self.flush() } else { Ok(()) }
+    }
+
+    /// 確定の書き換え（-番号 → 時刻）をして、番号を手放す。ファイルにはまだ書かない
+    pub(crate) fn finalize_commit(&mut self) -> Result<()> {
+        let me = self.session.txn.id;
+        if me != 0 {
+            let ts = time::now_micros().max(self.pager.last_ts() + 1);
+            self.pager.set_last_ts(ts);
+            let touches = std::mem::take(&mut self.session.txn.touches);
+            if self.session.txn.exclusive_at.is_some() {
+                // 表の形を変えた（作り直した表は行の位置が変わる）：書いた表を読み直して確定する
+                let mut names: Vec<String> = touches.iter().map(|t| self.current_name(&t.table)).collect();
+                names.sort();
+                names.dedup();
+                for n in names {
+                    let Some(ti) = self.catalog.find(&n) else { continue };
+                    let first = self.catalog.tables[ti].first_page;
+                    let rids: Vec<RowId> = heap::scan(&mut self.pager, first)?
+                        .into_iter()
+                        .filter(|(_, b)| {
+                            b.len() >= 16 && {
+                                let s = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                                let u = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                                s == -me || u == -me
+                            }
+                        })
+                        .map(|(rid, _)| rid)
+                        .collect();
+                    for rid in rids {
+                        self.finalize_version(ti, rid, me, ts)?;
+                    }
+                }
+            } else {
+                let mut seen = HashSet::new();
+                for t in &touches {
+                    if !seen.insert((t.table.to_lowercase(), t.rid.page, t.rid.slot)) {
+                        continue;
+                    }
+                    let Some(ti) = self.catalog.find(&t.table) else { continue };
+                    self.finalize_version(ti, t.rid, me, ts)?;
+                }
+            }
+            self.catalog.save(&mut self.pager)?;
+        }
+        self.finish_txn();
+        self.session.txn.in_txn = false;
+        Ok(())
+    }
+
+    /// ファイルに書く（ほかに書き込み中のトランザクションがあれば、開き直したときの掃除の印を付ける）
+    fn flush(&mut self) -> Result<()> {
+        self.pager.set_pending(!self.txns.active.is_empty());
+        self.pager.commit()
+    }
+
+    /// touches の from 番目以降を取り消す（新しい順に）
+    fn undo_touches(&mut self, from: usize) -> Result<()> {
+        let me = self.session.txn.id;
+        let undo: Vec<Touch> = self.session.txn.touches.drain(from..).collect();
+        for t in undo.into_iter().rev() {
+            let Some(ti) = self.catalog.find(&t.table) else { continue };
+            let Some(r) = read_version(&mut self.pager, &self.catalog.tables[ti], t.rid)? else { continue };
+            if t.insert {
+                if r.since == -me {
+                    unindex_version(&mut self.pager, &self.catalog.tables[ti], &r.vals, t.rid)?;
+                    heap::delete(&mut self.pager, t.rid)?;
+                }
+            } else if r.until == -me {
+                heap::write_at(&mut self.pager, t.rid, 8, &CURRENT.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_txn(&mut self) -> Result<()> {
+        if self.session.txn.id != 0 {
+            if let Some(at) = self.session.txn.exclusive_at {
+                // ひとり占めの後の変更は、ページごと戻す
+                self.pager.restore_capture();
+                self.reload_catalog()?;
+                self.session.txn.touches.truncate(at);
+            }
+            self.undo_touches(0)?;
+            self.catalog.save(&mut self.pager)?;
+            self.finish_txn();
+            self.session.txn.in_txn = false;
+            return self.flush();
+        }
+        self.finish_txn();
+        self.session.txn.in_txn = false;
+        Ok(())
+    }
+
+    /// ROLLBACK TO SAVEPOINT
+    pub(crate) fn rollback_to(&mut self, pos: usize, ddl_at: usize) -> Result<()> {
+        if self.session.txn.ddl_count != ddl_at {
+            return Err(DbError::Exec("SAVEPOINT の後に表の形を変えたので、SAVEPOINT までは戻せません（ROLLBACK してください）".into()));
+        }
+        self.undo_touches(pos)?;
+        self.catalog.save(&mut self.pager)
+    }
+
+    /// 文が失敗したとき：その文で番号を取っただけなら手放す
+    pub(crate) fn after_failed_statement(&mut self) {
+        let t = &self.session.txn;
+        if !t.in_txn && t.id != 0 && t.touches.is_empty() {
+            self.finish_txn();
+        }
+    }
+
+    /// 開いたとき：前回、確定していないトランザクションの版がファイルに残っていたら掃除する
+    pub(crate) fn recover_pending(&mut self) -> Result<()> {
+        if !self.pager.pending() {
+            return Ok(());
+        }
+        for ti in 0..self.catalog.tables.len() {
+            let t = self.catalog.tables[ti].clone();
+            for (rid, b) in heap::scan(&mut self.pager, t.first_page)? {
+                if b.len() < 16 {
+                    continue;
+                }
+                let s = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                let u = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                if s < 0 {
+                    if let Some(r) = read_version(&mut self.pager, &t, rid)? {
+                        unindex_version(&mut self.pager, &t, &r.vals, rid)?;
+                    }
+                    heap::delete(&mut self.pager, rid)?;
+                } else if u < 0 {
+                    heap::write_at(&mut self.pager, rid, 8, &CURRENT.to_le_bytes())?;
+                }
+            }
+        }
+        self.pager.set_pending(false);
+        self.pager.commit()
+    }
+}

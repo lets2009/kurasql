@@ -2,7 +2,12 @@
 //!
 //! 行は「版」として保存する：[有効になった時刻 8][終わった時刻 8][値...]
 //! 終わった時刻が CURRENT の版が今の行。UPDATE・DELETE は古い版を消さずに終わらせる。
-//! インデックスには今の版だけを入れる。
+//!
+//! 確定していないトランザクションの版は、時刻の代わりに「-トランザクション番号」を書く。
+//!   since = -T：T が入れた版（T 以外には見えない）
+//!   until = -T：T が終わらせた版（T 以外にはまだ今の行。ほかのトランザクションが触ると T を待つ＝行のロック）
+//! 確定のときに -T を確定の時刻に書き換える。取り消しは T の版を消す・戻す。
+//! インデックスには今の版（と、確定していないトランザクションが終わらせた版）を入れる。古い版の分は確定のときに消す。
 use crate::ast::{BinaryOp, Expr, Insert, InsertSource, Statement};
 use crate::btree;
 use crate::catalog::{Column, FkAction, ForeignKey, IndexMeta, TableMeta, PRIMARY};
@@ -18,6 +23,19 @@ use std::cmp::Ordering;
 
 /// 「今も有効」を表す終わりの時刻
 pub const CURRENT: i64 = i64::MAX;
+
+thread_local! {
+    /// 今の文を実行しているトランザクションの番号（0 = 書き込みをしていない・読み取り専用）
+    pub(crate) static VIEWER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// この版が、今のトランザクションから見て「今の行」か
+pub(crate) fn visible_now(since: i64, until: i64) -> bool {
+    let me = VIEWER.with(|v| v.get());
+    let born = since >= 0 || (me != 0 && -since == me);
+    let open = until == CURRENT || (until < 0 && -until != me);
+    born && open
+}
 /// 履歴を見るための見えない列
 pub const SINCE: &str = "_since";
 pub const UNTIL: &str = "_until";
@@ -96,14 +114,18 @@ pub(crate) enum Version {
     Current,
     AsOf(i64),
     All,
+    /// 確定していない版も含めて全部（表の作り直し用）
+    Raw,
 }
 
 impl Version {
     fn sees(&self, r: &VRow) -> bool {
         match self {
-            Version::Current => r.until == CURRENT,
-            Version::AsOf(t) => r.since <= *t && *t < r.until,
-            Version::All => true,
+            Version::Current => visible_now(r.since, r.until),
+            // 履歴は確定した版だけ（確定していない終わりは、まだ今の行）
+            Version::AsOf(t) => r.since >= 0 && r.since <= *t && (r.until < 0 || *t < r.until),
+            Version::All => r.since >= 0,
+            Version::Raw => true,
         }
     }
 }
@@ -137,8 +159,8 @@ pub(crate) fn table_scope(t: &TableMeta, history: bool) -> Scope {
 
 pub(crate) fn ext_values(r: &VRow) -> Vec<Value> {
     let mut v = r.vals.clone();
-    v.push(Value::DateTime(time::utc_to_local(r.since)));
-    v.push(if r.until == CURRENT {
+    v.push(if r.since < 0 { Value::Null } else { Value::DateTime(time::utc_to_local(r.since)) });
+    v.push(if r.until == CURRENT || r.until < 0 {
         Value::Null
     } else {
         Value::DateTime(time::utc_to_local(r.until))
@@ -270,8 +292,27 @@ pub(crate) fn index_add(pager: &mut Pager, t: &mut TableMeta, i: usize, vals: &[
     let ix = &t.indexes[i];
     if ix.unique && ix.columns.iter().all(|&c| !vals[c].is_null()) {
         let prefix = key_prefix(vals, &ix.columns);
-        if btree::contains_prefix(pager, ix.root, &prefix)? {
-            return Err(dup_error(t, ix, vals));
+        let mut rids = Vec::new();
+        btree::scan_from(pager, ix.root, &prefix, |k| {
+            if !k.starts_with(&prefix) {
+                return false;
+            }
+            rids.push(btree::rid_of(k));
+            true
+        })?;
+        let me = VIEWER.with(|v| v.get());
+        for rid in rids {
+            let Some((since, until)) = version_times(pager, rid)? else { continue };
+            // ほかのトランザクションが入れかけ・終わらせかけの行：その終わりを待つ
+            if since < 0 && -since != me {
+                return Err(DbError::LockWait(-since));
+            }
+            if visible_now(since, until) {
+                if until < 0 {
+                    return Err(DbError::LockWait(-until));
+                }
+                return Err(dup_error(t, ix, vals));
+            }
         }
     }
     let key = index_key(vals, &t.indexes[i].columns, rid);
@@ -290,18 +331,28 @@ pub(crate) fn insert_version(pager: &mut Pager, t: &mut TableMeta, ts: i64, vals
     Ok(rid)
 }
 
-/// 今の版を終わらせる（同じトランザクションで作った版なら跡形なく消す）
-fn close_version(pager: &mut Pager, t: &TableMeta, r: &VRow, ts: i64) -> Result<()> {
+/// 版のインデックスの分を消す（確定・取り消しのとき）
+pub(crate) fn unindex_version(pager: &mut Pager, t: &TableMeta, vals: &[Value], rid: RowId) -> Result<()> {
     for ix in &t.indexes {
-        btree::remove(pager, ix.root, &index_key(&r.vals, &ix.columns, r.rid))?;
+        btree::remove(pager, ix.root, &index_key(vals, &ix.columns, rid))?;
     }
     for f in &t.fulltext {
-        crate::fulltext::remove(pager, f, &r.vals, r.rid)?;
+        crate::fulltext::remove(pager, f, vals, rid)?;
     }
-    if r.since >= ts {
-        heap::delete(pager, r.rid)
-    } else {
-        heap::write_at(pager, r.rid, 8, &ts.to_le_bytes())
+    Ok(())
+}
+
+/// 版の時刻だけを読む（since, until）
+pub(crate) fn version_times(pager: &mut Pager, rid: RowId) -> Result<Option<(i64, i64)>> {
+    Ok(heap::get(pager, rid)?.filter(|b| b.len() >= 16).map(|b| {
+        (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()))
+    }))
+}
+
+pub(crate) fn read_version(pager: &mut Pager, t: &TableMeta, rid: RowId) -> Result<Option<VRow>> {
+    match heap::get(pager, rid)? {
+        Some(b) => Ok(Some(decode_version(rid, &b, t.columns.len())?)),
+        None => Ok(None),
     }
 }
 
@@ -543,7 +594,7 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
     for rid in rids {
         let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
         let r = decode_version(rid, &bytes, t.columns.len())?;
-        if r.until == CURRENT {
+        if visible_now(r.since, r.until) {
             out.push(r);
         }
     }
@@ -555,13 +606,56 @@ fn keys_equal(a: &[Value], b: &[Value]) -> bool {
 }
 
 impl Database {
-    /// この文（トランザクション）で書き込む時刻。前回より必ず後にする。
+    /// 書き込む版の印（-トランザクション番号）。確定のときに時刻に書き換える
     pub(crate) fn write_ts(&mut self) -> i64 {
-        let ts = *self.txn_ts.get_or_insert_with(|| time::now_micros().max(self.pager.last_ts() + 1));
-        if self.pager.last_ts() < ts {
-            self.pager.set_last_ts(ts);
+        let id = self.session.txn.id;
+        debug_assert!(id > 0, "書き込む前にトランザクションの番号を決めること");
+        -id
+    }
+
+    /// 新しい版を入れる（インデックスにも足し、取り消し用に覚える）
+    pub(crate) fn put_version(&mut self, ti: usize, ts: i64, vals: &[Value]) -> Result<RowId> {
+        let rid = insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, vals)?;
+        let name = self.catalog.tables[ti].name.clone();
+        self.session.txn.touch(name, rid, true);
+        Ok(rid)
+    }
+
+    /// ほかのトランザクションがこの行を使っていないか（使っていれば、その終わりを待つ）
+    pub(crate) fn claim_row(&mut self, ti: usize, rid: RowId) -> Result<()> {
+        let me = self.session.txn.id;
+        if let Some((_, until)) = version_times(&mut self.pager, rid)?
+            && until < 0
+            && -until != me
+        {
+            return Err(DbError::LockWait(-until));
         }
-        ts
+        let key = (self.catalog.tables[ti].name.to_lowercase(), rid);
+        if let Some(&o) = self.locks.get(&key)
+            && o != me
+        {
+            return Err(DbError::LockWait(o));
+        }
+        Ok(())
+    }
+
+    /// SELECT ... FOR UPDATE：行を押さえる（トランザクションが終わるまで、ほかは書き換えられない）
+    pub(crate) fn lock_row(&mut self, ti: usize, rid: RowId) -> Result<()> {
+        self.claim_row(ti, rid)?;
+        let me = self.session.txn.id;
+        if me != 0 {
+            self.locks.insert((self.catalog.tables[ti].name.to_lowercase(), rid), me);
+        }
+        Ok(())
+    }
+
+    /// 今の版を終わらせる（ほかのトランザクションが使っていれば待つ）
+    fn end_version(&mut self, ti: usize, r: &VRow, ts: i64) -> Result<()> {
+        self.claim_row(ti, r.rid)?;
+        heap::write_at(&mut self.pager, r.rid, 8, &ts.to_le_bytes())?;
+        let name = self.catalog.tables[ti].name.clone();
+        self.session.txn.touch(name, r.rid, false);
+        Ok(())
     }
 
     pub(crate) fn run(&mut self, stmt: Statement) -> Result<Output> {
@@ -697,7 +791,7 @@ impl Database {
         Ok(match heap::get(&mut self.pager, rid)? {
             Some(b) => {
                 let r = decode_version(rid, &b, ncols)?;
-                (r.until == CURRENT).then_some(r)
+                visible_now(r.since, r.until).then_some(r)
             }
             None => None,
         })
@@ -995,7 +1089,7 @@ impl Database {
                     crate::eval::push_warning(e.to_string());
                     continue;
                 }
-                insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
+                self.put_version(ti, ts, &full)?;
                 self.check_fk_child(ti, &full)?;
                 if first_id.is_none() {
                     first_id = row_id;
@@ -1025,7 +1119,7 @@ impl Database {
                 // REPLACE：ぶつかった行を消してから入れる
                 affected += conflicts.len();
                 self.delete_rows(ti, conflicts, ts, 0)?;
-                insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
+                self.put_version(ti, ts, &full)?;
                 self.check_fk_child(ti, &full)?;
                 if first_id.is_none() {
                     first_id = row_id;
@@ -1246,15 +1340,18 @@ impl Database {
 
     fn delete_rows(&mut self, ti: usize, rows: Vec<VRow>, ts: i64, depth: usize) -> Result<()> {
         // 連鎖の途中で同じ行がもう消えていることがある
-        let rows: Vec<VRow> = rows
-            .into_iter()
-            .filter(|r| matches!(heap::get(&mut self.pager, r.rid), Ok(Some(b)) if b.len() >= 16 && i64::from_le_bytes(b[8..16].try_into().unwrap()) == CURRENT))
-            .collect();
-        {
-            let t = &self.catalog.tables[ti];
-            for r in &rows {
-                close_version(&mut self.pager, t, r, ts)?;
+        let mut live = Vec::with_capacity(rows.len());
+        for r in rows {
+            if let Some((_, until)) = version_times(&mut self.pager, r.rid)?
+                && until != ts
+                && (until == CURRENT || until < 0)
+            {
+                live.push(r);
             }
+        }
+        let rows = live;
+        for r in &rows {
+            self.end_version(ti, r, ts)?;
         }
         self.on_parent_change(ti, &rows, None, ts, depth)
     }
@@ -1275,14 +1372,11 @@ impl Database {
             news.push(nv);
         }
         // 先に古い版をすべて終わらせてから新しい版を入れる（主キーの入れ替えもできる）
-        {
-            let t = &self.catalog.tables[ti];
-            for r in &olds {
-                close_version(&mut self.pager, t, r, ts)?;
-            }
+        for r in &olds {
+            self.end_version(ti, r, ts)?;
         }
         for nv in &news {
-            insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, nv)?;
+            self.put_version(ti, ts, nv)?;
         }
         let fk_cols: Vec<usize> = self.catalog.tables[ti].fks.iter().flat_map(|f| f.columns.clone()).collect();
         for (o, nv) in olds.iter().zip(&news) {
@@ -1491,7 +1585,7 @@ impl Database {
         let t = &self.catalog.tables[ti];
         let old: Vec<RowId> = scan_versions(&mut self.pager, t, &Version::All)?
             .into_iter()
-            .filter(|r| r.until != CURRENT && r.until <= limit)
+            .filter(|r| r.until >= 0 && r.until != CURRENT && r.until <= limit)
             .map(|r| r.rid)
             .collect();
         for rid in &old {

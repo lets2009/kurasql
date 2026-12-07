@@ -11,6 +11,10 @@ pub enum DbError {
     Exec(String),
     /// データファイルの中身が壊れている
     Corrupt(String),
+    /// ほかのトランザクション（番号）が行を使っているので、その終わりを待つ必要がある
+    LockWait(i64),
+    /// お互いに待ち合っている（デッドロック）。このトランザクションは取り消した
+    Deadlock,
 }
 
 impl fmt::Display for DbError {
@@ -20,6 +24,8 @@ impl fmt::Display for DbError {
             DbError::Syntax(m) => write!(f, "構文エラー: {m}"),
             DbError::Exec(m) => write!(f, "{m}"),
             DbError::Corrupt(m) => write!(f, "データファイルが壊れています: {m}"),
+            DbError::LockWait(t) => write!(f, "ほかのトランザクション（{t}）が行を使っています。終わるのを待ってやり直してください"),
+            DbError::Deadlock => write!(f, "デッドロックになったので、このトランザクションを取り消しました（やり直してください）"),
         }
     }
 }

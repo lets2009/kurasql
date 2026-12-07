@@ -1,0 +1,193 @@
+//! 書き込みどうしの同時実行（行ごとのロック）。接続を session の入れ替えで再現する
+use hakodb::error::DbError;
+use hakodb::{Database, Output, Session, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+struct TempFile(PathBuf);
+impl TempFile {
+    fn new() -> TempFile {
+        let p = std::env::temp_dir().join(format!("hakodb-cc-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let t = TempFile(p);
+        t.clean();
+        t
+    }
+    fn clean(&self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+    }
+}
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+/// 2 つの接続を持つ Database（as_a・as_b で切り替える）
+struct Two {
+    db: Database,
+    other: Session,
+    on_a: bool,
+}
+impl Two {
+    fn new(path: &PathBuf) -> Two {
+        Two { db: Database::open(path).unwrap(), other: Session::default(), on_a: true }
+    }
+    fn switch(&mut self, a: bool) {
+        if self.on_a != a {
+            std::mem::swap(&mut self.db.session, &mut self.other);
+            self.on_a = a;
+        }
+    }
+    fn a(&mut self, sql: &str) -> Result<Vec<Output>, DbError> {
+        self.switch(true);
+        self.db.execute(sql)
+    }
+    fn b(&mut self, sql: &str) -> Result<Vec<Output>, DbError> {
+        self.switch(false);
+        self.db.execute(sql)
+    }
+    fn col(&mut self, a: bool, sql: &str) -> Vec<String> {
+        self.switch(a);
+        match self.db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows.into_iter().map(|r| r[0].to_string()).collect(),
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+fn waits(r: Result<Vec<Output>, DbError>) -> bool {
+    matches!(r, Err(DbError::LockWait(_)))
+}
+
+#[test]
+fn different_rows_do_not_wait() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    t.a("BEGIN; UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    // B は別の行なら待たずに書ける
+    t.b("BEGIN; UPDATE t SET v = 22 WHERE id = 2; INSERT INTO t VALUES (4, 40)").unwrap();
+    // 確定していない変更は、お互いに見えない
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["11", "20", "30"]);
+    assert_eq!(t.col(false, "SELECT v FROM t ORDER BY id"), ["10", "22", "30", "40"]);
+    // 同じ行は待つ
+    assert!(waits(t.b("UPDATE t SET v = 99 WHERE id = 1")));
+    assert!(waits(t.a("DELETE FROM t WHERE id = 2")));
+    // 待った文は取り消されて、それまでの変更は残る
+    assert_eq!(t.col(false, "SELECT v FROM t ORDER BY id"), ["10", "22", "30", "40"]);
+    t.a("COMMIT").unwrap();
+    t.b("UPDATE t SET v = 99 WHERE id = 1").unwrap();
+    t.b("COMMIT").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["99", "22", "30", "40"]);
+}
+
+#[test]
+fn rollback_keeps_others_changes() {
+    let f = TempFile::new();
+    {
+        let mut t = Two::new(&f.0);
+        t.a("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), INDEX (v))").unwrap();
+        // 同じページに A と B の行が混ざる
+        t.a("BEGIN").unwrap();
+        t.b("BEGIN").unwrap();
+        for i in 0..50 {
+            t.a(&format!("INSERT INTO t VALUES ({}, 'a')", i * 2)).unwrap();
+            t.b(&format!("INSERT INTO t VALUES ({}, 'b')", i * 2 + 1)).unwrap();
+        }
+        t.b("COMMIT").unwrap();
+        t.a("UPDATE t SET v = 'x' WHERE id < 10").unwrap();
+        t.a("ROLLBACK").unwrap();
+        assert_eq!(t.col(true, "SELECT COUNT(*) FROM t"), ["50"]);
+        assert_eq!(t.col(true, "SELECT COUNT(*) FROM t WHERE v = 'b'"), ["50"]);
+        assert_eq!(t.col(true, "SELECT COUNT(*) FROM t WHERE v = 'a'"), ["0"]);
+    }
+    // 開き直しても同じ
+    let mut db = Database::open(&f.0).unwrap();
+    match db.execute("SELECT COUNT(*), MIN(id) FROM t").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert_eq!(rows[0], vec![Value::Int(50), Value::Int(1)]),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn unique_keys_wait_for_the_other() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(50) UNIQUE)").unwrap();
+    t.a("BEGIN; INSERT INTO t VALUES (1, 'x@example.com')").unwrap();
+    // A が入れかけた値：B は待つ
+    assert!(waits(t.b("INSERT INTO t VALUES (2, 'x@example.com')")));
+    assert!(waits(t.b("INSERT INTO t VALUES (1, 'y@example.com')")));
+    // A が取り消せば B は入れられる
+    t.a("ROLLBACK").unwrap();
+    t.b("INSERT INTO t VALUES (2, 'x@example.com')").unwrap();
+    // 確定済みの値とぶつかれば重複のエラー
+    assert!(matches!(t.a("INSERT INTO t VALUES (3, 'x@example.com')"), Err(DbError::Exec(m)) if m.contains("既に")));
+    // 自分のトランザクションの中で入れ替えるのはよい
+    t.a("BEGIN; UPDATE t SET email = 'z@example.com' WHERE id = 2; INSERT INTO t VALUES (4, 'x@example.com'); COMMIT").unwrap();
+    assert_eq!(t.col(false, "SELECT email FROM t ORDER BY id"), ["z@example.com", "x@example.com"]);
+}
+
+#[test]
+fn select_for_update_and_savepoints() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    t.a("BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE").unwrap();
+    assert!(waits(t.b("UPDATE t SET v = 0 WHERE id = 1")));
+    t.b("UPDATE t SET v = 21 WHERE id = 2").unwrap();
+    // SAVEPOINT まで戻す
+    t.a("UPDATE t SET v = 11 WHERE id = 1; SAVEPOINT s; UPDATE t SET v = 12 WHERE id = 1; INSERT INTO t VALUES (3, 30)").unwrap();
+    t.a("ROLLBACK TO SAVEPOINT s").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["11", "21"]);
+    t.a("COMMIT").unwrap();
+    t.b("UPDATE t SET v = 0 WHERE id = 1").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["0", "21"]);
+    // 履歴は確定した版だけ
+    assert_eq!(t.col(true, "SELECT v FROM t ALL VERSIONS WHERE id = 1 ORDER BY _since"), ["10", "11", "0"]);
+}
+
+#[test]
+fn ddl_waits_for_writers() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10)").unwrap();
+    t.a("BEGIN; UPDATE t SET v = 11").unwrap();
+    // 表の形を変えるのは、ほかの書き込みが終わってから
+    assert!(waits(t.b("ALTER TABLE t ADD COLUMN w INT")));
+    t.a("COMMIT").unwrap();
+    t.b("BEGIN; ALTER TABLE t ADD COLUMN w INT DEFAULT 5; UPDATE t SET w = 6").unwrap();
+    // 形を変えている間は、ほかのトランザクションの書き込みが待つ
+    assert!(waits(t.a("INSERT INTO t (id, v) VALUES (2, 20)")));
+    // 取り消すと形も元に戻る
+    t.b("ROLLBACK").unwrap();
+    t.a("INSERT INTO t (id, v) VALUES (2, 20)").unwrap();
+    assert!(t.a("SELECT w FROM t").is_err());
+    assert_eq!(t.col(false, "SELECT v FROM t ORDER BY id"), ["11", "20"]);
+    // 形を変えて確定する（作り直した表の行も確定される）
+    t.b("BEGIN; UPDATE t SET v = 12 WHERE id = 1; ALTER TABLE t ADD COLUMN w INT DEFAULT 5; RENAME TABLE t TO t2; COMMIT").unwrap();
+    assert_eq!(t.col(true, "SELECT v + w FROM t2 ORDER BY id"), ["17", "25"]);
+}
+
+#[test]
+fn unfinished_transactions_are_cleaned_on_open() {
+    let f = TempFile::new();
+    {
+        let mut t = Two::new(&f.0);
+        t.a("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10)").unwrap();
+        t.a("BEGIN; INSERT INTO t VALUES (2, 20); UPDATE t SET v = 11 WHERE id = 1").unwrap();
+        // B の確定で、A の確定していない版もファイルに書かれる
+        t.b("INSERT INTO t VALUES (3, 30)").unwrap();
+        // A は確定しないまま終わる
+    }
+    let mut db = Database::open(&f.0).unwrap();
+    match db.execute("SELECT GROUP_CONCAT(id ORDER BY id), SUM(v) FROM t").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert_eq!(rows[0], vec![Value::Text("1,3".into()), Value::Int(40)]),
+        o => panic!("{o:?}"),
+    }
+    // A の入れかけた値は使える
+    db.execute("INSERT INTO t VALUES (2, 2); UPDATE t SET v = 12 WHERE id = 1").unwrap();
+}

@@ -181,8 +181,9 @@ struct Shared {
     reader: ReaderHandle,
     /// 確定の反映と読み取りが重ならないようにする
     io_lock: Arc<RwLock<()>>,
-    /// トランザクション中の接続（その接続の文が終わるまで、ほかは待つ）
-    owner: Mutex<Option<u32>>,
+    /// ロック待ち：待っているトランザクション → 待たれているトランザクション（デッドロックを見つける）
+    waits: Mutex<HashMap<i64, i64>>,
+    /// トランザクションが終わったかもしれない合図
     released: Condvar,
     cfg: ServerConfig,
     next_id: AtomicU32,
@@ -197,7 +198,7 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         db: Mutex::new(db),
         reader,
         io_lock,
-        owner: Mutex::new(None),
+        waits: Mutex::new(HashMap::new()),
         released: Condvar::new(),
         cfg,
         next_id: AtomicU32::new(1),
@@ -333,6 +334,8 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
     match e {
         DbError::Syntax(_) => (1064, "42000"),
         DbError::Io(_) | DbError::Corrupt(_) => (1105, "HY000"),
+        DbError::LockWait(_) => (1205, "HY000"),
+        DbError::Deadlock => (1213, "40001"),
         DbError::Exec(_) => {
             if has("権限がありません") && has("for table") {
                 (1142, "42000")
@@ -823,53 +826,58 @@ impl Conn {
 
     // ---------- 実行 ----------
 
-    /// ほかの接続のトランザクションが終わるのを待って、順番を取る
-    fn acquire(&self) -> bool {
-        let deadline = Instant::now() + self.shared.cfg.lock_wait;
-        let mut owner = self.shared.owner.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match *owner {
-                None => {
-                    *owner = Some(self.id);
-                    return true;
-                }
-                Some(o) if o == self.id => return true,
-                _ => {}
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            owner = self.shared.released.wait_timeout(owner, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-        }
-    }
-
-    fn release(&self) {
-        let mut owner = self.shared.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if *owner == Some(self.id) {
-            *owner = None;
-            self.shared.released.notify_all();
-        }
-    }
-
     fn with_db<R>(&mut self, f: impl FnOnce(&mut Database) -> R) -> Result<R, DbError> {
-        if !self.acquire() {
-            return Err(DbError::Exec(format!(
-                "ロック待ちが {} 秒を超えました（ほかの接続のトランザクションが終わっていません）",
-                self.shared.cfg.lock_wait.as_secs()
-            )));
-        }
         let shared = self.shared.clone();
         let mut db: MutexGuard<Database> = shared.db.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::swap(&mut db.session, &mut self.session);
         let r = f(&mut db);
-        self.in_txn = db.in_transaction();
+        self.in_txn = db.in_transaction() || db.transaction_id() != 0;
         std::mem::swap(&mut db.session, &mut self.session);
         drop(db);
-        if !self.in_txn {
-            self.release();
-        }
+        // 待っている接続に、トランザクションが終わったかもしれないと知らせる
+        self.shared.released.notify_all();
         Ok(r)
+    }
+
+    /// 行を使っているトランザクション other が終わるのを待つ。
+    /// 待ち合い（デッドロック）なら、このトランザクションを取り消して Deadlock を返す
+    fn wait_for(&mut self, me: i64, other: i64, deadline: Instant) -> Result<(), DbError> {
+        if me != 0 {
+            let mut w = self.shared.waits.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur = other;
+            let mut steps = 0;
+            while let Some(&n) = w.get(&cur) {
+                if n == me {
+                    drop(w);
+                    self.with_db(|db| db.abandon_transaction())??;
+                    return Err(DbError::Deadlock);
+                }
+                cur = n;
+                steps += 1;
+                if steps > 10_000 {
+                    break;
+                }
+            }
+            w.insert(me, other);
+        }
+        let res = loop {
+            if !self.with_db(|db| db.transaction_active(other))? {
+                break Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break Err(DbError::Exec(format!(
+                    "ロック待ちが {} 秒を超えました（ほかの接続のトランザクションが終わっていません）",
+                    self.shared.cfg.lock_wait.as_secs()
+                )));
+            }
+            let g = self.shared.waits.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.shared.released.wait_timeout(g, (deadline - now).min(Duration::from_millis(50)));
+        };
+        if me != 0 {
+            self.shared.waits.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
+        }
+        res
     }
 
     fn exec(&mut self, st: Statement) -> Result<Output, DbError> {
@@ -883,7 +891,15 @@ impl Conn {
             std::mem::swap(&mut rdb.session, &mut self.session);
             return r;
         }
-        self.with_db(|db| db.execute_statement(st))?
+        // ほかのトランザクションが使っている行に当たったら、終わるのを待ってやり直す
+        let deadline = Instant::now() + self.shared.cfg.lock_wait;
+        loop {
+            let (r, me) = self.with_db(|db| (db.execute_statement(st.clone()), db.transaction_id()))?;
+            match r {
+                Err(DbError::LockWait(other)) => self.wait_for(me, other, deadline)?,
+                r => return r,
+            }
+        }
     }
 
     /// 結果を送る（binary はプリペアド文の形）
@@ -1227,13 +1243,8 @@ impl Conn {
     /// 切断時：確定していない変更を捨て、順番を返す
     fn cleanup(&mut self) {
         if self.in_txn {
-            let shared = self.shared.clone();
-            let mut db = shared.db.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::swap(&mut db.session, &mut self.session);
-            let _ = db.abandon_transaction();
-            std::mem::swap(&mut db.session, &mut self.session);
+            let _ = self.with_db(|db| db.abandon_transaction());
             self.in_txn = false;
         }
-        self.release();
     }
 }

@@ -6,6 +6,7 @@
 //!   12..16 カタログ（テーブル定義）の先頭ページ（0 = まだ無い）
 //!   16..20 空きページのつながりの先頭（0 = 無い）
 //!   20..28 最後に使った書き込み時刻（履歴用、UTC マイクロ秒）
+//!   28..32 確定していないトランザクションの版が残っているかもしれない（1 = 開くときに掃除する）
 //!
 //! 確定（commit）の流れ：
 //!   1. 変更したページの全体を WAL ファイル（<データファイル>-wal）に書き、ディスクまで届ける
@@ -61,6 +62,7 @@ struct Header {
     catalog_page: PageId,
     free_head: PageId,
     last_ts: i64,
+    pending: u32,
 }
 
 /// 1 つの文の取り消し用：変更前のページと、ヘッダーの値
@@ -91,6 +93,8 @@ pub struct Pager {
     h: Header,
     header_dirty: bool,
     undo: Option<Undo>,
+    /// 表の形を変えるトランザクションの取り消し用：ひとり占めを始めてから変えたページの元の中身
+    capture: Option<Undo>,
 }
 
 impl Pager {
@@ -124,9 +128,11 @@ impl Pager {
                 catalog_page: 0,
                 free_head: 0,
                 last_ts: 0,
+                pending: 0,
             },
             header_dirty: false,
             undo: None,
+            capture: None,
         };
         p.recover()?;
         let len = p.file.metadata()?.len();
@@ -179,6 +185,7 @@ impl Pager {
             catalog_page: get_u32(&b, 12),
             free_head: get_u32(&b, 16),
             last_ts: i64::from_le_bytes(b[20..28].try_into().unwrap()),
+            pending: get_u32(&b, 28),
         };
         self.header_dirty = false;
         Ok(())
@@ -191,6 +198,7 @@ impl Pager {
         put_u32(&mut h[..], 12, self.h.catalog_page);
         put_u32(&mut h[..], 16, self.h.free_head);
         h[20..28].copy_from_slice(&self.h.last_ts.to_le_bytes());
+        put_u32(&mut h[..], 28, self.h.pending);
         h
     }
 
@@ -241,9 +249,10 @@ impl Pager {
             wal_path: PathBuf::new(),
             cache: HashMap::new(),
             dirty: HashSet::new(),
-            h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0 },
+            h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0, pending: 0 },
             header_dirty: false,
             undo: None,
+            capture: None,
         };
         p.read_header()?;
         Ok(p)
@@ -259,14 +268,42 @@ impl Pager {
 
     /// 文の取り消し用に、変更前の中身を控える
     fn note(&mut self, id: PageId) {
-        if let Some(u) = self.undo.as_mut()
-            && !u.pages.contains_key(&id)
-        {
-            let pre = self
-                .cache
-                .get(&id)
-                .map(|b| (b.clone(), self.dirty.contains(&id)));
-            u.pages.insert(id, pre);
+        for u in [self.undo.as_mut(), self.capture.as_mut()].into_iter().flatten() {
+            u.pages.entry(id).or_insert_with(|| self.cache.get(&id).map(|b| (b.clone(), self.dirty.contains(&id))));
+        }
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub fn pending(&self) -> bool {
+        self.h.pending != 0
+    }
+
+    pub fn set_pending(&mut self, p: bool) {
+        if (self.h.pending != 0) != p {
+            self.h.pending = p as u32;
+            self.header_dirty = true;
+        }
+    }
+
+    /// ひとり占めの始まり：ここからのページの変更を控える
+    pub fn begin_capture(&mut self) {
+        self.capture = Some(Undo { pages: HashMap::new(), header: self.h, header_dirty: self.header_dirty });
+    }
+
+    pub fn end_capture(&mut self) {
+        self.capture = None;
+    }
+
+    /// ひとり占めの始まりの状態にページを戻す
+    pub fn restore_capture(&mut self) {
+        if let Some(u) = self.capture.take() {
+            let keep = self.undo.take();
+            self.undo = Some(u);
+            self.undo_statement();
+            self.undo = keep;
         }
     }
 

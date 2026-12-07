@@ -687,6 +687,7 @@ impl Database {
                 return exec_err(format!("テーブル {b} は既にあります"));
             }
             let old = std::mem::replace(&mut self.catalog.tables[ti].name, b.clone());
+            self.session.txn.renames.push((old.clone(), b.clone()));
             for t in &mut self.catalog.tables {
                 for fk in &mut t.fks {
                     if fk.ref_table.eq_ignore_ascii_case(&old) {
@@ -951,6 +952,7 @@ impl Database {
             if self.catalog.find(&n).is_some_and(|x| x != ti) {
                 return exec_err(format!("テーブル {n} は既にあります"));
             }
+            self.session.txn.renames.push((t.name.clone(), n.clone()));
             t.name = n;
         }
         let tname = t.name.clone();
@@ -1000,7 +1002,7 @@ impl Database {
 
     /// 列の形が変わったので、過去の版も含めて行を作り直し、インデックスも作り直す
     fn rebuild_table(&mut self, ti: usize, orig: &TableMeta, src: &[Option<usize>]) -> Result<()> {
-        let versions = scan_versions(&mut self.pager, orig, &Version::All)?;
+        let versions = scan_versions(&mut self.pager, orig, &Version::Raw)?;
         self.free_table_storage(orig)?;
         {
             let t = &mut self.catalog.tables[ti];
@@ -1021,7 +1023,8 @@ impl Database {
             .map(|(c, s)| if s.is_none() { Ok(default_value(c)?.unwrap_or(Value::Null)) } else { Ok(Value::Null) })
             .collect::<Result<_>>()?;
         for v in versions {
-            let current = v.until == CURRENT;
+            // 今の版（確定していないトランザクションが終わらせた版も、確定まではインデックスに入れる）
+            let current = v.until == CURRENT || v.until < 0;
             let mut vals = Vec::with_capacity(cols.len());
             for (ni, (c, s)) in cols.iter().zip(src).enumerate() {
                 let raw = match s {

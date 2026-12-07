@@ -29,6 +29,7 @@ pub(crate) mod sha;
 pub mod time;
 pub mod value;
 mod viewdml;
+pub mod txn;
 mod jsontable;
 mod fulltext;
 mod loaddata;
@@ -74,6 +75,8 @@ pub struct Session {
     pub login: String,
     /// 直前の文の警告（SHOW WARNINGS）
     pub warnings: Vec<String>,
+    /// トランザクション
+    pub txn: txn::TxnState,
 }
 
 impl Default for Session {
@@ -88,6 +91,7 @@ impl Default for Session {
             user: None,
             login: "root@localhost".into(),
             warnings: Vec::new(),
+            txn: txn::TxnState::default(),
         }
     }
 }
@@ -102,12 +106,10 @@ pub struct ReaderHandle {
 pub struct Database {
     pager: pager::Pager,
     catalog: catalog::Catalog,
-    /// トランザクションの途中か（BEGIN の後、または autocommit = 0）
-    in_txn: bool,
-    /// このトランザクションで書き込む時刻（履歴用）
-    txn_ts: Option<i64>,
-    /// SAVEPOINT
-    savepoints: Vec<(String, pager::Savepoint)>,
+    /// 書き込み中のトランザクションの台帳（全部の接続で共有）
+    txns: txn::TxnTable,
+    /// SELECT ... FOR UPDATE などで押さえた行（表の名前（小文字）, 行の位置）→ トランザクションの番号
+    locks: std::collections::HashMap<(String, heap::RowId), i64>,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
@@ -122,7 +124,7 @@ pub struct Database {
     admin_name: Option<String>,
     /// データベース名（ファイル名から。USE や データベース名.表名 で使う）
     db_name: String,
-    /// 今の接続の状態
+    /// 今の接続の状態（トランザクションも含む。サーバーは接続ごとに入れ替える）
     pub session: Session,
 }
 
@@ -133,12 +135,11 @@ impl Database {
         let db_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "hakodb".into());
         let mut pager = pager::Pager::open(path)?;
         let catalog = catalog::Catalog::load(&mut pager)?;
-        Ok(Database {
+        let mut db = Database {
             pager,
             catalog,
-            in_txn: false,
-            txn_ts: None,
-            savepoints: Vec::new(),
+            txns: txn::TxnTable::default(),
+            locks: std::collections::HashMap::new(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -147,7 +148,10 @@ impl Database {
             admin_name: None,
             db_name,
             session: Session::default(),
-        })
+        };
+        // 前回、確定していないトランザクションの版が残っていたら掃除する
+        db.recover_pending()?;
+        Ok(db)
     }
 
     /// ほかの接続の読み取り用の窓口を開く。確定済みの内容だけが見える。
@@ -158,9 +162,8 @@ impl Database {
         Ok(Database {
             pager,
             catalog,
-            in_txn: false,
-            txn_ts: None,
-            savepoints: Vec::new(),
+            txns: txn::TxnTable::default(),
+            locks: std::collections::HashMap::new(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -203,7 +206,17 @@ impl Database {
 
     /// トランザクションの途中か
     pub fn in_transaction(&self) -> bool {
-        self.in_txn
+        self.session.txn.in_txn
+    }
+
+    /// 書き込み中のトランザクションの番号（0 = なし）
+    pub fn transaction_id(&self) -> i64 {
+        self.session.txn.id
+    }
+
+    /// その番号のトランザクションがまだ終わっていないか
+    pub fn transaction_active(&self, id: i64) -> bool {
+        self.txns.active.contains(&id)
     }
 
     fn reload_catalog(&mut self) -> Result<()> {
@@ -211,30 +224,14 @@ impl Database {
         Ok(())
     }
 
-    fn commit_txn(&mut self) -> Result<()> {
-        self.in_txn = false;
-        self.txn_ts = None;
-        self.savepoints.clear();
-        if let Err(e) = self.pager.commit() {
-            self.pager.rollback()?;
-            self.reload_catalog()?;
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    fn rollback_txn(&mut self) -> Result<()> {
-        self.in_txn = false;
-        self.txn_ts = None;
-        self.savepoints.clear();
-        self.pager.rollback()?;
-        self.reload_catalog()
-    }
 
     /// 1 つの文を実行する。
     /// トランザクションの外では、文ごとに確定する（失敗したら何も変わらない）。
     /// トランザクションの中で文が失敗したら、その文の変更だけを取り消す。
     pub fn execute_statement(&mut self, stmt: Statement) -> Result<Output> {
+        // 見える版を決める（読み取り専用の窓口は、確定済みだけ）
+        let viewer = if self.pager.is_readonly() { 0 } else { self.session.txn.id };
+        executor::VIEWER.with(|v| v.set(viewer));
         // 式の計算で使う変数を用意する
         eval::LAST_INSERT_ID.with(|c| c.set(self.session.last_insert_id));
         eval::ROW_COUNT.with(|c| c.set(self.session.row_count));
@@ -270,83 +267,93 @@ impl Database {
         match stmt {
             Statement::Begin => {
                 // MySQL と同じく、途中のトランザクションは確定してから始める
-                if self.in_txn {
+                if self.session.txn.in_txn {
                     self.commit_txn()?;
                 }
-                self.in_txn = true;
-                self.txn_ts = None;
+                self.session.txn.in_txn = true;
                 Ok(Output::Message("トランザクションを始めました".into()))
             }
             Statement::Commit => {
-                if !self.in_txn {
+                if !self.session.txn.in_txn {
                     return Ok(Output::Message("トランザクションの外です（何もしませんでした）".into()));
                 }
                 self.commit_txn()?;
                 Ok(Output::Message("確定しました".into()))
             }
             Statement::Rollback => {
-                if !self.in_txn {
+                if !self.session.txn.in_txn {
                     return Ok(Output::Message("トランザクションの外です（何もしませんでした）".into()));
                 }
                 self.rollback_txn()?;
                 Ok(Output::Message("取り消しました".into()))
             }
             Statement::Savepoint(name) => {
-                if self.in_txn {
-                    self.savepoints.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
-                    let sp = self.pager.savepoint();
-                    self.savepoints.push((name.clone(), sp));
+                let t = &mut self.session.txn;
+                if t.in_txn {
+                    t.savepoints.retain(|(n, _, _)| !n.eq_ignore_ascii_case(&name));
+                    let sp = (name.clone(), t.touches.len(), t.ddl_count);
+                    t.savepoints.push(sp);
                 }
                 Ok(Output::Message(format!("SAVEPOINT {name} を作りました")))
             }
             Statement::RollbackTo(name) => {
-                let Some(pos) = self.savepoints.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+                let Some(pos) = self.session.txn.savepoints.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(&name)) else {
                     return error::exec_err(format!("SAVEPOINT {name} がありません"));
                 };
-                self.savepoints.truncate(pos + 1);
-                self.pager.restore_savepoint(&self.savepoints[pos].1);
-                self.reload_catalog()?;
+                self.session.txn.savepoints.truncate(pos + 1);
+                let (_, at, ddl) = self.session.txn.savepoints[pos].clone();
+                self.rollback_to(at, ddl)?;
                 Ok(Output::Message(format!("SAVEPOINT {name} まで戻しました")))
             }
             Statement::ReleaseSavepoint(name) => {
-                let Some(pos) = self.savepoints.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+                let Some(pos) = self.session.txn.savepoints.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(&name)) else {
                     return error::exec_err(format!("SAVEPOINT {name} がありません"));
                 };
-                self.savepoints.truncate(pos);
+                self.session.txn.savepoints.truncate(pos);
                 Ok(Output::Message(format!("SAVEPOINT {name} を消しました")))
             }
             stmt => {
                 let was_autocommit = self.session.autocommit;
                 // autocommit = 0 なら、最初の文でトランザクションを始める
-                if !self.session.autocommit && !self.in_txn && !matches!(stmt, Statement::Set(_)) {
-                    self.in_txn = true;
-                    self.txn_ts = None;
+                if !self.session.autocommit && !self.session.txn.in_txn && !matches!(stmt, Statement::Set(_)) {
+                    self.session.txn.in_txn = true;
                 }
+                self.check_privileges(&stmt)?;
+                // 書き込む文：番号を決め、ほかのトランザクションとの決まりを守る
+                let writes = !stmt.is_read_only() && !matches!(stmt, Statement::Set(_) | Statement::Use(_));
+                if writes || self.session.txn.id != 0 {
+                    if let Err(e) = self.prepare_write(txn::is_ddl(&stmt)) {
+                        self.after_failed_statement();
+                        return Err(e);
+                    }
+                } else if let Some(x) = self.txns.exclusive {
+                    // ひとり占めの間は、確定していない表の形を見せない
+                    return Err(DbError::LockWait(x));
+                }
+                let mark = self.session.txn.touches.len();
                 self.pager.begin_statement();
-                let res = self.check_privileges(&stmt).and_then(|_| self.run(stmt));
+                let res = self.run(stmt);
                 match res {
                     Ok(o) => {
                         self.pager.end_statement();
                         // SET autocommit = 1 にしたら、途中のトランザクションを確定する
-                        if self.session.autocommit && !was_autocommit && self.in_txn {
+                        if self.session.autocommit && !was_autocommit && self.session.txn.in_txn {
                             self.commit_txn()?;
                         }
-                        if !self.in_txn {
-                            self.txn_ts = None;
-                            if let Err(e) = self.pager.commit() {
-                                self.pager.rollback()?;
-                                self.reload_catalog()?;
-                                return Err(e);
-                            }
+                        if !self.session.txn.in_txn {
+                            self.commit_txn()?;
                         }
                         Ok(o)
                     }
                     Err(e) => {
                         self.pager.undo_statement();
                         self.reload_catalog()?;
-                        if !self.in_txn {
-                            self.txn_ts = None;
+                        self.session.txn.touches.truncate(mark);
+                        if !self.session.txn.in_txn {
+                            // 文ごとのトランザクション：取り消して番号を手放す
+                            self.rollback_txn()?;
                         }
+                        self.after_failed_statement();
                         Err(e)
                     }
                 }
@@ -361,7 +368,7 @@ impl Database {
 
     /// 接続が切れたとき：確定していない変更を捨てる
     pub fn abandon_transaction(&mut self) -> Result<()> {
-        if self.in_txn {
+        if self.session.txn.in_txn || self.session.txn.id != 0 {
             self.rollback_txn()?;
         }
         Ok(())
@@ -389,6 +396,8 @@ impl Database {
     /// テスト用：トランザクションの変更を WAL にだけ書いて「落ちた」ことにする
     #[doc(hidden)]
     pub fn crash_after_wal(mut self) -> Result<()> {
+        self.finalize_commit()?;
+        self.pager.set_pending(!self.txns.active.is_empty());
         self.pager.crash_after_wal()
     }
 }

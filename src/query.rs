@@ -1014,17 +1014,21 @@ impl Database {
                         }
                     };
                     let rowid = self.rowid_mode;
-                    vrows
-                        .into_iter()
-                        .map(|r| {
-                            let id = ((r.rid.page as i64) << 16) | r.rid.slot as i64;
-                            let mut v = if history { ext_values(&r) } else { r.vals };
-                            if rowid {
-                                v.push(Value::Int(id));
-                            }
-                            v
-                        })
-                        .collect()
+                    let mut out = Vec::with_capacity(vrows.len());
+                    for r in vrows {
+                        let id = ((r.rid.page as i64) << 16) | r.rid.slot as i64;
+                        let rid = r.rid;
+                        let mut v = if history { ext_values(&r) } else { r.vals };
+                        if rowid {
+                            v.push(Value::Int(id));
+                        }
+                        // FOR UPDATE・FOR SHARE：条件に合う行を押さえる（ほかのトランザクションが使っていれば待つ）
+                        if s.locking && cond.as_ref().is_none_or(|c| eval(c, &Ctx::row(&src.scope, &v, None)).is_ok_and(|x| is_true(&x))) {
+                            self.lock_row(ti, rid)?;
+                        }
+                        out.push(v);
+                    }
+                    out
                 }
                 SrcData::Rows(r) => {
                     notes.push(format!("{} を読む（サブクエリ・WITH）", src.alias));

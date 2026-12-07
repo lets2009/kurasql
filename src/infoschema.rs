@@ -111,7 +111,7 @@ impl Database {
         m.insert("identity".into(), Value::Int(self.session.last_insert_id));
         m.insert("database".into(), t(&self.db_name));
         m.insert("current_user".into(), t(&self.session.login));
-        m.insert("in_transaction".into(), Value::Int(self.in_txn as i64));
+        m.insert("in_transaction".into(), Value::Int(self.session.txn.in_txn as i64));
         m
     }
 

@@ -31,7 +31,9 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - 既定では `127.0.0.1` だけで待ち受ける。`--bind 0.0.0.0` でほかのマシンからも（そのときは `--require-tls` を推奨）
 - 同時に何本でも接続できる
   - トランザクションの外の `SELECT`（`SHOW` なども）は、ほかの接続と**同時に**、確定済みの内容を読む。ほかの接続がトランザクションの途中でも待たない（READ COMMITTED と同じ見え方）
-  - 書き込み（と `SELECT ... FOR UPDATE`・`FOR SHARE`、トランザクションの中の文）は 1 本ずつ。ほかの接続のトランザクションが終わるまで待つ（50 秒で `1205 Lock wait timeout`）
+  - 書き込みどうしも同時に進む（行ごとのロック）。ほかのトランザクションが書き換え中の行（と `SELECT ... FOR UPDATE` で押さえた行）に触ったときだけ、その終わりを待つ（50 秒で `1205 Lock wait timeout`）
+  - お互いを待ち合ったら（デッドロック）、片方を MySQL と同じ `1213` で取り消す（アプリはやり直す）
+  - 表の形を変える文（`CREATE`・`ALTER`・`DROP` など）は、ほかの書き込みが終わるのを待ってから、ひとり占めで動く
   - 確定の反映（ファイルへの書き込み）の間だけ、読み取りは少し待つ。半端な状態は見えない
 - エラー番号は MySQL と同じ（1062 重複・1146 表が無い・1452 外部キー など）なので、アプリのエラー処理がそのまま効く
 
@@ -70,7 +72,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
-| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
+| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
 | hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -80,7 +82,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 表の定義 | `SPATIAL` インデックス、列ごとの `COLLATE`（今は受け付けて無視） |
 | 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
 | その他 | `LOAD XML`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
-| 接続 | 書き込みどうしの同時実行（行ごとのロック）、列ごとの権限、ロール（`CREATE ROLE`） |
+| 接続 | 列ごとの権限、ロール（`CREATE ROLE`） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
 ### MySQL と違うところ（わざと）
@@ -94,7 +96,8 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - `ENUM`・`SET` の並び順は文字の順（MySQL は選択肢の順）。`SET` に数（ビットの値）は入れられない
 - ビューは作るときに一度実行して誤りを確かめる。`WITH LOCAL CHECK OPTION` も `CASCADED` として扱う
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
-- トランザクションの見え方：外の `SELECT` は READ COMMITTED（文ごとに確定済みの内容）、書き込みどうしは 1 本ずつなので SERIALIZABLE 相当
+- トランザクションの見え方は READ COMMITTED（文ごとに、確定済みの内容と自分の変更が見える）。MySQL の既定の REPEATABLE READ とは違い、同じトランザクションの中でも、ほかの確定がすぐ見える
+- ロックは行（版）ごとだけで、範囲のロック（ギャップロック）は無い。`SELECT ... FOR SHARE` も `FOR UPDATE` と同じく行を押さえる
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
@@ -130,11 +133,16 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | `src/btree.rs` | B+木インデックス |
 | `src/catalog.rs` | テーブル・インデックスの定義をファイルに保存する |
 | `src/heap.rs` | 行をページ（スロット方式）に入れる |
-| `src/pager.rs` | ページの読み書き・WAL・文とトランザクションの取り消し |
+| `src/pager.rs` | ページの読み書き・WAL・文の取り消し・表の形を変えるトランザクションの控え |
+| `src/txn.rs` | トランザクション：行ごとのロック・確定・取り消し・落ちた後の掃除 |
+| `src/server.rs` | MySQL の通信方式・ロック待ちとデッドロックの検出 |
+| `src/ddl.rs` / `src/viewdml.rs` | 表の定義の変更 / ビューへの書き込み |
+| `src/fulltext.rs` / `src/jsontable.rs` / `src/loaddata.rs` | FULLTEXT / JSON_TABLE / LOAD DATA |
+| `src/privs.rs` | ユーザーと権限 |
 | `src/time.rs` | 履歴の時刻（現地時間との変換） |
 | `src/format.rs` | 結果を表の形で表示する |
 
-行は `[有効になった時刻][終わった時刻][値...]` の形で保存する。インデックスには今の版だけを入れる。
+行は `[有効になった時刻][終わった時刻][値...]` の形で保存する。確定していないトランザクションの版は、時刻の代わりに `-トランザクション番号` を書き、これが行のロックを兼ねる（確定のときに時刻へ書き換える）。インデックスには今の版だけを入れる（確定していないトランザクションが終わらせた版は、確定まで残す）。
 
 ## 今の制限
 
@@ -146,7 +154,6 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - `FULLTEXT`：英数字は単語ごと、かな・漢字は 2 文字ずつに切る（MySQL の ngram は英数字も 2 文字ずつ）。関連度は tf × idf²（idf = ln(1 + 行数 / 語を含む行数)）で、数値は MySQL と違う。語が全部の行にあっても当たる。ストップワード・最短の語の長さは無い。`WITH QUERY EXPANSION` は受け付けて普通の検索をする
 - 生成列は `VIRTUAL` でも値をファイルに保存する（読むときに計算しない）
 - `UPDATE IGNORE` で `NOT NULL` の列に NULL を入れようとした行は飛ばす（MySQL は 0 や空文字にして入れる）
-- 書き込みは 1 本ずつ順番に動く（行ごとのロックは無く、トランザクション中はその接続が終わるまでほかの書き込みは待つ）
 - 管理者（起動時の `--user`）は表の中には持たず、いつでも全部の権限を持つ。権限の変更はすぐに効く（`FLUSH PRIVILEGES` は受け付けるだけ）
 - 権限はデータベース全体（`db.*`）・表（`db.表`）・全体（`*.*`）の 3 段。列ごとの権限は無い
 
@@ -154,8 +161,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 書き込みどうしの同時実行（行ごとのロック） |
-| その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
+| 次 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）
 
