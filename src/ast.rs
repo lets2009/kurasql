@@ -67,6 +67,7 @@ pub enum Statement {
         /// CREATE VIEW の後ろの SELECT の文字列（SHOW CREATE VIEW 用）
         sql: String,
         or_replace: bool,
+        check_option: bool,
     },
     DropView {
         names: Vec<String>,

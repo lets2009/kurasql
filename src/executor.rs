@@ -559,6 +559,45 @@ impl Database {
     }
 
     pub(crate) fn run(&mut self, stmt: Statement) -> Result<Output> {
+        // ビューへの INSERT・UPDATE・DELETE は元の表への文に書き換える
+        let stmt = match stmt {
+            Statement::Insert(_) | Statement::Update { .. } | Statement::Delete { .. } => {
+                let (s, checks) = self.rewrite_view_dml(stmt)?;
+                if !checks.is_empty() {
+                    let name = match &s {
+                        Statement::Insert(i) => i.table.clone(),
+                        Statement::Update { table, .. } | Statement::Delete { table, .. } => table.clone(),
+                        _ => unreachable!(),
+                    };
+                    let ti = self.table_index(&name)?;
+                    self.view_check = Some((ti, checks));
+                    let r = self.run_inner(s);
+                    self.view_check = None;
+                    return r;
+                }
+                s
+            }
+            s => s,
+        };
+        self.run_inner(stmt)
+    }
+
+    /// WITH CHECK OPTION のビューから書いた行が、ビューの条件を満たすか
+    fn check_view_option(&self, ti: usize, row: &[Value]) -> Result<()> {
+        if let Some((vt, checks)) = &self.view_check
+            && *vt == ti
+        {
+            let scope = table_scope(&self.catalog.tables[ti], false);
+            for c in checks {
+                if !is_true(&eval(c, &Ctx::row(&scope, row, None))?) {
+                    return exec_err("ビューの条件（WITH CHECK OPTION）に合わない行は書けません");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_inner(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(*ct),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, if_exists),
@@ -607,7 +646,9 @@ impl Database {
             Statement::DropIndex { name, table } => self.drop_index(&name, table.as_deref()),
             Statement::AlterTable { table, actions } => self.alter_table(&table, actions),
             Statement::RenameTable(pairs) => self.rename_tables(pairs),
-            Statement::CreateView { name, columns, query, sql, or_replace } => self.create_view(&name, columns, *query, sql, or_replace),
+            Statement::CreateView { name, columns, query, sql, or_replace, check_option } => {
+                self.create_view(&name, columns, *query, sql, or_replace, check_option)
+            }
             Statement::DropView { names, if_exists } => self.drop_views(names, if_exists),
             Statement::ShowCreateView(name) => self.show_create_view(&name),
             Statement::CreateUser { users, if_not_exists } => self.create_users(users, if_not_exists),
@@ -1061,6 +1102,7 @@ impl Database {
         fill_generated(t, &mut out)?;
         let out = check_row(t, out)?;
         check_constraints(t, &out)?;
+        self.check_view_option(ti, &out)?;
         Ok(out)
     }
 
@@ -1219,6 +1261,9 @@ impl Database {
             fill_generated(t, &mut nv)?;
             let nv = check_row(t, nv)?;
             check_constraints(t, &nv)?;
+            if depth == 0 {
+                self.check_view_option(ti, &nv)?;
+            }
             olds.push(r);
             news.push(nv);
         }

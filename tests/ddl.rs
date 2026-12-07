@@ -325,3 +325,40 @@ fn rename_index_and_add_many_columns() {
     assert!(err(&mut db, "ALTER TABLE t RENAME INDEX idx_a TO PRIMARY").contains("PRIMARY"));
     db.execute("DROP INDEX idx_a ON t").unwrap();
 }
+
+#[test]
+fn updatable_views() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE emp (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20), dept VARCHAR(10), salary INT);
+         INSERT INTO emp (name, dept, salary) VALUES ('a','dev',300),('b','dev',400),('c','ops',200);
+         CREATE VIEW dev AS SELECT id, name AS 氏名, salary, salary * 12 AS 年収 FROM emp e WHERE e.dept = 'dev';
+         CREATE VIEW dev_chk AS SELECT * FROM emp WHERE dept = 'dev' WITH CHECK OPTION;
+         CREATE VIEW rich AS SELECT id, 氏名, salary FROM dev WHERE salary > 350 WITH CHECK OPTION;
+         CREATE VIEW agg AS SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept;",
+    )
+    .unwrap();
+    // ビューの条件の外の行は変わらない
+    db.execute("UPDATE dev SET salary = salary + 1 WHERE 氏名 = 'a'").unwrap();
+    db.execute("UPDATE dev SET salary = 999 WHERE 氏名 = 'c'").unwrap();
+    assert_eq!(rows(&mut db, "SELECT salary FROM emp ORDER BY id"), vec![vec![Value::Int(301)], vec![Value::Int(400)], vec![Value::Int(200)]]);
+    // 式の列には入れられない
+    assert!(err(&mut db, "UPDATE dev SET 年収 = 1").contains("式"));
+    // 列名はビューの名前で
+    db.execute("INSERT INTO dev (氏名, salary) VALUES ('d', 500)").unwrap();
+    assert_eq!(rows(&mut db, "SELECT dept FROM emp WHERE name = 'd'"), vec![vec![Value::Null]]);
+    // WITH CHECK OPTION
+    assert!(err(&mut db, "INSERT INTO dev_chk (name, dept, salary) VALUES ('x', 'ops', 1)").contains("CHECK OPTION"));
+    db.execute("INSERT INTO dev_chk (name, dept, salary) VALUES ('y', 'dev', 1)").unwrap();
+    assert!(err(&mut db, "UPDATE dev_chk SET dept = 'ops' WHERE name = 'y'").contains("CHECK OPTION"));
+    // 入れ子のビュー（CASCADED は内側の条件も）
+    assert!(err(&mut db, "UPDATE rich SET salary = 100").contains("CHECK OPTION"));
+    db.execute("UPDATE rich SET salary = 401 WHERE 氏名 = 'b'").unwrap();
+    assert_eq!(rows(&mut db, "SELECT 氏名, salary FROM rich"), vec![vec![Value::Text("b".into()), Value::Int(401)]]);
+    db.execute("DELETE FROM rich").unwrap();
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM emp"), vec![vec![Value::Int(4)]]);
+    // 書き換えられないビュー
+    assert!(err(&mut db, "DELETE FROM agg").contains("集計"));
+    assert!(rows(&mut db, "SHOW CREATE VIEW rich")[0][1].to_string().contains("CHECK OPTION"));
+}

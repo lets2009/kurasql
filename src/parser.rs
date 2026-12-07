@@ -782,13 +782,14 @@ impl Parser {
         let query = self.select()?;
         // SHOW CREATE VIEW 用に SELECT の部分を文字に戻しておく
         let sql = self.toks[start..self.pos].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ");
-        if self.eat_kw("WITH") {
+        let check_option = self.eat_kw("WITH");
+        if check_option {
             self.eat_kw("CASCADED");
             self.eat_kw("LOCAL");
             self.expect_kw("CHECK")?;
             self.expect_kw("OPTION")?;
         }
-        Ok(Statement::CreateView { name, columns, query: Box::new(query), sql, or_replace })
+        Ok(Statement::CreateView { name, columns, query: Box::new(query), sql, or_replace, check_option })
     }
 
     fn opt_if_not_exists(&mut self) -> Result<bool> {

@@ -161,6 +161,8 @@ pub struct ViewMeta {
     pub columns: Option<Vec<String>>,
     /// SELECT の文字列
     pub sql: String,
+    /// WITH CHECK OPTION
+    pub check_option: bool,
 }
 
 /// ログインできるユーザー（パスワードはハッシュを 2 回かけた値だけを持つ）
@@ -319,6 +321,7 @@ impl Catalog {
             w.str(&v.name);
             w.opt(&v.columns.as_ref().map(|c| c.join("\u{1}")));
             w.str(&v.sql);
+            w.u8(v.check_option as u8);
         }
         w.u32(self.users.len() as u32);
         for u in &self.users {
@@ -465,7 +468,8 @@ impl Catalog {
             let name = r.str()?;
             let columns = r.opt()?.map(|c| c.split('\u{1}').map(|x| x.to_string()).collect());
             let sql = r.str()?;
-            views.push(ViewMeta { name, columns, sql });
+            let check_option = if v6 { false } else { r.u8()? != 0 };
+            views.push(ViewMeta { name, columns, sql, check_option });
         }
         let nu = r.u32()?;
         let mut users = Vec::new();

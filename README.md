@@ -53,7 +53,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合 |
 | 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
 | 窓関数 | `ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE LAG LEAD FIRST_VALUE LAST_VALUE NTH_VALUE`、集計関数 `... OVER (...)`、`PARTITION BY`・`ORDER BY`、`ROWS BETWEEN ... AND ...`・`RANGE`（`UNBOUNDED`・`CURRENT ROW`）、`WINDOW w AS (...)`、`GROUP BY` との組み合わせ（`SUM(SUM(x)) OVER ()`） |
-| ビュー | `CREATE [OR REPLACE] VIEW 名前 [(列)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、`SHOW CREATE VIEW`、`SHOW FULL TABLES`、`information_schema.views`、`RENAME TABLE` |
+| ビュー | `CREATE [OR REPLACE] VIEW 名前 [(列)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、`SHOW CREATE VIEW`、`SHOW FULL TABLES`、`information_schema.views`、`RENAME TABLE`、1 つの表から選ぶだけのビューへの `INSERT`・`UPDATE`・`DELETE`（`WITH CHECK OPTION` も） |
 | サブクエリ | `(SELECT ...)`、`IN (SELECT ...)`、`EXISTS`、`FROM (SELECT ...) AS x`、外側の列を参照するもの（相関サブクエリ） |
 | 集合 | `UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（`MINUS`） |
 | WITH | `WITH`、`WITH RECURSIVE` |
@@ -82,7 +82,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
 | 窓関数 | `RANGE` の `n PRECEDING`（`ROWS` なら使える）、`IGNORE NULLS` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
-| その他 | 書き込めるビュー（ビューへの `INSERT`・`UPDATE`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
+| その他 | `LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
 | 接続 | 書き込みどうしの同時実行（行ごとのロック）、列ごとの権限、ロール（`CREATE ROLE`） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
@@ -95,7 +95,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - `TIMESTAMP` は `DATETIME` と同じ扱い（時差の変換はしない）
 - `\|\|` は文字列をつなぐ（MySQL の既定は OR）
 - `ENUM` の並び順は文字の順（MySQL は選択肢の順）
-- ビューは作るときに一度実行して誤りを確かめる。ビューは読み取り専用
+- ビューは作るときに一度実行して誤りを確かめる。`WITH LOCAL CHECK OPTION` も `CASCADED` として扱う
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
 - トランザクションの見え方：外の `SELECT` は READ COMMITTED（文ごとに確定済みの内容）、書き込みどうしは 1 本ずつなので SERIALIZABLE 相当
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）

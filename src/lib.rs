@@ -28,6 +28,7 @@ pub mod server;
 pub(crate) mod sha;
 pub mod time;
 pub mod value;
+mod viewdml;
 mod window;
 
 use std::collections::HashMap;
@@ -110,6 +111,8 @@ pub struct Database {
     notes: Option<Vec<String>>,
     /// ビューの中でビューを使っている深さ（循環を防ぐ）
     view_depth: usize,
+    /// WITH CHECK OPTION のビューに書くとき：(元の表の番号, 書いた行が満たすべき条件)
+    view_check: Option<(usize, Vec<ast::Expr>)>,
     /// 複数表の UPDATE・DELETE のとき、表の行に見えない列 _rowid を付ける
     rowid_mode: bool,
     /// 起動時に決めた管理者の名前（CREATE USER で同じ名前を作らせない）
@@ -136,6 +139,7 @@ impl Database {
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
+            view_check: None,
             rowid_mode: false,
             admin_name: None,
             db_name,
@@ -157,6 +161,7 @@ impl Database {
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
+            view_check: None,
             rowid_mode: false,
             admin_name: None,
             db_name: r.db_name.clone(),

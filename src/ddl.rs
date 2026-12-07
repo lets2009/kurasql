@@ -567,6 +567,7 @@ impl Database {
         query: crate::ast::Select,
         sql: String,
         or_replace: bool,
+        check_option: bool,
     ) -> Result<Output> {
         let name = self.norm_table(name)?;
         if self.catalog.find(&name).is_some() {
@@ -593,7 +594,7 @@ impl Database {
                 return exec_err(format!("ビュー {name} の列 {n} が 2 回あります（別名を付けてください）"));
             }
         }
-        let v = crate::catalog::ViewMeta { name: name.clone(), columns, sql };
+        let v = crate::catalog::ViewMeta { name: name.clone(), columns, sql, check_option };
         match existing {
             Some(i) => self.catalog.views[i] = v,
             None => self.catalog.views.push(v),
@@ -628,7 +629,8 @@ impl Database {
             Some(c) => format!(" ({})", quote_list(c)),
             None => String::new(),
         };
-        let sql = format!("CREATE VIEW {}{cols} AS {}", quote(&v.name), v.sql);
+        let opt = if v.check_option { " WITH CASCADED CHECK OPTION" } else { "" };
+        let sql = format!("CREATE VIEW {}{cols} AS {}{opt}", quote(&v.name), v.sql);
         Ok(Output::Rows {
             columns: ["View", "Create View", "character_set_client", "collation_connection"].iter().map(|s| s.to_string()).collect(),
             rows: vec![vec![Value::Text(v.name.clone()), Value::Text(sql), Value::Text("utf8mb4".into()), Value::Text("utf8mb4_0900_ai_ci".into())]],
