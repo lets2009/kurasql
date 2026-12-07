@@ -126,10 +126,9 @@ tr:hover td { background: var(--soft); }
     </aside>
     <section class="center">
       <div class="editor">
-        <textarea id="text" spellcheck="false" placeholder="SQL か日本語で書いて、Ctrl＋Enter（⌘＋Enter）で実行&#10;例：値段が100円以下の商品を先頭10件 ／ SELECT * FROM 商品;"></textarea>
+        <textarea id="text" spellcheck="false" placeholder="SQL を書いて、Ctrl＋Enter（⌘＋Enter）で実行&#10;例：SELECT * FROM 商品 WHERE 価格 <= 100;"></textarea>
         <div class="row">
           <button class="primary" id="run">実行</button>
-          <span class="hint">日本語で始めると、普段の言葉として読みます</span>
         </div>
         <div class="chips" id="history"></div>
       </div>
@@ -221,26 +220,16 @@ $("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlK
 function draw(j) {
   const box = $("results"); box.replaceChildren();
   $("txn").classList.toggle("hidden", !j.in_transaction);
-  const notes = (j.warnings || []).filter((w) => /^(解釈|実行)：/.test(w));
+  const notes = [];
   for (const r of j.results || []) box.append(drawOne(r, notes));
 }
 
 function drawOne(r, notes) {
   const card = el("div", "result");
   const meta = el("div", "meta");
-  const sql = r.sql || (notes[0] || "").replace(/^(解釈|実行)：/, "");
-  if (sql) { meta.append(el("span", null, "解釈")); meta.append(el("span", "sql", sql)); }
+  const sql = r.sql || "";
+  if (sql) { meta.append(el("span", null, "SQL")); meta.append(el("span", "sql", sql)); }
   if (r.error) { card.append(el("div", "msg bad", r.error)); return card; }
-  // 普段の言葉の書き換え：確認
-  if (r.columns && r.columns[0] === "確認" && r.rows && r.rows.length === 1) {
-    const c = el("div", "confirm");
-    c.append(el("div", "q", String(r.rows[0][0]).replace(/。.*$/, "。")));
-    c.append(el("div", "sql", r.rows[0][1]));
-    const row = el("div", "row");
-    const yes = el("button", "primary", "はい、実行する"); yes.addEventListener("click", () => run("はい"));
-    const no = el("button", null, "やめる"); no.addEventListener("click", () => run("いいえ"));
-    row.append(yes, no); c.append(row); card.append(c); return card;
-  }
   if (r.columns) {
     meta.append(el("span", null, r.total + " 行" + (r.total > r.rows.length ? "（先頭 " + r.rows.length + " 行を表示）" : "")));
     card.append(meta);

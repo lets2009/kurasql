@@ -30,7 +30,6 @@ pub mod time;
 pub mod value;
 mod viewdml;
 mod http;
-pub mod nl;
 mod notify;
 pub mod txn;
 mod jsontable;
@@ -91,8 +90,6 @@ pub struct Session {
     pub conn_id: u32,
     /// SET hakodb_exact_compare = 1：文字の = なども完全に一致で比べる
     pub exact_compare: bool,
-    /// 普段の言葉の書き換えで、「はい」を待っている SQL
-    pub pending_nl: Option<String>,
 }
 
 impl Default for Session {
@@ -114,7 +111,6 @@ impl Default for Session {
             seen: 0,
             conn_id: 0,
             exact_compare: false,
-            pending_nl: None,
         }
     }
 }
@@ -142,8 +138,6 @@ pub struct Database {
     table_commits: std::collections::HashMap<String, i64>,
     /// 確定した変更の記録（変更の通知）
     changes: notify::ChangeLog,
-    /// 普段の言葉の書き換え：何行が変わるかを数える SQL
-    nl_count: Option<String>,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
@@ -177,7 +171,6 @@ impl Database {
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
             changes: notify::ChangeLog::default(),
-            nl_count: None,
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -209,7 +202,6 @@ impl Database {
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
             changes: notify::ChangeLog::default(),
-            nl_count: None,
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -451,11 +443,6 @@ impl Database {
 
     /// SQL（; 区切りで複数可）を実行する。最初のエラーで止まる。
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
-        // 日本語で始まる文は、普段の言葉の問い合わせとして読む
-        if nl::is_natural(sql) {
-            let (q, out) = self.ask(sql)?;
-            return Ok(vec![Output::Message(format!("解釈：{q}")), out]);
-        }
         parse(sql)?.into_iter().map(|s| self.execute_statement(s)).collect()
     }
 

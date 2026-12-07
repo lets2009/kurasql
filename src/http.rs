@@ -3,7 +3,7 @@
 //! 外部のライブラリを使わずに HTTP/1.1 を話す。画面は 1 枚の HTML（admin.html）で、
 //! 中身は JSON の API（/api/...）で取る。
 //!   POST /api/login   {user, password} → クッキーで接続を覚える
-//!   POST /api/run     {text}           → SQL か普段の言葉を実行（; 区切りで複数可）
+//!   POST /api/run     {text}           → SQL を実行（; 区切りで複数可）
 //!   GET  /api/changes ?wait=秒          → 変更の通知（来るまで待つ）
 //!   POST /api/logout
 //! 安全のため：既定は 127.0.0.1 だけ。ほかのマシンから開くときは HTTPS。書き換えの要求には
@@ -513,15 +513,10 @@ fn edit_row(sh: &Shared, s: &mut Session, op: &str, b: &Json) -> Json {
     }
 }
 
-/// SQL（; 区切りで複数）か普段の言葉を実行して、結果の並びを JSON で返す
+/// SQL（; 区切りで複数）を実行して、結果の並びを JSON で返す
 fn run_text(sh: &Shared, s: &mut Session, text: &str) -> Json {
     let mut results = Vec::new();
-    if crate::nl::is_natural(text) {
-        match with_db(sh, s, |db| db.ask(text)) {
-            Ok((sql, out)) => results.push(output_json(out, (!sql.is_empty()).then_some(sql))),
-            Err(e) => results.push(err_json(&e.to_string())),
-        }
-    } else {
+    {
         match crate::parse(text) {
             Ok(stmts) => {
                 for st in stmts {
@@ -542,6 +537,5 @@ fn run_text(sh: &Shared, s: &mut Session, text: &str) -> Json {
         ("results".into(), Json::Arr(results)),
         ("warnings".into(), warnings),
         ("in_transaction".into(), Json::Bool(s.txn.in_txn)),
-        ("pending".into(), Json::Bool(s.pending_nl.is_some())),
     ])
 }

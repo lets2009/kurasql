@@ -615,27 +615,6 @@ fn change_notifications() {
 }
 
 #[test]
-fn natural_language_queries_over_the_wire() {
-    let (port, dir) = start("", Duration::from_secs(5));
-    let mut c = Client::connect(port, "root", "", "app").unwrap();
-    c.one("CREATE TABLE 商品 (番号 INT PRIMARY KEY, 名前 VARCHAR(20), 価格 INT COMMENT '別名：値段'); INSERT INTO 商品 VALUES (1, 'りんご', 120), (2, 'みかん', 80), (3, 'バナナ', 60)");
-    match c.one("値段が100円以下の商品を安い順に") {
-        Reply::Rows { rows, .. } => assert_eq!(rows.iter().map(|r| r[1].clone().unwrap()).collect::<Vec<_>>(), ["バナナ", "みかん"]),
-        r => panic!("{r:?}"),
-    }
-    // どう読んだかは SHOW WARNINGS で見える
-    match c.one("SHOW WARNINGS") {
-        Reply::Rows { rows, .. } => assert!(rows[0][2].as_deref().unwrap().starts_with("解釈：SELECT"), "{rows:?}"),
-        r => panic!("{r:?}"),
-    }
-    match c.one("パイナップルの値段") {
-        Reply::Err { msg, .. } => assert!(msg.contains("パイナップル")),
-        r => panic!("{r:?}"),
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
 fn admin_web_ui() {
     // 空いているポートを探して、管理画面を開く
     let http = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

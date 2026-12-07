@@ -218,11 +218,6 @@ fn main() {
                 continue;
             }
         }
-        // 日本語で始まる行は、普段の言葉の問い合わせとして 1 行で実行する（; は要らない）
-        if buf.trim().is_empty() && hakodb::nl::is_natural(&line) {
-            ok_all &= run_sql(&mut db, line.trim().trim_end_matches(['；', ';']), interactive);
-            continue;
-        }
         buf.push_str(&line);
         if statement_complete(&buf) {
             ok_all &= run_sql(&mut db, &buf, interactive);
@@ -263,10 +258,6 @@ fn print_help() {
 トランザクション:
   BEGIN;  ...;  COMMIT;   （ROLLBACK で取り消し。プロンプトが hakodb*> になります）
 関数: COUNT SUM AVG MIN MAX / UPPER LOWER LENGTH ABS ROUND COALESCE CONCAT NOW
-普段の言葉（日本語で始まる行。今は見る・数えるだけ）:
-  商品から値段が100円以下のものを先頭10件出して
-  値段が高い順に3つ見せて ／ 分類ごとの平均の値段 ／ 今月入荷した商品の名前
-  列のコメントに「別名：値段、金額」と書くと、その言い方でも通じます
 終了: exit"
     );
 }
@@ -319,31 +310,6 @@ fn statement_complete(s: &str) -> bool {
 
 /// SQL を実行して結果を表示する。エラーがあれば false。
 fn run_sql(db: &mut Database, sql: &str, _interactive: bool) -> bool {
-    if hakodb::nl::is_natural(sql) {
-        let start = Instant::now();
-        return match db.ask(sql) {
-            Ok((q, out)) => {
-                let secs = start.elapsed().as_secs_f64();
-                if !q.is_empty() {
-                    println!("解釈：{q}");
-                }
-                match out {
-                    Output::Rows { columns, rows } if !rows.is_empty() => {
-                        println!("{}", render_table(&columns, &rows));
-                        println!("{} 行（{secs:.3} 秒）\n", rows.len());
-                    }
-                    Output::Rows { .. } => println!("結果は 0 行です（{secs:.3} 秒）\n"),
-                    Output::Affected(n) => println!("OK：{n} 行に反映しました（{secs:.3} 秒）\n"),
-                    Output::Message(m) => println!("OK：{m}\n"),
-                }
-                true
-            }
-            Err(e) => {
-                eprintln!("エラー: {e}\n");
-                false
-            }
-        };
-    }
     let stmts = match parse(sql) {
         Ok(s) => s,
         Err(e) => {
