@@ -309,6 +309,27 @@ pub struct Select {
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
     pub offset: u64,
+    /// FOR UPDATE・FOR SHARE・LOCK IN SHARE MODE（書き込みと同じ順番待ちで実行する）
+    pub locking: bool,
+}
+
+impl Statement {
+    /// 書き込みをしない文か（ほかの接続と同時に、確定済みの内容を読める）
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Statement::Select(s) => !s.locking,
+            Statement::ShowTables(_)
+            | Statement::ShowDatabases
+            | Statement::ShowVariables
+            | Statement::ShowCreateTable(_)
+            | Statement::ShowCreateView(_)
+            | Statement::ShowColumns(_)
+            | Statement::ShowIndex(_)
+            | Statement::Describe(_) => true,
+            Statement::ShowFiltered(inner, _) | Statement::Explain(inner) => inner.is_read_only(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -7,12 +7,12 @@
 use crate::error::DbError;
 use crate::infoschema::SERVER_VERSION;
 use crate::sha::{sha1, sha256};
-use crate::{parse, parse_bound, parse_with_params, Database, Output, Session, Statement, Value};
+use crate::{parse, parse_bound, parse_with_params, Database, Output, ReaderHandle, Session, Statement, Value};
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -89,6 +89,10 @@ const NATIVE_PLUGIN: &str = "mysql_native_password";
 /// すべての接続で 1 つのデータベースを共有する
 struct Shared {
     db: Mutex<Database>,
+    /// 読み取り専用の窓口（トランザクションの外の SELECT は、これで同時に読む）
+    reader: ReaderHandle,
+    /// 確定の反映と読み取りが重ならないようにする
+    io_lock: Arc<RwLock<()>>,
     /// トランザクション中の接続（その接続の文が終わるまで、ほかは待つ）
     owner: Mutex<Option<u32>>,
     released: Condvar,
@@ -97,9 +101,13 @@ struct Shared {
 }
 
 /// 待ち受けを始める（戻らない）
-pub fn serve(listener: TcpListener, db: Database, cfg: ServerConfig) -> io::Result<()> {
+pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::Result<()> {
+    let io_lock = Arc::new(RwLock::new(()));
+    let reader = db.reader_handle(io_lock.clone());
     let shared = Arc::new(Shared {
         db: Mutex::new(db),
+        reader,
+        io_lock,
         owner: Mutex::new(None),
         released: Condvar::new(),
         cfg,
@@ -702,6 +710,16 @@ impl Conn {
     }
 
     fn exec(&mut self, st: Statement) -> Result<Output, DbError> {
+        // トランザクションの外の読み取りは、順番待ちをせずに確定済みの内容を読む
+        if st.is_read_only() && !self.in_txn {
+            let shared = self.shared.clone();
+            let _g = shared.io_lock.read().unwrap_or_else(|e| e.into_inner());
+            let mut rdb = Database::open_reader(&shared.reader)?;
+            std::mem::swap(&mut rdb.session, &mut self.session);
+            let r = rdb.execute_statement(st);
+            std::mem::swap(&mut rdb.session, &mut self.session);
+            return r;
+        }
         self.with_db(|db| db.execute_statement(st))?
     }
 

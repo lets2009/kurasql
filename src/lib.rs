@@ -78,6 +78,13 @@ impl Default for Session {
     }
 }
 
+/// 読み取り専用の窓口を開くための情報
+#[derive(Clone)]
+pub struct ReaderHandle {
+    file: std::sync::Arc<std::fs::File>,
+    db_name: String,
+}
+
 pub struct Database {
     pager: pager::Pager,
     catalog: catalog::Catalog,
@@ -121,6 +128,32 @@ impl Database {
             db_name,
             session: Session::default(),
         })
+    }
+
+    /// ほかの接続の読み取り用の窓口を開く。確定済みの内容だけが見える。
+    /// 使う間は、書き込み側の io_lock の読み取りの鍵を持っておくこと（確定の反映と重ならないように）
+    pub fn open_reader(r: &ReaderHandle) -> Result<Database> {
+        let mut pager = pager::Pager::open_reader(r.file.clone())?;
+        let catalog = catalog::Catalog::load(&mut pager)?;
+        Ok(Database {
+            pager,
+            catalog,
+            in_txn: false,
+            txn_ts: None,
+            savepoints: Vec::new(),
+            ctes: Vec::new(),
+            notes: None,
+            view_depth: 0,
+            rowid_mode: false,
+            db_name: r.db_name.clone(),
+            session: Session::default(),
+        })
+    }
+
+    /// 読み取り用の窓口を開くための情報。確定の反映と読み取りが重ならないように、鍵も設定する
+    pub fn reader_handle(&mut self, io_lock: std::sync::Arc<std::sync::RwLock<()>>) -> ReaderHandle {
+        self.pager.set_io_lock(io_lock);
+        ReaderHandle { file: self.pager.shared_file(), db_name: self.db_name.clone() }
     }
 
     pub fn database_name(&self) -> &str {

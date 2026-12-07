@@ -640,6 +640,7 @@ impl Database {
             order_by: Vec::new(),
             limit: None,
             offset: 0,
+            locking: false,
         };
         self.rowid_mode = true;
         let r = self.query(sel);

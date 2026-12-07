@@ -61,8 +61,8 @@ impl Database {
         );
         put("time_zone", t("SYSTEM"));
         put("system_time_zone", t(""));
-        put("transaction_isolation", t("SERIALIZABLE"));
-        put("tx_isolation", t("SERIALIZABLE"));
+        put("transaction_isolation", t("READ-COMMITTED"));
+        put("tx_isolation", t("READ-COMMITTED"));
         put("transaction_read_only", Value::Int(0));
         put("tx_read_only", Value::Int(0));
         put("lower_case_table_names", Value::Int(1));

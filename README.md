@@ -24,7 +24,10 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - データベース名はファイル名（`app.hdb` → `app`）。`--database 名前` で変えられる
 - ログインは `caching_sha2_password`（MySQL 8 の既定）と `mysql_native_password`。ユーザーは 1 人（`--user`、既定 root）
 - 既定では `127.0.0.1` だけで待ち受ける。`--bind 0.0.0.0` でほかのマシンからも（通信は暗号化されないので注意）
-- 同時に何本でも接続できる。トランザクション中の接続がある間、ほかの接続は待つ（50 秒で `1205 Lock wait timeout`）
+- 同時に何本でも接続できる
+  - トランザクションの外の `SELECT`（`SHOW` なども）は、ほかの接続と**同時に**、確定済みの内容を読む。ほかの接続がトランザクションの途中でも待たない（READ COMMITTED と同じ見え方）
+  - 書き込み（と `SELECT ... FOR UPDATE`・`FOR SHARE`、トランザクションの中の文）は 1 本ずつ。ほかの接続のトランザクションが終わるまで待つ（50 秒で `1205 Lock wait timeout`）
+  - 確定の反映（ファイルへの書き込み）の間だけ、読み取りは少し待つ。半端な状態は見えない
 - エラー番号は MySQL と同じ（1062 重複・1146 表が無い・1452 外部キー など）なので、アプリのエラー処理がそのまま効く
 
 ## SQL の対応状況
@@ -62,7 +65,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
-| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続 |
+| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE` |
 | hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -75,7 +78,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 窓関数 | `RANGE` の `n PRECEDING`（`ROWS` なら使える）、`IGNORE NULLS` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
 | その他 | 書き込めるビュー（ビューへの `INSERT`・`UPDATE`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
-| 接続 | 暗号化（TLS）、複数のユーザーと権限（`CREATE USER`・`GRANT`）、読み取りどうしの同時実行（今は 1 本ずつ順番に動く） |
+| 接続 | 暗号化（TLS）、複数のユーザーと権限（`CREATE USER`・`GRANT`）、書き込みどうしの同時実行（行ごとのロック） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
 ### MySQL と違うところ（わざと）
@@ -89,7 +92,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - `ENUM` の並び順は文字の順（MySQL は選択肢の順）
 - ビューは作るときに一度実行して誤りを確かめる。ビューは読み取り専用
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
-- トランザクションの分離レベルは常に SERIALIZABLE 相当（同時には 1 本ずつ動くため）
+- トランザクションの見え方：外の `SELECT` は READ COMMITTED（文ごとに確定済みの内容）、書き込みどうしは 1 本ずつなので SERIALIZABLE 相当
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
@@ -137,13 +140,13 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - 履歴の分だけファイルが大きくなる（`PURGE HISTORY` で減らす）。空いたページの一部はすぐには使い回さない
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
-- 同時に接続できるが、文は 1 本ずつ順番に動く（トランザクション中はその接続が終わるまでほかは待つ）
+- 書き込みは 1 本ずつ順番に動く（行ごとのロックは無く、トランザクション中はその接続が終わるまでほかの書き込みは待つ）
 
 ## これからの段階
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 上の「まだ」の表を順に（読み取りの同時実行・TLS・複数ユーザーなど） |
+| 次 | 上の「まだ」の表を順に（TLS・複数ユーザーと権限など） |
 | その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）

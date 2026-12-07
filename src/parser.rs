@@ -1187,6 +1187,24 @@ impl Parser {
                 }
             }
         }
+        // FOR UPDATE・FOR SHARE・LOCK IN SHARE MODE
+        if self.is_kw("FOR") && (self.is_kw_at(1, "UPDATE") || self.is_kw_at(1, "SHARE")) {
+            self.advance();
+            self.advance();
+            if self.eat_kw("OF") {
+                self.ident_list()?;
+            }
+            if !self.eat_kw("NOWAIT") && self.eat_kw("SKIP") {
+                self.expect_kw("LOCKED")?;
+            }
+            first.locking = true;
+        } else if self.is_kw("LOCK") && self.is_kw_at(1, "IN") {
+            self.advance();
+            self.advance();
+            self.expect_kw("SHARE")?;
+            self.expect_kw("MODE")?;
+            first.locking = true;
+        }
         first.with = with;
         first.recursive = recursive;
         Ok(first)
@@ -1304,6 +1322,7 @@ impl Parser {
             order_by: Vec::new(),
             limit: None,
             offset: 0,
+            locking: false,
         })
     }
 

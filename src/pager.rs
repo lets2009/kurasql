@@ -17,9 +17,11 @@
 use crate::error::{DbError, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 pub const PAGE_SIZE: usize = 4096;
 pub type PageId = u32;
@@ -77,7 +79,12 @@ pub struct Savepoint {
 }
 
 pub struct Pager {
-    file: File,
+    /// データファイル（読み取り専用の窓口と共有する）
+    file: Arc<File>,
+    /// 読み取り専用（ほかの接続の SELECT 用）
+    readonly: bool,
+    /// 確定の反映中は読み取りを止める（反映は書き込み、読み取りは読み取りで取る）
+    io_lock: Option<Arc<RwLock<()>>>,
     wal_path: PathBuf,
     cache: HashMap<PageId, Box<PageBuf>>,
     dirty: HashSet<PageId>,
@@ -106,7 +113,9 @@ impl Pager {
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
         let mut p = Pager {
-            file,
+            file: Arc::new(file),
+            readonly: false,
+            io_lock: None,
             wal_path: PathBuf::from(wal),
             cache: HashMap::new(),
             dirty: HashSet::new(),
@@ -148,8 +157,7 @@ impl Pager {
         }
         if let Some(pages) = parse_wal(&data) {
             for (id, img) in pages {
-                self.file.seek(SeekFrom::Start(id as u64 * PAGE_SIZE as u64))?;
-                self.file.write_all(img)?;
+                self.file.write_all_at(img, id as u64 * PAGE_SIZE as u64)?;
             }
             self.file.sync_all()?;
         }
@@ -159,8 +167,7 @@ impl Pager {
 
     fn read_header(&mut self) -> Result<()> {
         let mut b = [0u8; PAGE_SIZE];
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.read_exact(&mut b)?;
+        self.file.read_exact_at(&mut b, 0)?;
         if &b[0..8] != MAGIC {
             if b[0..7] == MAGIC[0..7] {
                 return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
@@ -219,11 +226,35 @@ impl Pager {
                 self.cache.retain(|k, _| dirty.contains(k));
             }
             let mut b = Box::new([0u8; PAGE_SIZE]);
-            self.file.seek(SeekFrom::Start(id as u64 * PAGE_SIZE as u64))?;
-            self.file.read_exact(&mut b[..])?;
+            self.file.read_exact_at(&mut b[..], id as u64 * PAGE_SIZE as u64)?;
             self.cache.insert(id, b);
         }
         Ok(())
+    }
+
+    /// ほかの接続の読み取り用に、同じファイルを読む窓口を作る（確定済みの内容だけが見える）
+    pub fn open_reader(file: Arc<File>) -> Result<Pager> {
+        let mut p = Pager {
+            file,
+            readonly: true,
+            io_lock: None,
+            wal_path: PathBuf::new(),
+            cache: HashMap::new(),
+            dirty: HashSet::new(),
+            h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0 },
+            header_dirty: false,
+            undo: None,
+        };
+        p.read_header()?;
+        Ok(p)
+    }
+
+    pub fn shared_file(&self) -> Arc<File> {
+        self.file.clone()
+    }
+
+    pub fn set_io_lock(&mut self, lock: Arc<RwLock<()>>) {
+        self.io_lock = Some(lock);
     }
 
     /// 文の取り消し用に、変更前の中身を控える
@@ -247,6 +278,9 @@ impl Pager {
 
     /// 書き換える（確定するまでファイルには書かない）
     pub fn page_mut(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        if self.readonly {
+            return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
+        }
         self.load(id)?;
         self.note(id);
         self.dirty.insert(id);
@@ -255,6 +289,9 @@ impl Pager {
 
     /// 新しいページを 1 枚もらう（中身は 0）
     pub fn allocate(&mut self) -> Result<PageId> {
+        if self.readonly {
+            return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
+        }
         if self.h.free_head != 0 {
             let id = self.h.free_head;
             let next = get_u32(self.page(id)?, 0);
@@ -386,15 +423,21 @@ impl Pager {
         if self.dirty.is_empty() && !self.header_dirty {
             return Ok(());
         }
+        if self.readonly {
+            return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
+        }
         let (w, ids, hdr) = self.build_wal();
         self.write_wal(&w)?;
-        for id in &ids {
-            self.file.seek(SeekFrom::Start(*id as u64 * PAGE_SIZE as u64))?;
-            self.file.write_all(&self.cache[id][..])?;
+        {
+            // 反映している間は、ほかの接続の読み取りを待たせる
+            let lock = self.io_lock.clone();
+            let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
+            for id in &ids {
+                self.file.write_all_at(&self.cache[id][..], *id as u64 * PAGE_SIZE as u64)?;
+            }
+            self.file.write_all_at(&hdr[..], 0)?;
+            self.file.sync_all()?;
         }
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&hdr[..])?;
-        self.file.sync_all()?;
         // 本体に届いたので WAL は要らない（ここで落ちても、やり直しは同じ結果になる）
         OpenOptions::new().write(true).open(&self.wal_path)?.set_len(0)?;
         self.dirty.clear();

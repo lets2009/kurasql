@@ -270,6 +270,54 @@ fn login_query_and_errors() {
 }
 
 #[test]
+fn many_readers_while_writing() {
+    let (port, dir) = start("", Duration::from_secs(10));
+    let mut w = Client::connect(port, "root", "", "app").unwrap();
+    w.one("CREATE TABLE t (id INT PRIMARY KEY, v INT); BEGIN");
+    for c in 0..20 {
+        let vals: Vec<String> = (0..500).map(|i| format!("({}, {})", c * 500 + i, i % 10)).collect();
+        w.one(&format!("INSERT INTO t VALUES {}", vals.join(",")));
+    }
+    w.one("COMMIT");
+    // 書き込み側が長いトランザクションの途中でも、8 本の接続が同時に読み続けられる
+    w.one("BEGIN");
+    w.one("UPDATE t SET v = v + 100 WHERE id < 5000");
+    let start = std::time::Instant::now();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mut r = Client::connect(port, "root", "", "app").unwrap();
+                let mut sums = Vec::new();
+                for _ in 0..20 {
+                    sums.push(r.value("SELECT SUM(v) FROM t").unwrap());
+                }
+                sums
+            })
+        })
+        .collect();
+    for h in handles {
+        // 読む側には確定済みの値（10000 行 × 平均 4.5 = 45000）だけが見える
+        assert!(h.join().unwrap().iter().all(|s| s == "45000"));
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "読み取りが待たされています: {:?}", start.elapsed());
+    w.one("COMMIT");
+    let mut r = Client::connect(port, "root", "", "app").unwrap();
+    assert_eq!(r.value("SELECT SUM(v) FROM t").unwrap(), "545000");
+    // 確定の最中に読んでも、半端な状態は見えない（書き込みと読み取りを同時に繰り返す）
+    let reader = std::thread::spawn(move || {
+        let mut r = Client::connect(port, "root", "", "app").unwrap();
+        (0..200).map(|_| r.value("SELECT SUM(v) FROM t").unwrap()).collect::<Vec<_>>()
+    });
+    for i in 0..50 {
+        w.query(&format!("BEGIN; UPDATE t SET v = v + 1 WHERE id = {i}; UPDATE t SET v = v - 1 WHERE id = {}; COMMIT", 9999 - i));
+    }
+    for c in reader.join().unwrap() {
+        assert_eq!(c, "545000");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn sessions_are_separate_and_transactions_wait() {
     let (port, dir) = start("", Duration::from_millis(800));
     let mut a = Client::connect(port, "root", "", "app").unwrap();
@@ -280,14 +328,15 @@ fn sessions_are_separate_and_transactions_wait() {
     b.one("SET @v = 'B'");
     assert_eq!(a.value("SELECT @v").unwrap(), "A");
     assert_eq!(b.value("SELECT @v").unwrap(), "B");
-    // A のトランザクションの間、B は待ち、時間を過ぎたら 1205
+    // A のトランザクションの間も、B の SELECT は待たずに確定済みの値を読む
     a.one("BEGIN");
     a.one("UPDATE t SET x = 2");
-    match b.one("SELECT x FROM t") {
-        Reply::Err { code, .. } => assert_eq!(code, 1205),
-        r => panic!("{r:?}"),
-    }
-    // A が確定すると B も読める
+    assert_eq!(b.value("SELECT x FROM t").unwrap(), "1");
+    assert_eq!(a.value("SELECT x FROM t").unwrap(), "2");
+    // B の書き込みは待ち、時間を過ぎたら 1205。FOR UPDATE も書き込みと同じく待つ
+    assert!(matches!(b.one("UPDATE t SET x = 9"), Reply::Err { code: 1205, .. }));
+    assert!(matches!(b.one("SELECT x FROM t FOR UPDATE"), Reply::Err { code: 1205, .. }));
+    // A が確定すると B にも見える
     a.one("COMMIT");
     assert_eq!(b.value("SELECT x FROM t").unwrap(), "2");
     // A が確定しないまま切れたら取り消して、B は進める
@@ -299,7 +348,8 @@ fn sessions_are_separate_and_transactions_wait() {
     let mut c = Client::connect(port, "root", "", "app").unwrap();
     c.one("SET autocommit = 0");
     c.one("UPDATE t SET x = 4");
-    assert!(matches!(b.one("SELECT x FROM t"), Reply::Err { code: 1205, .. }));
+    assert_eq!(b.value("SELECT x FROM t").unwrap(), "2");
+    assert!(matches!(b.one("DELETE FROM t"), Reply::Err { code: 1205, .. }));
     c.one("COMMIT");
     assert_eq!(b.value("SELECT x FROM t").unwrap(), "4");
     let _ = std::fs::remove_dir_all(dir);
