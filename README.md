@@ -22,8 +22,13 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 - PHP（PDO・mysqli）、Laravel、MySQL 8 の `mysql` コマンドからそのまま使える（`tests/compat/` 参照）
 - データベース名はファイル名（`app.hdb` → `app`）。`--database 名前` で変えられる
-- ログインは `caching_sha2_password`（MySQL 8 の既定）と `mysql_native_password`。ユーザーは 1 人（`--user`、既定 root）
-- 既定では `127.0.0.1` だけで待ち受ける。`--bind 0.0.0.0` でほかのマシンからも（通信は暗号化されないので注意）
+- ログインは `caching_sha2_password`（MySQL 8 の既定）と `mysql_native_password`
+- 管理者は起動時の `--user`（既定 root）と `--password`（または `HAKODB_PASSWORD`）。ほかのユーザーは SQL で作る：
+  `CREATE USER 'app'@'%' IDENTIFIED BY '...'`・`GRANT SELECT, INSERT ON app.* TO 'app'@'%'`・`REVOKE`・`SHOW GRANTS`・`ALTER USER`（`SET PASSWORD`）・`DROP USER`
+  - 権限が足りないと MySQL と同じ `1142`（表の権限）・`1227`（全体の権限）。`SHOW TABLES` と `information_schema` は見える表だけ
+- 通信は TLS で暗号化できる（MySQL の `--ssl-mode` がそのまま効く）。証明書を指定しないと `ファイル名.cert.pem`・`.key.pem` を自己署名で作る
+  - `--tls-cert`・`--tls-key` で自分の証明書、`--require-tls` で暗号化しない接続を断る（`3159`）、`--no-tls` で TLS を切る
+- 既定では `127.0.0.1` だけで待ち受ける。`--bind 0.0.0.0` でほかのマシンからも（そのときは `--require-tls` を推奨）
 - 同時に何本でも接続できる
   - トランザクションの外の `SELECT`（`SHOW` なども）は、ほかの接続と**同時に**、確定済みの内容を読む。ほかの接続がトランザクションの途中でも待たない（READ COMMITTED と同じ見え方）
   - 書き込み（と `SELECT ... FOR UPDATE`・`FOR SHARE`、トランザクションの中の文）は 1 本ずつ。ほかの接続のトランザクションが終わるまで待つ（50 秒で `1205 Lock wait timeout`）
@@ -65,7 +70,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
-| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE` |
+| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
 | hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -78,7 +83,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 窓関数 | `RANGE` の `n PRECEDING`（`ROWS` なら使える）、`IGNORE NULLS` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
 | その他 | 書き込めるビュー（ビューへの `INSERT`・`UPDATE`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
-| 接続 | 暗号化（TLS）、複数のユーザーと権限（`CREATE USER`・`GRANT`）、書き込みどうしの同時実行（行ごとのロック） |
+| 接続 | 書き込みどうしの同時実行（行ごとのロック）、列ごとの権限、ロール（`CREATE ROLE`） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
 ### MySQL と違うところ（わざと）
@@ -141,12 +146,14 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
 - 書き込みは 1 本ずつ順番に動く（行ごとのロックは無く、トランザクション中はその接続が終わるまでほかの書き込みは待つ）
+- 管理者（起動時の `--user`）は表の中には持たず、いつでも全部の権限を持つ。権限の変更はすぐに効く（`FLUSH PRIVILEGES` は受け付けるだけ）
+- 権限はデータベース全体（`db.*`）・表（`db.表`）・全体（`*.*`）の 3 段。列ごとの権限は無い
 
 ## これからの段階
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 上の「まだ」の表を順に（TLS・複数ユーザーと権限など） |
+| 次 | 上の「まだ」の表を順に（`ANY`・`ALL`、`UPDATE IGNORE`、書き込めるビュー、生成列など） |
 | その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）

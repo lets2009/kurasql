@@ -81,6 +81,32 @@ pub enum Statement {
         where_: Option<Expr>,
     },
     Truncate(String),
+    CreateUser {
+        users: Vec<(UserSpec, Option<String>)>,
+        if_not_exists: bool,
+    },
+    DropUser {
+        users: Vec<UserSpec>,
+        if_exists: bool,
+    },
+    /// ALTER USER ... IDENTIFIED BY・SET PASSWORD（None は今の接続のユーザー）
+    SetPassword {
+        user: Option<UserSpec>,
+        password: String,
+    },
+    Grant {
+        privs: Vec<String>,
+        /// （データベース, 表）。* はすべて
+        level: (String, String),
+        users: Vec<UserSpec>,
+        grant_option: bool,
+    },
+    Revoke {
+        privs: Vec<String>,
+        level: (String, String),
+        users: Vec<UserSpec>,
+    },
+    ShowGrants(Option<UserSpec>),
     /// 検索の計画を見る
     Explain(Box<Statement>),
     Begin,
@@ -182,6 +208,19 @@ pub struct Insert {
 pub type OnDuplicate = (Option<String>, Vec<(String, Expr)>);
 /// ORDER BY の（式, 降順か）の並びと LIMIT
 pub type OrderLimit = (Vec<(Expr, bool)>, Option<u64>);
+
+/// 'name'@'host'
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserSpec {
+    pub name: String,
+    pub host: String,
+}
+
+impl std::fmt::Display for UserSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'{}'@'{}'", self.name, self.host)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum SetTarget {

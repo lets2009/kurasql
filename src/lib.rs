@@ -15,6 +15,7 @@ mod eval;
 mod ddl;
 mod executor;
 mod infoschema;
+mod privs;
 mod query;
 pub mod format;
 pub mod heap;
@@ -24,7 +25,7 @@ pub mod pager;
 pub mod parser;
 mod regex;
 pub mod server;
-mod sha;
+pub(crate) mod sha;
 pub mod time;
 pub mod value;
 mod window;
@@ -63,6 +64,10 @@ pub struct Session {
     pub last_insert_id: i64,
     /// 直前の文で変わった行数（ROW_COUNT()）
     pub row_count: i64,
+    /// ログインしたユーザー（名前, ホストの型）。None は管理者（何でもできる）
+    pub user: Option<(String, String)>,
+    /// CURRENT_USER() に出す名前
+    pub login: String,
 }
 
 impl Default for Session {
@@ -74,6 +79,8 @@ impl Default for Session {
             fk_checks: true,
             last_insert_id: 0,
             row_count: -1,
+            user: None,
+            login: "root@localhost".into(),
         }
     }
 }
@@ -102,6 +109,8 @@ pub struct Database {
     view_depth: usize,
     /// 複数表の UPDATE・DELETE のとき、表の行に見えない列 _rowid を付ける
     rowid_mode: bool,
+    /// 起動時に決めた管理者の名前（CREATE USER で同じ名前を作らせない）
+    admin_name: Option<String>,
     /// データベース名（ファイル名から。USE や データベース名.表名 で使う）
     db_name: String,
     /// 今の接続の状態
@@ -125,6 +134,7 @@ impl Database {
             notes: None,
             view_depth: 0,
             rowid_mode: false,
+            admin_name: None,
             db_name,
             session: Session::default(),
         })
@@ -145,6 +155,7 @@ impl Database {
             notes: None,
             view_depth: 0,
             rowid_mode: false,
+            admin_name: None,
             db_name: r.db_name.clone(),
             session: Session::default(),
         })
@@ -154,6 +165,11 @@ impl Database {
     pub fn reader_handle(&mut self, io_lock: std::sync::Arc<std::sync::RwLock<()>>) -> ReaderHandle {
         self.pager.set_io_lock(io_lock);
         ReaderHandle { file: self.pager.shared_file(), db_name: self.db_name.clone() }
+    }
+
+    /// 起動時に決めた管理者の名前（サーバ用）
+    pub fn set_admin_name(&mut self, name: &str) {
+        self.admin_name = Some(name.to_string());
     }
 
     pub fn database_name(&self) -> &str {
@@ -281,7 +297,7 @@ impl Database {
                     self.txn_ts = None;
                 }
                 self.pager.begin_statement();
-                let res = self.run(stmt);
+                let res = self.check_privileges(&stmt).and_then(|_| self.run(stmt));
                 match res {
                     Ok(o) => {
                         self.pager.end_statement();

@@ -9,7 +9,7 @@ use crate::infoschema::SERVER_VERSION;
 use crate::sha::{sha1, sha256};
 use crate::{parse, parse_bound, parse_with_params, Database, Output, ReaderHandle, Session, Statement, Value};
 use std::collections::HashMap;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -23,11 +23,95 @@ pub struct ServerConfig {
     pub quiet: bool,
     /// ほかの接続のトランザクションを待つ時間
     pub lock_wait: Duration,
+    /// TLS（None なら暗号化しない）
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// 暗号化していない接続を断る
+    pub require_tls: bool,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        ServerConfig { user: "root".into(), password: String::new(), quiet: false, lock_wait: Duration::from_secs(50) }
+        ServerConfig {
+            user: "root".into(),
+            password: String::new(),
+            quiet: false,
+            lock_wait: Duration::from_secs(50),
+            tls: None,
+            require_tls: false,
+        }
+    }
+}
+
+/// 証明書と秘密鍵（PEM）から TLS の設定を作る
+pub fn tls_config(cert: &std::path::Path, key: &std::path::Path) -> io::Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| bad(format!("証明書 {} を読めません: {e}", cert.display())))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| bad(format!("証明書 {} を読めません: {e}", cert.display())))?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| bad(format!("秘密鍵 {} を読めません: {e}", key.display())))?;
+    // ring の暗号処理を使う（外部の道具なしでビルドできる）。新しい rustls では、
+    // 量子コンピュータ向けの鍵交換が無いことを理由に非推奨とされているが、MySQL のクライアントは使わない
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| bad(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| bad(format!("証明書と秘密鍵が合いません: {e}")))?;
+    Ok(Arc::new(cfg))
+}
+
+/// 証明書が無ければ、自己署名の証明書を作って保存する（作ったら true）
+pub fn ensure_self_signed(cert: &std::path::Path, key: &std::path::Path) -> io::Result<bool> {
+    if cert.exists() && key.exists() {
+        return Ok(false);
+    }
+    let names = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    let ck = rcgen::generate_simple_self_signed(names).map_err(|e| io::Error::other(e.to_string()))?;
+    std::fs::write(cert, ck.cert.pem())?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(key)?;
+        f.write_all(ck.key_pair.serialize_pem().as_bytes())?;
+    }
+    Ok(true)
+}
+
+/// 平文か TLS の通信路
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+    Closed,
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(buf),
+            Stream::Tls(s) => s.read(buf),
+            Stream::Closed => Ok(0),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(buf),
+            Stream::Tls(s) => s.write(buf),
+            Stream::Closed => Err(io::Error::from(io::ErrorKind::NotConnected)),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
+            Stream::Closed => Ok(()),
+        }
     }
 }
 
@@ -37,6 +121,7 @@ const FOUND_ROWS: u32 = 2;
 const LONG_FLAG: u32 = 4;
 const CONNECT_WITH_DB: u32 = 8;
 const IGNORE_SPACE: u32 = 256;
+const CLIENT_SSL: u32 = 2048;
 const PROTOCOL_41: u32 = 512;
 const INTERACTIVE: u32 = 1024;
 const TRANSACTIONS: u32 = 8192;
@@ -102,6 +187,7 @@ struct Shared {
 
 /// 待ち受けを始める（戻らない）
 pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::Result<()> {
+    db.set_admin_name(&cfg.user);
     let io_lock = Arc::new(RwLock::new(()));
     let reader = db.reader_handle(io_lock.clone());
     let shared = Arc::new(Shared {
@@ -245,7 +331,11 @@ fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Syntax(_) => (1064, "42000"),
         DbError::Io(_) | DbError::Corrupt(_) => (1105, "HY000"),
         DbError::Exec(_) => {
-            if has("ロック待ち") {
+            if has("権限がありません") && has("for table") {
+                (1142, "42000")
+            } else if has("権限がありません") {
+                (1227, "42000")
+            } else if has("ロック待ち") {
                 (1205, "HY000")
             } else if has("外部キー") && has("参照しているので") {
                 (1451, "23000")
@@ -419,8 +509,12 @@ struct Prepared {
 }
 
 struct Conn {
-    r: BufReader<TcpStream>,
-    w: BufWriter<TcpStream>,
+    io: Stream,
+    /// 接続元の IP
+    peer: String,
+    /// 送る前にためておく
+    wbuf: Vec<u8>,
+    tls: bool,
     seq: u8,
     shared: Arc<Shared>,
     id: u32,
@@ -435,8 +529,10 @@ impl Conn {
     fn new(stream: TcpStream, shared: Arc<Shared>, id: u32) -> io::Result<Conn> {
         stream.set_nodelay(true)?;
         Ok(Conn {
-            r: BufReader::new(stream.try_clone()?),
-            w: BufWriter::new(stream),
+            peer: stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default(),
+            io: Stream::Plain(stream),
+            wbuf: Vec::new(),
+            tls: false,
             seq: 0,
             shared,
             id,
@@ -446,20 +542,35 @@ impl Conn {
             stmts: HashMap::new(),
             next_stmt: 1,
         })
+        .map(|mut c| {
+            if c.shared.cfg.tls.is_some() {
+                c.session.sys_vars.insert("have_ssl".into(), Value::Text("YES".into()));
+                c.session.sys_vars.insert("have_openssl".into(), Value::Text("YES".into()));
+            }
+            c
+        })
     }
 
     // ---------- パケット ----------
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.wbuf.is_empty() {
+            let b = std::mem::take(&mut self.wbuf);
+            self.io.write_all(&b)?;
+        }
+        self.io.flush()
+    }
 
     fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             let mut h = [0u8; 4];
-            self.r.read_exact(&mut h)?;
+            self.io.read_exact(&mut h)?;
             let len = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
             self.seq = h[3].wrapping_add(1);
             let start = out.len();
             out.resize(start + len, 0);
-            self.r.read_exact(&mut out[start..])?;
+            self.io.read_exact(&mut out[start..])?;
             if len < 0xFFFFFF {
                 return Ok(out);
             }
@@ -473,8 +584,8 @@ impl Conn {
             let mut h = (n as u32).to_le_bytes();
             h[3] = self.seq;
             self.seq = self.seq.wrapping_add(1);
-            self.w.write_all(&h)?;
-            self.w.write_all(&rest[..n])?;
+            self.wbuf.extend_from_slice(&h);
+            self.wbuf.extend_from_slice(&rest[..n]);
             rest = &rest[n..];
             if n < 0xFFFFFF {
                 return Ok(());
@@ -554,10 +665,11 @@ impl Conn {
         b.extend_from_slice(&self.id.to_le_bytes());
         b.extend_from_slice(&scramble[..8]);
         b.push(0);
-        b.extend_from_slice(&(SERVER_CAPS as u16).to_le_bytes());
+        let caps_out = SERVER_CAPS | if self.shared.cfg.tls.is_some() { CLIENT_SSL } else { 0 };
+        b.extend_from_slice(&(caps_out as u16).to_le_bytes());
         b.push(CHARSET_UTF8MB4 as u8);
         b.extend_from_slice(&STATUS_AUTOCOMMIT.to_le_bytes());
-        b.extend_from_slice(&((SERVER_CAPS >> 16) as u16).to_le_bytes());
+        b.extend_from_slice(&((caps_out >> 16) as u16).to_le_bytes());
         b.push(21);
         b.extend_from_slice(&[0; 10]);
         b.extend_from_slice(&scramble[8..]);
@@ -566,9 +678,26 @@ impl Conn {
         b.push(0);
         self.seq = 0;
         self.write_packet(&b)?;
-        self.w.flush()?;
+        self.flush()?;
 
-        let pkt = self.read_packet()?;
+        let mut pkt = self.read_packet()?;
+        // SSL で話したいという合図（32 バイト）なら、ここで TLS に切り替える
+        if pkt.len() == 32 && u32::from_le_bytes(pkt[0..4].try_into().unwrap()) & CLIENT_SSL != 0 {
+            let Some(cfg) = self.shared.cfg.tls.clone() else {
+                return Ok(false);
+            };
+            let Stream::Plain(tcp) = std::mem::replace(&mut self.io, Stream::Closed) else {
+                return Ok(false);
+            };
+            let conn = rustls::ServerConnection::new(cfg).map_err(io::Error::other)?;
+            self.io = Stream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)));
+            self.tls = true;
+            pkt = self.read_packet()?;
+        }
+        if self.shared.cfg.require_tls && !self.tls {
+            self.send_err_code(3159, "HY000", "暗号化していない接続は使えません（SSL・TLS で接続してください）")?;
+            return Ok(false);
+        }
         let mut c = Cursor { b: &pkt, p: 0 };
         let caps = c.u32()?;
         if caps & PROTOCOL_41 == 0 {
@@ -604,43 +733,70 @@ impl Conn {
             sw.extend_from_slice(&scramble);
             sw.push(0);
             self.write_packet(&sw)?;
-            self.w.flush()?;
+            self.flush()?;
             auth = self.read_packet()?;
             plugin = SHA2_PLUGIN.into();
         }
+        // 起動時の管理者か、CREATE USER で作ったユーザーか
+        let admin = user == self.shared.cfg.user;
+        let acct = if admin { None } else { self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).find_account(&user, &self.peer) };
+        let deny = |c: &mut Conn| c.send_err_code(1045, "28000", &format!("Access denied for user '{user}'（ユーザー名かパスワードが違います）"));
+        if !admin && acct.is_none() {
+            deny(self)?;
+            return Ok(false);
+        }
+        let needs_pw = match &acct {
+            None => !self.shared.cfg.password.is_empty(),
+            Some(a) => !a.empty,
+        };
         // 応答が空なら、同じ方式で答え直してもらう（mysql --default-auth=mysql_native_password など）
-        if auth.is_empty() && !self.shared.cfg.password.is_empty() {
+        if auth.is_empty() && needs_pw {
             let mut sw = vec![0xfe];
             sw.extend_from_slice(plugin.as_bytes());
             sw.push(0);
             sw.extend_from_slice(&scramble);
             sw.push(0);
             self.write_packet(&sw)?;
-            self.w.flush()?;
+            self.flush()?;
             auth = self.read_packet()?;
         }
         if std::env::var("HAKODB_DEBUG").is_ok() {
             eprintln!("[{}] ログイン：user={user} plugin={plugin} auth={} バイト caps={caps:#x}", self.id, auth.len());
         }
-        let pw = self.shared.cfg.password.clone().into_bytes();
-        let ok_pw = if pw.is_empty() {
-            auth.is_empty() || auth == [0]
-        } else if plugin == SHA2_PLUGIN {
-            let h1 = sha256(&pw);
-            let h2 = sha256(&h1);
-            let mut m = h2.to_vec();
-            m.extend_from_slice(&scramble);
-            auth == xor(&h1, &sha256(&m))
-        } else {
-            let h1 = sha1(&pw);
-            let h2 = sha1(&h1);
-            let mut m = scramble.clone();
-            m.extend_from_slice(&h2);
-            auth == xor(&h1, &sha1(&m))
+        let ok_pw = match &acct {
+            Some(a) => Database::verify_login(a, &plugin, &scramble, &auth),
+            None => {
+                let pw = self.shared.cfg.password.clone().into_bytes();
+                if pw.is_empty() {
+                    auth.is_empty() || auth == [0]
+                } else if plugin == SHA2_PLUGIN {
+                    let h1 = sha256(&pw);
+                    let h2 = sha256(&h1);
+                    let mut m = h2.to_vec();
+                    m.extend_from_slice(&scramble);
+                    auth == xor(&h1, &sha256(&m))
+                } else {
+                    let h1 = sha1(&pw);
+                    let h2 = sha1(&h1);
+                    let mut m = scramble.clone();
+                    m.extend_from_slice(&h2);
+                    auth == xor(&h1, &sha1(&m))
+                }
+            }
         };
-        if user != self.shared.cfg.user || !ok_pw {
-            self.send_err_code(1045, "28000", &format!("Access denied for user '{user}'（ユーザー名かパスワードが違います）"))?;
+        if !ok_pw {
+            deny(self)?;
             return Ok(false);
+        }
+        match &acct {
+            None => {
+                self.session.user = None;
+                self.session.login = format!("{user}@{}", if self.peer == "127.0.0.1" || self.peer == "::1" { "localhost" } else { &self.peer });
+            }
+            Some(a) => {
+                self.session.user = Some((a.name.clone(), a.host.clone()));
+                self.session.login = format!("{}@{}", a.name, a.host);
+            }
         }
         if let Some(d) = db_name.filter(|d| !d.is_empty()) {
             let r = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).use_database(&d);
@@ -649,12 +805,12 @@ impl Conn {
                 return Ok(false);
             }
         }
-        if plugin == SHA2_PLUGIN && !pw.is_empty() {
+        if plugin == SHA2_PLUGIN && needs_pw {
             // 速い照合で通った
             self.write_packet(&[0x01, 0x03])?;
         }
         self.send_ok(0, 0, false)?;
-        self.w.flush()?;
+        self.flush()?;
         Ok(true)
     }
 
@@ -956,7 +1112,7 @@ impl Conn {
 
     fn run(&mut self) -> io::Result<()> {
         if !self.handshake()? {
-            self.w.flush()?;
+            self.flush()?;
             return Ok(());
         }
         loop {
@@ -1029,7 +1185,7 @@ impl Conn {
                 }
                 _ => self.send_err_code(1047, "08S01", &format!("この命令（{cmd:#x}）には対応していません"))?,
             }
-            self.w.flush()?;
+            self.flush()?;
         }
     }
 

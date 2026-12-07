@@ -20,6 +20,11 @@ fn DataType_like(s: &str) -> bool {
     TypeInfo::from_parts(s, &[], &[], false).is_ok()
 }
 
+/// 中身の無い SELECT（ほかの場所で形だけ使う）
+pub(crate) fn empty_select() -> Select {
+    Parser::empty_select()
+}
+
 /// 式 1 つを読む（既定値・CHECK の保存した文字列用）
 pub fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = Parser {
@@ -223,6 +228,20 @@ impl Parser {
             if self.eat_kw("VIEW") {
                 return self.create_view(or_replace);
             }
+            if self.eat_kw("USER") {
+                let if_not_exists = self.opt_if_not_exists()?;
+                let mut users = Vec::new();
+                loop {
+                    let u = self.user_spec()?;
+                    let pw = self.opt_identified()?;
+                    users.push((u, pw));
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.skip_user_options();
+                return Ok(Statement::CreateUser { users, if_not_exists });
+            }
             if or_replace {
                 return self.err("VIEW");
             }
@@ -238,6 +257,19 @@ impl Parser {
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("USER") {
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                let mut users = vec![self.user_spec()?];
+                while self.eat(&Token::Comma) {
+                    users.push(self.user_spec()?);
+                }
+                return Ok(Statement::DropUser { users, if_exists });
+            }
             if self.eat_kw("VIEW") {
                 let if_exists = if self.eat_kw("IF") {
                     self.expect_kw("EXISTS")?;
@@ -275,8 +307,62 @@ impl Parser {
             return Ok(Statement::DropTable { names, if_exists });
         }
         if self.eat_kw("ALTER") {
+            if self.eat_kw("USER") {
+                self.opt_if_exists_kw();
+                let user = if self.eat_kw("USER") {
+                    self.expect(&Token::LParen)?;
+                    self.expect(&Token::RParen)?;
+                    None
+                } else {
+                    Some(self.user_spec()?)
+                };
+                let Some(password) = self.opt_identified()? else {
+                    return syntax_err("ALTER USER は IDENTIFIED BY 'パスワード' だけ使えます");
+                };
+                self.skip_user_options();
+                return Ok(Statement::SetPassword { user, password });
+            }
             self.expect_kw("TABLE")?;
             return self.alter_table();
+        }
+        if self.eat_kw("GRANT") {
+            let privs = self.privilege_list()?;
+            self.expect_kw("ON")?;
+            let level = self.privilege_level()?;
+            self.expect_kw("TO")?;
+            let mut users = vec![self.user_spec()?];
+            while self.eat(&Token::Comma) {
+                users.push(self.user_spec()?);
+            }
+            if self.opt_identified()?.is_some() {
+                return syntax_err("GRANT ... IDENTIFIED BY は使えません（先に CREATE USER してください）");
+            }
+            let grant_option = if self.eat_kw("WITH") {
+                self.expect_kw("GRANT")?;
+                self.expect_kw("OPTION")?;
+                true
+            } else {
+                false
+            };
+            return Ok(Statement::Grant { privs, level, users, grant_option });
+        }
+        if self.eat_kw("REVOKE") {
+            let privs = self.privilege_list()?;
+            self.expect_kw("ON")?;
+            let level = self.privilege_level()?;
+            self.expect_kw("FROM")?;
+            let mut users = vec![self.user_spec()?];
+            while self.eat(&Token::Comma) {
+                users.push(self.user_spec()?);
+            }
+            return Ok(Statement::Revoke { privs, level, users });
+        }
+        if self.eat_kw("FLUSH") {
+            // FLUSH PRIVILEGES などは何もしない
+            while !matches!(self.peek(), Token::Semi | Token::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Set(Vec::new()));
         }
         if self.eat_kw("RENAME") {
             if !self.eat_kw("TABLE") {
@@ -455,6 +541,12 @@ impl Parser {
         if self.eat_kw("VARIABLES") {
             return Ok(Statement::ShowVariables);
         }
+        if self.eat_kw("GRANTS") {
+            if self.eat_kw("FOR") {
+                return Ok(Statement::ShowGrants(Some(self.user_spec()?)));
+            }
+            return Ok(Statement::ShowGrants(None));
+        }
         if self.eat_kw("CREATE") {
             if self.eat_kw("VIEW") {
                 return Ok(Statement::ShowCreateView(self.table_name()?));
@@ -494,8 +586,111 @@ impl Parser {
         p.select().unwrap()
     }
 
+    /// 'name'@'host'・name@host・CURRENT_USER()
+    fn user_spec(&mut self) -> Result<UserSpec> {
+        if self.eat_kw("CURRENT_USER") {
+            if self.eat(&Token::LParen) {
+                self.expect(&Token::RParen)?;
+            }
+            return Ok(UserSpec { name: String::new(), host: String::new() });
+        }
+        let name = match self.advance() {
+            Token::Str(s) | Token::Ident(s) | Token::QIdent(s) => s,
+            t => return syntax_err(format!("ユーザー名が必要ですが '{t}' がありました")),
+        };
+        // 'name'@'host' は字句では 'name' と @host（@'host'）に分かれる
+        let host = match self.peek().clone() {
+            Token::UserVar(h) => {
+                self.advance();
+                h
+            }
+            _ => "%".to_string(),
+        };
+        Ok(UserSpec { name, host })
+    }
+
+    /// IDENTIFIED [WITH 方式] BY 'パスワード'
+    fn opt_identified(&mut self) -> Result<Option<String>> {
+        if !self.eat_kw("IDENTIFIED") {
+            return Ok(None);
+        }
+        if self.eat_kw("WITH") {
+            self.ident()?;
+        }
+        self.expect_kw("BY")?;
+        Ok(Some(self.string()?))
+    }
+
+    fn opt_if_exists_kw(&mut self) {
+        if self.is_kw("IF") && self.is_kw_at(1, "EXISTS") {
+            self.advance();
+            self.advance();
+        }
+    }
+
+    /// REQUIRE・PASSWORD EXPIRE・ACCOUNT LOCK などは受け取って捨てる
+    fn skip_user_options(&mut self) {
+        while !matches!(self.peek(), Token::Semi | Token::Eof) {
+            self.advance();
+        }
+    }
+
+    /// SELECT, INSERT, ALL [PRIVILEGES], CREATE VIEW ...
+    fn privilege_list(&mut self) -> Result<Vec<String>> {
+        let mut v = Vec::new();
+        loop {
+            let mut words = vec![self.ident()?.to_ascii_uppercase()];
+            while let Token::Ident(w) = self.peek().clone() {
+                if w.eq_ignore_ascii_case("ON") || w.eq_ignore_ascii_case("TO") || w.eq_ignore_ascii_case("FROM") {
+                    break;
+                }
+                self.advance();
+                words.push(w.to_ascii_uppercase());
+            }
+            if self.peek() == &Token::LParen {
+                return syntax_err("列ごとの権限はまだ使えません");
+            }
+            let p = words.join(" ");
+            let p = if p == "ALL PRIVILEGES" { "ALL".to_string() } else { p };
+            const KNOWN: &[&str] = &[
+                "ALL", "USAGE", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES",
+                "CREATE VIEW", "SHOW VIEW", "GRANT OPTION", "CREATE USER", "TRIGGER", "EXECUTE", "PROCESS", "RELOAD",
+                "SHOW DATABASES", "LOCK TABLES", "CREATE TEMPORARY TABLES", "EVENT", "CREATE ROUTINE", "ALTER ROUTINE",
+            ];
+            if !KNOWN.contains(&p.as_str()) {
+                return syntax_err(format!("権限 {p} はありません"));
+            }
+            v.push(p);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    /// *.*・db.*・db.表・表・*
+    fn privilege_level(&mut self) -> Result<(String, String)> {
+        self.eat_kw("TABLE");
+        let first = if self.eat(&Token::Star) { "*".to_string() } else { self.ident()? };
+        if self.eat(&Token::Dot) {
+            let second = if self.eat(&Token::Star) { "*".to_string() } else { self.ident()? };
+            if first == "*" && second != "*" {
+                return syntax_err("*.表 の書き方は使えません");
+            }
+            return Ok((first, second));
+        }
+        // 表だけ・* だけなら、今のデータベース
+        Ok((String::new(), first))
+    }
+
     /// SET @x = 1, autocommit = 0, NAMES utf8mb4 COLLATE x, ...
     fn set_statement(&mut self) -> Result<Statement> {
+        if self.eat_kw("PASSWORD") {
+            let user = if self.eat_kw("FOR") { Some(self.user_spec()?) } else { None };
+            self.expect(&Token::Eq)?;
+            let password = self.string()?;
+            return Ok(Statement::SetPassword { user, password });
+        }
         let mut items = Vec::new();
         if self.eat_kw("TRANSACTION") || (self.is_kw("SESSION") && self.is_kw_at(1, "TRANSACTION")) {
             // SET [SESSION] TRANSACTION ISOLATION LEVEL ... は受け取って捨てる

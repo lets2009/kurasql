@@ -11,6 +11,11 @@ const HELP: &str = "使い方:
     --user 名前        ログインするユーザー名（既定 root）
     --password 文字列  パスワード（既定は環境変数 HAKODB_PASSWORD、無ければ空）
     --database 名前    データベース名（既定はデータファイルの名前）
+    --tls-cert ファイル --tls-key ファイル
+                       TLS の証明書と秘密鍵（PEM）。省略すると自己署名の証明書を
+                       「データファイル.cert.pem」「データファイル.key.pem」に作って使う
+    --no-tls           暗号化を使わない
+    --require-tls      暗号化していない接続を断る
     --quiet            接続・切断を表示しない
   データファイルを省略すると hakodb.hdb（無ければ作ります）";
 
@@ -23,6 +28,9 @@ fn serve(args: Vec<String>) {
         ..Default::default()
     };
     let mut db_name = None;
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
+    let mut no_tls = false;
     let mut it = args.into_iter();
     let need = |v: Option<String>, opt: &str| -> String {
         v.unwrap_or_else(|| {
@@ -43,6 +51,10 @@ fn serve(args: Vec<String>) {
             "--password" => cfg.password = need(it.next(), "--password"),
             "--database" => db_name = Some(need(it.next(), "--database")),
             "--quiet" => cfg.quiet = true,
+            "--tls-cert" => tls_cert = Some(need(it.next(), "--tls-cert")),
+            "--tls-key" => tls_key = Some(need(it.next(), "--tls-key")),
+            "--no-tls" => no_tls = true,
+            "--require-tls" => cfg.require_tls = true,
             _ => path = a,
         }
     }
@@ -55,6 +67,39 @@ fn serve(args: Vec<String>) {
     };
     if let Some(n) = db_name {
         db.set_database_name(&n);
+    }
+    if no_tls && cfg.require_tls {
+        eprintln!("--no-tls と --require-tls は同時に使えません");
+        std::process::exit(2);
+    }
+    if !no_tls {
+        let (cert, key) = match (tls_cert, tls_key) {
+            (Some(c), Some(k)) => (std::path::PathBuf::from(c), std::path::PathBuf::from(k)),
+            (None, None) => {
+                let c = std::path::PathBuf::from(format!("{path}.cert.pem"));
+                let k = std::path::PathBuf::from(format!("{path}.key.pem"));
+                match hakodb::server::ensure_self_signed(&c, &k) {
+                    Ok(true) => eprintln!("自己署名の証明書を作りました：{}（秘密鍵 {}）", c.display(), k.display()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("証明書を作れません: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                (c, k)
+            }
+            _ => {
+                eprintln!("--tls-cert と --tls-key は両方指定してください");
+                std::process::exit(2);
+            }
+        };
+        match hakodb::server::tls_config(&cert, &key) {
+            Ok(t) => cfg.tls = Some(t),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     }
     let listener = match std::net::TcpListener::bind((bind.as_str(), port)) {
         Ok(l) => l,
@@ -71,8 +116,12 @@ fn serve(args: Vec<String>) {
     if cfg.password.is_empty() {
         eprintln!("注意：パスワードが空です。--password か環境変数 HAKODB_PASSWORD で決めてください");
     }
-    if bind != "127.0.0.1" && bind != "localhost" && bind != "::1" {
-        eprintln!("注意：{bind} で待ち受けるので、ほかのマシンからも接続できます（通信は暗号化されません）");
+    eprintln!(
+        "暗号化：{}",
+        if cfg.tls.is_none() { "使わない" } else if cfg.require_tls { "必須（TLS だけ受け付ける）" } else { "使える（クライアントが選ぶ）" }
+    );
+    if bind != "127.0.0.1" && bind != "localhost" && bind != "::1" && !cfg.require_tls {
+        eprintln!("注意：{bind} で待ち受けるので、ほかのマシンからも接続できます。--require-tls で暗号化を必須にできます");
     }
     if let Err(e) = hakodb::server::serve(listener, db, cfg) {
         eprintln!("サーバが止まりました: {e}");

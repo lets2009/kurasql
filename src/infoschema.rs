@@ -110,6 +110,7 @@ impl Database {
         m.insert("last_insert_id".into(), Value::Int(self.session.last_insert_id));
         m.insert("identity".into(), Value::Int(self.session.last_insert_id));
         m.insert("database".into(), t(&self.db_name));
+        m.insert("current_user".into(), t(&self.session.login));
         m.insert("in_transaction".into(), Value::Int(self.in_txn as i64));
         m
     }
@@ -230,7 +231,8 @@ impl Database {
     pub(crate) fn info_schema_table(&self, table: &str) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
         let db = t(&self.db_name);
         let def = t("def");
-        let tables: Vec<&TableMeta> = self.catalog.tables.iter().collect();
+        // 権限の無い表は見せない
+        let tables: Vec<&TableMeta> = self.catalog.tables.iter().filter(|t| self.can_see(&t.name)).collect();
         let cols = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let header = match table.to_ascii_lowercase().as_str() {
@@ -261,7 +263,7 @@ impl Database {
                         t(&tb.comment),
                     ]);
                 }
-                for v in &self.catalog.views {
+                for v in self.catalog.views.iter().filter(|v| self.can_see(&v.name)) {
                     let mut r = vec![def.clone(), db.clone(), t(&v.name), t("VIEW")];
                     r.extend(std::iter::repeat_n(Value::Null, 11));
                     r.push(t("VIEW"));
@@ -448,7 +450,7 @@ impl Database {
             }
             // hakodb には無いものは空で返す
             "views" => {
-                for v in &self.catalog.views {
+                for v in self.catalog.views.iter().filter(|v| self.can_see(&v.name)) {
                     rows.push(vec![def.clone(), db.clone(), t(&v.name), t(&v.sql), t("NONE"), t("NO"), t("root@localhost"), t("DEFINER")]);
                 }
                 cols(&["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "CHECK_OPTION", "IS_UPDATABLE", "DEFINER", "SECURITY_TYPE"])

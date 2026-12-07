@@ -6,7 +6,7 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v5";
+const VERSION: &str = "hakodb-catalog-v6";
 
 #[derive(Debug, Clone)]
 pub struct Column {
@@ -155,10 +155,38 @@ pub struct ViewMeta {
     pub sql: String,
 }
 
+/// ログインできるユーザー（パスワードはハッシュを 2 回かけた値だけを持つ）
+#[derive(Debug, Clone)]
+pub struct UserMeta {
+    pub name: String,
+    /// '%'・'localhost'・'192.168.%' など
+    pub host: String,
+    /// SHA256(SHA256(パスワード)) の 16 進（caching_sha2_password 用）
+    pub sha2: String,
+    /// SHA1(SHA1(パスワード)) の 16 進（mysql_native_password 用）
+    pub native: String,
+    /// パスワードが空
+    pub empty: bool,
+}
+
+/// 権限（GRANT ... ON db.table TO user）
+#[derive(Debug, Clone)]
+pub struct GrantMeta {
+    pub name: String,
+    pub host: String,
+    /// "*" はすべて
+    pub db: String,
+    pub table: String,
+    pub privs: Vec<String>,
+    pub grant_option: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: Vec<TableMeta>,
     pub views: Vec<ViewMeta>,
+    pub users: Vec<UserMeta>,
+    pub grants: Vec<GrantMeta>,
 }
 
 impl Catalog {
@@ -282,6 +310,23 @@ impl Catalog {
             w.str(&v.name);
             w.opt(&v.columns.as_ref().map(|c| c.join("\u{1}")));
             w.str(&v.sql);
+        }
+        w.u32(self.users.len() as u32);
+        for u in &self.users {
+            w.str(&u.name);
+            w.str(&u.host);
+            w.str(&u.sha2);
+            w.str(&u.native);
+            w.u8(u.empty as u8);
+        }
+        w.u32(self.grants.len() as u32);
+        for g in &self.grants {
+            w.str(&g.name);
+            w.str(&g.host);
+            w.str(&g.db);
+            w.str(&g.table);
+            w.str(&g.privs.join(","));
+            w.u8(g.grant_option as u8);
         }
         w.0
     }
@@ -409,7 +454,28 @@ impl Catalog {
             let sql = r.str()?;
             views.push(ViewMeta { name, columns, sql });
         }
-        Ok(Catalog { tables, views })
+        let nu = r.u32()?;
+        let mut users = Vec::new();
+        for _ in 0..nu {
+            let name = r.str()?;
+            let host = r.str()?;
+            let sha2 = r.str()?;
+            let native = r.str()?;
+            let empty = r.u8()? != 0;
+            users.push(UserMeta { name, host, sha2, native, empty });
+        }
+        let ng = r.u32()?;
+        let mut grants = Vec::new();
+        for _ in 0..ng {
+            let name = r.str()?;
+            let host = r.str()?;
+            let db = r.str()?;
+            let table = r.str()?;
+            let privs: Vec<String> = r.str()?.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
+            let grant_option = r.u8()? != 0;
+            grants.push(GrantMeta { name, host, db, table, privs, grant_option });
+        }
+        Ok(Catalog { tables, views, users, grants })
     }
 }
 

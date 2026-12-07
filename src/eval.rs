@@ -1746,7 +1746,9 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "ROW_COUNT" => Ok(Value::Int(ROW_COUNT.with(|c| c.get()))),
         "FOUND_ROWS" => Ok(Value::Int(0)),
         "VERSION" => Ok(SYS_VARS.with(|m| m.borrow().get("version").cloned()).unwrap_or(Value::Null)),
-        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => Ok(Value::Text("root@localhost".into())),
+        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
+            Ok(SYS_VARS.with(|m| m.borrow().get("current_user").cloned()).unwrap_or(Value::Text("root@localhost".into())))
+        }
         "CONNECTION_ID" => Ok(Value::Int(1)),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),
         _ if crate::ast::WINDOW_ONLY.contains(&name) => exec_err(format!("{name} は窓関数です。{name}() OVER (...) の形で使ってください")),

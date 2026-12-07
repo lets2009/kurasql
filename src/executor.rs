@@ -550,6 +550,8 @@ impl Database {
             Statement::ShowTables(full) => {
                 let mut names: Vec<(String, &str)> = self.catalog.tables.iter().map(|t| (t.name.clone(), "BASE TABLE")).collect();
                 names.extend(self.catalog.views.iter().map(|v| (v.name.clone(), "VIEW")));
+                // 権限の無い表は見せない
+                names.retain(|(n, _)| self.can_see(n));
                 names.sort_by(|a, b| crate::value::text_cmp(&a.0, &b.0));
                 let mut columns = vec![format!("Tables_in_{}", self.db_name)];
                 if full {
@@ -574,6 +576,12 @@ impl Database {
             Statement::CreateView { name, columns, query, sql, or_replace } => self.create_view(&name, columns, *query, sql, or_replace),
             Statement::DropView { names, if_exists } => self.drop_views(names, if_exists),
             Statement::ShowCreateView(name) => self.show_create_view(&name),
+            Statement::CreateUser { users, if_not_exists } => self.create_users(users, if_not_exists),
+            Statement::DropUser { users, if_exists } => self.drop_users(users, if_exists),
+            Statement::SetPassword { user, password } => self.set_password(user, password),
+            Statement::Grant { privs, level, users, grant_option } => self.grant(privs, level, users, grant_option),
+            Statement::Revoke { privs, level, users } => self.revoke(privs, level, users),
+            Statement::ShowGrants(u) => self.show_grants(u),
             Statement::UpdateMulti { from, assignments, where_ } => self.update_multi(from, assignments, where_),
             Statement::DeleteMulti { targets, from, where_ } => self.delete_multi(targets, from, where_),
             Statement::Truncate(name) => self.truncate(&name),

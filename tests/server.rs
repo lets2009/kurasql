@@ -10,13 +10,16 @@ use std::time::Duration;
 static N: AtomicUsize = AtomicUsize::new(0);
 
 fn start(password: &str, lock_wait: Duration) -> (u16, PathBuf) {
+    start_with(ServerConfig { user: "root".into(), password: password.into(), quiet: true, lock_wait, ..Default::default() })
+}
+
+fn start_with(cfg: ServerConfig) -> (u16, PathBuf) {
     let dir = std::env::temp_dir().join(format!("hakodb-srv-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = Database::open(dir.join("app.hdb")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let cfg = ServerConfig { user: "root".into(), password: password.into(), quiet: true, lock_wait };
     std::thread::spawn(move || serve(listener, db, cfg));
     (port, dir)
 }
@@ -353,4 +356,85 @@ fn sessions_are_separate_and_transactions_wait() {
     c.one("COMMIT");
     assert_eq!(b.value("SELECT x FROM t").unwrap(), "4");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn err_code(r: Reply) -> u16 {
+    match r {
+        Reply::Err { code, .. } => code,
+        r => panic!("エラーになるはずでした: {r:?}"),
+    }
+}
+
+#[test]
+fn users_and_privileges() {
+    let (port, dir) = start("root-pw", Duration::from_secs(5));
+    let mut root = Client::connect(port, "root", "root-pw", "app").unwrap();
+    root.query("CREATE TABLE 商品 (id INT PRIMARY KEY, 価格 INT); CREATE TABLE 給与 (id INT PRIMARY KEY, 額 INT);
+                INSERT INTO 商品 VALUES (1, 100); INSERT INTO 給与 VALUES (1, 300000)");
+    assert!(matches!(root.one("CREATE USER 'web'@'%' IDENTIFIED BY 'web-pw', 'ro'@'localhost' IDENTIFIED BY 'ro-pw'"), Reply::Ok { .. }));
+    assert!(matches!(root.one("CREATE USER 'web'@'%' IDENTIFIED BY 'x'"), Reply::Err { .. }));
+    assert!(matches!(root.one("CREATE USER IF NOT EXISTS 'web'@'%' IDENTIFIED BY 'x'"), Reply::Ok { .. }));
+    root.one("GRANT SELECT, INSERT, UPDATE ON app.商品 TO 'web'@'%'");
+    root.one("GRANT SELECT ON app.* TO 'ro'@'localhost'");
+    // パスワード違い・いないユーザー
+    assert_eq!(Client::connect(port, "web", "chigau", "app").err().unwrap().0, 1045);
+    assert_eq!(Client::connect(port, "nobody", "x", "app").err().unwrap().0, 1045);
+    let mut web = Client::connect(port, "web", "web-pw", "app").unwrap();
+    assert_eq!(web.value("SELECT CURRENT_USER()").unwrap(), "web@%");
+    assert_eq!(web.value("SELECT 価格 FROM 商品 WHERE id = 1").unwrap(), "100");
+    assert!(matches!(web.one("UPDATE 商品 SET 価格 = 120"), Reply::Ok { .. }));
+    assert_eq!(err_code(web.one("DELETE FROM 商品")), 1142);
+    assert_eq!(err_code(web.one("SELECT * FROM 給与")), 1142);
+    assert_eq!(err_code(web.one("SELECT * FROM 商品 WHERE id IN (SELECT id FROM 給与)")), 1142);
+    assert_eq!(err_code(web.one("DROP TABLE 商品")), 1142);
+    assert_eq!(err_code(web.one("CREATE USER 'x'@'%'")), 1227);
+    // 見えるのは権限のある表だけ
+    match web.one("SHOW TABLES") {
+        Reply::Rows { rows, .. } => assert_eq!(rows, vec![vec![Some("商品".to_string())]]),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(web.value("SELECT COUNT(*) FROM information_schema.tables").unwrap(), "1");
+    // 読み取り専用のユーザー
+    let mut ro = Client::connect(port, "ro", "ro-pw", "app").unwrap();
+    assert_eq!(ro.value("SELECT 額 FROM 給与").unwrap(), "300000");
+    assert_eq!(err_code(ro.one("INSERT INTO 給与 VALUES (2, 1)")), 1142);
+    match ro.one("SHOW GRANTS") {
+        Reply::Rows { rows, .. } => {
+            let g: Vec<String> = rows.into_iter().map(|r| r[0].clone().unwrap()).collect();
+            assert_eq!(g, vec!["GRANT USAGE ON *.* TO `ro`@`localhost`", "GRANT SELECT ON `app`.* TO `ro`@`localhost`"]);
+        }
+        r => panic!("{r:?}"),
+    }
+    // 自分のパスワードは変えられる
+    assert!(matches!(ro.one("SET PASSWORD = 'new-pw'"), Reply::Ok { .. }));
+    assert!(Client::connect(port, "ro", "ro-pw", "app").is_err());
+    assert!(Client::connect(port, "ro", "new-pw", "app").is_ok());
+    // 取り消しはすぐ効く
+    root.one("REVOKE UPDATE ON app.商品 FROM 'web'@'%'");
+    assert_eq!(err_code(web.one("UPDATE 商品 SET 価格 = 130")), 1142);
+    // GRANT OPTION で、ほかのユーザーにも渡せる
+    root.one("GRANT ALL ON app.* TO 'ro'@'localhost' WITH GRANT OPTION");
+    let mut ro = Client::connect(port, "ro", "new-pw", "app").unwrap();
+    assert!(matches!(ro.one("GRANT DELETE ON app.商品 TO 'web'@'%'"), Reply::Ok { .. }));
+    // app.* の ALL があっても、全体の権限（CREATE USER など）は無い
+    assert_eq!(err_code(ro.one("CREATE USER 'x'@'%'")), 1227);
+    assert_eq!(err_code(ro.one("GRANT SELECT ON *.* TO 'web'@'%'")), 1227);
+    assert!(matches!(web.one("DELETE FROM 商品 WHERE id = 99"), Reply::Ok { .. }));
+    root.one("DROP USER 'web'@'%'");
+    assert!(Client::connect(port, "web", "web-pw", "app").is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn require_tls_rejects_plain_connections() {
+    let dir = std::env::temp_dir().join(format!("hakodb-tls-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let (cert, key) = (dir.join("c.pem"), dir.join("k.pem"));
+    assert!(hakodb::server::ensure_self_signed(&cert, &key).unwrap());
+    assert!(!hakodb::server::ensure_self_signed(&cert, &key).unwrap());
+    let tls = hakodb::server::tls_config(&cert, &key).unwrap();
+    let (port, d2) = start_with(ServerConfig { quiet: true, tls: Some(tls), require_tls: true, ..Default::default() });
+    assert_eq!(Client::connect(port, "root", "", "app").err().unwrap().0, 3159);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(d2);
 }
