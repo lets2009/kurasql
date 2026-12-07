@@ -56,7 +56,7 @@ enum Ph {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
-    Table,
+    Table(String),
     Col(String),
     Num(String),
     Str(String),
@@ -254,8 +254,22 @@ fn is_break(c: char) -> bool {
     matches!(c, 'が' | 'は' | 'を' | 'の' | 'に' | 'で' | 'と' | 'や' | 'も' | '、' | '。' | ',' | ' ' | '？' | '?' | '！' | '!' | '「' | '」' | '『' | '』')
 }
 
+/// 名前を ` で囲む。表をつなぐときの列は「表\u{1}列」の形で持ち、`表`.`列` にする
 fn quote_ident(n: &str) -> String {
-    format!("`{}`", n.replace('`', "``"))
+    match n.split_once('\u{1}') {
+        Some((t, c)) => format!("`{}`.`{}`", t.replace('`', "``"), c.replace('`', "``")),
+        None => format!("`{}`", n.replace('`', "``")),
+    }
+}
+
+/// 列の見出し用の名前（表\u{1}列 なら列だけ）
+fn bare(n: &str) -> &str {
+    n.split_once('\u{1}').map(|(_, c)| c).unwrap_or(n)
+}
+
+/// 「山田さん」→「山田」（敬称を外す）
+fn strip_honorific(w: &str) -> Option<&str> {
+    ["さん", "様", "さま", "くん", "君", "ちゃん", "氏", "殿"].iter().find_map(|h| w.strip_suffix(h)).filter(|x| !x.is_empty())
 }
 
 fn quote_str(s: &str) -> String {
@@ -328,6 +342,36 @@ struct Query {
 impl Database {
     /// 普段の言葉の文を SQL にする（実行はしない）
     pub fn natural_to_sql(&mut self, text: &str) -> Result<String> {
+        match self.natural_to_sql_with(text, None) {
+            // 分からない値があれば、外部キーの先の表もつないで探してみる（「山田さんの注文」）
+            Err(e) if e.to_string().contains("分かりませんでした") => {
+                let parents: Vec<usize> = self.natural_main_table(text).map(|ti| {
+                    self.catalog.tables[ti].fks.iter().filter_map(|f| self.catalog.find(&f.ref_table)).collect()
+                }).unwrap_or_default();
+                for p in parents {
+                    if let Ok(sql) = self.natural_to_sql_with(text, Some(p)) {
+                        return Ok(sql);
+                    }
+                }
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    /// 文に出てくる表が 1 つなら、その番号
+    fn natural_main_table(&self, text: &str) -> Option<usize> {
+        let fs = fold(text);
+        let hits: Vec<usize> = (0..self.catalog.tables.len())
+            .filter(|&i| {
+                let t = &self.catalog.tables[i];
+                std::iter::once(t.name.clone()).chain(aliases(&t.comment)).any(|n| !n.is_empty() && fs.contains(&fold(&n)))
+            })
+            .collect();
+        (hits.len() == 1).then(|| hits[0])
+    }
+
+    fn natural_to_sql_with(&mut self, text: &str, extra: Option<usize>) -> Result<String> {
         let (folded, map) = fold_with_map(text);
         let orig: Vec<char> = text.chars().collect();
         let fs: Vec<char> = folded.clone();
@@ -346,6 +390,76 @@ impl Database {
                     best_t = Some((ti, f.len()));
                 }
             }
+        }
+        // 文に出てくる表（2 つまで。外部キーでつながっていれば、つなぐ）
+        let mut mentioned: Vec<usize> = Vec::new();
+        {
+            let mut cands: Vec<(usize, Vec<char>)> = Vec::new();
+            for (ti, t) in self.catalog.tables.iter().enumerate() {
+                if !self.can_see(&t.name) {
+                    continue;
+                }
+                for n in std::iter::once(t.name.clone()).chain(aliases(&t.comment)) {
+                    cands.push((ti, fold(&n).chars().collect()));
+                }
+            }
+            cands.sort_by_key(|(_, f)| std::cmp::Reverse(f.len()));
+            let mut taken = vec![false; fs.len()];
+            for (ti, f) in &cands {
+                if f.is_empty() {
+                    continue;
+                }
+                let mut i = 0;
+                while i + f.len() <= fs.len() {
+                    if fs[i..i + f.len()] == f[..] && !taken[i..i + f.len()].iter().any(|x| *x) {
+                        taken[i..i + f.len()].iter_mut().for_each(|x| *x = true);
+                        if !mentioned.contains(ti) {
+                            mentioned.push(*ti);
+                        }
+                        i += f.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let mut join: Option<(usize, String)> = None; // (つなぐ表, ON の条件)
+        if let Some(p) = extra
+            && mentioned.len() == 1
+            && !mentioned.contains(&p)
+        {
+            mentioned.push(p);
+        }
+        if mentioned.len() > 2 {
+            return exec_err("普段の言葉でつなげる表は 2 つまでです（SQL で書いてください）");
+        }
+        if mentioned.len() == 2 {
+            let (a, b) = (mentioned[0], mentioned[1]);
+            let fk_between = |child: usize, parent: usize| -> Option<String> {
+                let c = &self.catalog.tables[child];
+                let p = &self.catalog.tables[parent];
+                c.fks.iter().find(|f| f.ref_table.eq_ignore_ascii_case(&p.name)).map(|f| {
+                    f.columns
+                        .iter()
+                        .zip(&f.ref_columns)
+                        .map(|(&ci, pc)| format!("{} = {}", quote_ident(&format!("{}\u{1}{}", c.name, c.columns[ci].name)), quote_ident(&format!("{}\u{1}{}", p.name, pc))))
+                        .collect::<Vec<_>>()
+                        .join(" AND ")
+                })
+            };
+            // 外部キーを持つ方（子）を FROM に、もう一方をつなぐ
+            let (child, parent, on) = match (fk_between(a, b), fk_between(b, a)) {
+                (Some(on), _) => (a, b, on),
+                (None, Some(on)) => (b, a, on),
+                _ => {
+                    return exec_err(format!(
+                        "表 {} と {} は外部キーでつながっていないので、つなぎ方が分かりません（SQL で書いてください）",
+                        self.catalog.tables[a].name, self.catalog.tables[b].name
+                    ))
+                }
+            };
+            best_t = Some((child, 0));
+            join = Some((parent, on));
         }
         let ti = match best_t {
             Some((ti, _)) => ti,
@@ -385,20 +499,52 @@ impl Database {
                 }
             }
         };
-        let t = self.catalog.tables[ti].clone();
+        // 使う表（つなぐなら 2 つ）。列は、つなぐときは「表\u{1}列」の名前で持つ
+        let main = self.catalog.tables[ti].clone();
+        let tabs: Vec<crate::catalog::TableMeta> = std::iter::once(main.clone()).chain(join.as_ref().map(|(p, _)| self.catalog.tables[*p].clone())).collect();
+        let joined = tabs.len() > 1;
+        let key = |tn: &str, cn: &str| if joined { format!("{tn}\u{1}{cn}") } else { cn.to_string() };
+        // 外部キーの列（顧客番号 など）は、合計・一番 などの候補にしない
+        let fk_cols: Vec<String> = main.fks.iter().flat_map(|f| f.columns.iter().map(|&c| main.columns[c].name.clone())).collect();
+        let mut t = main.clone();
+        t.columns = tabs
+            .iter()
+            .flat_map(|tb| {
+                tb.columns.iter().map(|c| {
+                    let mut c = c.clone();
+                    c.name = key(&tb.name, &c.name);
+                    c
+                })
+            })
+            .collect();
+        let from = match &join {
+            Some((p, on)) => format!("{} JOIN {} ON {on}", quote_ident(&main.name), quote_ident(&self.catalog.tables[*p].name)),
+            None => quote_ident(&main.name),
+        };
 
         // 2. 語に切る
         let mut dict = Dict { names: Vec::new() };
-        let mut tnames = vec![t.name.clone()];
-        tnames.extend(aliases(&t.comment));
-        for n in tnames {
-            dict.names.push((fold(&n).chars().collect(), Tok::Table));
-        }
-        for c in &t.columns {
-            dict.names.push((fold(&c.name).chars().collect(), Tok::Col(c.name.clone())));
-            for a in aliases(&c.comment) {
-                dict.names.push((fold(&a).chars().collect(), Tok::Col(c.name.clone())));
+        for tb in &tabs {
+            for n in std::iter::once(tb.name.clone()).chain(aliases(&tb.comment)) {
+                dict.names.push((fold(&n).chars().collect(), Tok::Table(tb.name.clone())));
             }
+        }
+        // 同じ名前の列が両方の表にあるときは、候補を \u{2} でつないでおき、後で決める
+        let mut colnames: Vec<(Vec<char>, String)> = Vec::new();
+        for tb in &tabs {
+            for c in &tb.columns {
+                for n in std::iter::once(c.name.clone()).chain(aliases(&c.comment)) {
+                    colnames.push((fold(&n).chars().collect(), key(&tb.name, &c.name)));
+                }
+            }
+        }
+        for (f, k) in &colnames {
+            if dict.names.iter().any(|(n, _)| n == f) {
+                continue;
+            }
+            let all: Vec<String> = colnames.iter().filter(|(g, _)| g == f).map(|(_, k)| k.clone()).collect();
+            let _ = k;
+            dict.names.push((f.clone(), Tok::Col(all.join("\u{2}"))));
         }
         // 列の名前より言い回しを後に（同じ長さなら列の名前が勝つ）
         for (p, ph) in PHRASES {
@@ -471,6 +617,21 @@ impl Database {
             toks.push(Tok::Word(src(st, i)));
         }
 
+        // 同じ名前の列：直前に「表 の」があればその表、無ければ FROM の表のもの
+        for k in 0..toks.len() {
+            if let Tok::Col(c) = &toks[k]
+                && c.contains('\u{2}')
+            {
+                let cands: Vec<String> = c.split('\u{2}').map(|x| x.to_string()).collect();
+                let near = (k.saturating_sub(2)..k).rev().find_map(|j| match &toks[j] {
+                    Tok::Table(tn) => cands.iter().find(|x| x.starts_with(&format!("{tn}\u{1}"))).cloned(),
+                    _ => None,
+                });
+                let pick = near.or_else(|| cands.iter().find(|x| x.starts_with(&format!("{}\u{1}", main.name))).cloned()).unwrap_or_else(|| cands[0].clone());
+                toks[k] = Tok::Col(pick);
+            }
+        }
+
         // 3. 組み立てる
         if toks.contains(&Tok::P(Ph::Write)) {
             return exec_err("普段の言葉で書けるのは、今は見る・数えるだけです（追加・変更・削除は SQL で書いてください）");
@@ -504,7 +665,26 @@ impl Database {
         while k < toks.len() {
             let tk = toks[k].clone();
             match tk {
-                Tok::Table => used[k] = true,
+                Tok::Table(ref tn) => {
+                    used[k] = true;
+                    // 表 ごと → その表の名前の列（最初の文字の列）でまとめる
+                    let mut j = k + 1;
+                    if toks.get(j) == Some(&Tok::P(Ph::Particle("の"))) {
+                        j += 1;
+                    }
+                    if toks.get(j) == Some(&Tok::P(Ph::Group)) && joined {
+                        let tb = tabs.iter().find(|x| x.name == *tn).unwrap();
+                        let shown = tb.columns.iter().find(|c| c.ty == DataType::Text).or_else(|| tb.columns.first()).map(|c| key(&tb.name, &c.name));
+                        if let Some(g) = shown {
+                            q.group.push(g);
+                        }
+                        for x in &mut used[k..=j] {
+                            *x = true;
+                        }
+                        k = j + 1;
+                        continue;
+                    }
+                }
                 Tok::Col(ref c) => {
                     used[k] = true;
                     last_col = Some(c.clone());
@@ -645,10 +825,20 @@ impl Database {
                         k += 3;
                         continue;
                     }
+                    // 合計金額（の を挟まない）
+                    if f != "COUNT"
+                        && let Some(Tok::Col(c)) = toks.get(k + 1)
+                    {
+                        q.select.retain(|x| x != c);
+                        aggs.push((f.to_string(), Some(c.clone())));
+                        used[k + 1] = true;
+                        k += 2;
+                        continue;
+                    }
                     match f {
                         "COUNT" => aggs.push(("COUNT".into(), None)),
                         _ => match last_col.clone().or_else(|| {
-                            let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment).collect();
+                            let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment && !fk_cols.iter().any(|f| bare(&c.name) == f && c.name.starts_with(&key(&main.name, ""))) && !(joined && !c.name.starts_with(&key(&main.name, "")))).collect();
                             (nums.len() == 1).then(|| nums[0].name.clone())
                         }) {
                             Some(c) => {
@@ -668,7 +858,7 @@ impl Database {
                             Some(c.clone())
                         }
                         _ => {
-                            let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment).collect();
+                            let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment && !fk_cols.iter().any(|f| bare(&c.name) == f && c.name.starts_with(&key(&main.name, ""))) && !(joined && !c.name.starts_with(&key(&main.name, "")))).collect();
                             last_col.clone().or_else(|| (nums.len() == 1).then(|| nums[0].name.clone()))
                         }
                     };
@@ -701,7 +891,7 @@ impl Database {
                 {
                     // 列の名前の無い「1万円以下」：直前の列か、数の列が 1 つならその列
                     let j = skip_unit(&toks, &mut used, k + 1);
-                    let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment).collect();
+                    let nums: Vec<&crate::catalog::Column> = t.columns.iter().filter(|c| matches!(c.ty, DataType::Int | DataType::Real | DataType::Decimal) && !c.primary_key && !c.auto_increment && !fk_cols.iter().any(|f| bare(&c.name) == f && c.name.starts_with(&key(&main.name, ""))) && !(joined && !c.name.starts_with(&key(&main.name, "")))).collect();
                     let Some(c) = last_col.clone().filter(|c| matches!(colty(c), Some(DataType::Int | DataType::Real | DataType::Decimal))).or_else(|| (nums.len() == 1).then(|| nums[0].name.clone())) else {
                         return exec_err(format!("{n} がどの列の値か分かりません（列の名前を入れてください）"));
                     };
@@ -757,7 +947,7 @@ impl Database {
                     // 値 を含む（列なし）も
                     let next = toks.get(k + 1);
                     if matches!(next, Some(Tok::P(Ph::Contains | Ph::Starts | Ph::Ends))) {
-                        let Some(c) = self.find_text_column(&t.name, &t, w, true)? else {
+                        let Some(c) = self.find_text_column(&from, &t, w, true)? else {
                             return exec_err(format!("「{w}」がどの列のことか分かりません"));
                         };
                         let pat = match next {
@@ -771,10 +961,16 @@ impl Database {
                         k += 2;
                         continue;
                     }
-                    if let Some(c) = self.find_text_column(&t.name, &t, w, false)? {
+                    let plain = strip_honorific(w).unwrap_or(w);
+                    if let Some(c) = self.find_text_column(&from, &t, w, false)? {
                         q.add(format!("{} = {}", quote_ident(&c), quote_str(w)));
                         used[k] = true;
-                    } else if let Some(c) = self.find_text_column(&t.name, &t, w, true)? {
+                    } else if plain != w
+                        && let Some(c) = self.find_text_column(&from, &t, plain, false)?
+                    {
+                        q.add(format!("{} = {}", quote_ident(&c), quote_str(plain)));
+                        used[k] = true;
+                    } else if let Some(c) = self.find_text_column(&from, &t, w, true)? {
                         q.add(format!("{} LIKE {}", quote_ident(&c), quote_str(&format!("%{w}%"))));
                         used[k] = true;
                     }
@@ -808,7 +1004,7 @@ impl Database {
         if aggs.is_empty() {
             if q.group.is_empty() {
                 if q.select.is_empty() {
-                    items.push("*".into());
+                    items.push(if joined { format!("{}.*", quote_ident(&main.name)) } else { "*".into() });
                 } else {
                     items.extend(q.select.iter().map(|c| quote_ident(c)));
                 }
@@ -826,11 +1022,14 @@ impl Database {
                 };
                 items.push(match c {
                     None => format!("COUNT(*) AS `{label}`"),
-                    Some(c) => format!("{f}({}) AS `{label}_{}`", quote_ident(c), c.replace('`', "")),
+                    Some(c) => format!("{f}({}) AS `{label}_{}`", quote_ident(c), bare(c).replace('`', "")),
                 });
             }
         }
-        let mut sql = format!("SELECT {} FROM {}", items.join(", "), quote_ident(&q.table));
+        let _ = &q.table;
+        // つないだ先の表の列だけを見せるなら、同じ行を 1 つに（「1000円以上の顧客の名前」）
+        let distinct = joined && aggs.is_empty() && q.group.is_empty() && !q.select.is_empty() && q.select.iter().all(|c| !c.starts_with(&key(&main.name, "")));
+        let mut sql = format!("SELECT {}{} FROM {from}", if distinct { "DISTINCT " } else { "" }, items.join(", "));
         if !q.conds.is_empty() {
             sql.push_str(&format!(" WHERE {}", q.conds.join("")));
         }
@@ -847,11 +1046,11 @@ impl Database {
     }
 
     /// 名前の分からない値が入っている文字の列（contains なら一部に含む列）。1 つに決まらなければ None
-    fn find_text_column(&mut self, tname: &str, t: &crate::catalog::TableMeta, w: &str, contains: bool) -> Result<Option<String>> {
+    fn find_text_column(&mut self, from: &str, t: &crate::catalog::TableMeta, w: &str, contains: bool) -> Result<Option<String>> {
         let mut hit = Vec::new();
         for c in t.columns.iter().filter(|c| c.ty == DataType::Text) {
             let cond = if contains { format!("{} LIKE {}", quote_ident(&c.name), quote_str(&format!("%{w}%"))) } else { format!("{} = {}", quote_ident(&c.name), quote_str(w)) };
-            let sql = format!("SELECT 1 FROM {} WHERE {cond} LIMIT 1", quote_ident(tname));
+            let sql = format!("SELECT 1 FROM {from} WHERE {cond} LIMIT 1");
             let Some(Statement::Select(s)) = crate::parser::parse(&sql)?.pop() else { continue };
             if !self.query(*s)?.1.is_empty() {
                 hit.push(c.name.clone());

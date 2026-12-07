@@ -100,3 +100,30 @@ fn refuses_what_it_cannot_read() {
     // SQL もそのまま使える（英語で始まる文は SQL）
     assert!(db.execute("SELECT COUNT(*) FROM 商品").is_ok());
 }
+
+#[test]
+fn joins_tables_by_foreign_keys() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE 顧客 (番号 INT PRIMARY KEY, 名前 VARCHAR(20), 地域 VARCHAR(10));
+         CREATE TABLE 注文 (番号 INT PRIMARY KEY, 顧客番号 INT, 金額 INT COMMENT '別名：値段、売上', 注文日 DATE, FOREIGN KEY (顧客番号) REFERENCES 顧客(番号));
+         INSERT INTO 顧客 VALUES (1,'山田','東京'),(2,'佐藤','大阪'),(3,'鈴木','東京');
+         INSERT INTO 注文 VALUES (1,1,1000,'2026-12-01'),(2,1,2500,'2026-12-03'),(3,2,800,'2026-11-20'),(4,3,4000,'2026-12-05');",
+    )
+    .unwrap();
+    let j = "FROM `注文` JOIN `顧客` ON `注文`.`顧客番号` = `顧客`.`番号`";
+    for (text, want) in [
+        ("山田さんの注文", format!("SELECT `注文`.* {j} WHERE `顧客`.`名前` = '山田'")),
+        ("顧客ごとの注文の合計金額", format!("SELECT `顧客`.`名前`, SUM(`注文`.`金額`) AS `合計_金額` {j} GROUP BY `顧客`.`名前`")),
+        ("東京の顧客の注文の件数", format!("SELECT COUNT(*) AS `件数` {j} WHERE `顧客`.`地域` = '東京'")),
+        ("注文の金額が1000円以上の顧客の名前", format!("SELECT DISTINCT `顧客`.`名前` {j} WHERE `注文`.`金額` >= 1000")),
+        ("顧客の名前と注文の金額を金額の高い順に", format!("SELECT `顧客`.`名前`, `注文`.`金額` {j} ORDER BY `注文`.`金額` DESC")),
+        ("佐藤様の注文の金額", format!("SELECT `注文`.`金額` {j} WHERE `顧客`.`名前` = '佐藤'")),
+    ] {
+        assert_eq!(sql(&mut db, text), want, "{text}");
+    }
+    assert!(sql(&mut db, "今月の注文の合計").starts_with("SELECT SUM(`金額`) AS `合計_金額` FROM `注文` WHERE `注文日` >="));
+    assert_eq!(col(&mut db, "顧客ごとの注文の合計金額"), ["山田", "佐藤", "鈴木"]);
+    assert_eq!(col(&mut db, "注文の金額が1000円以上の顧客の名前"), ["山田", "鈴木"]);
+}
