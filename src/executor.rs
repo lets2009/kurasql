@@ -844,7 +844,7 @@ impl Database {
             Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),
             Statement::PurgeHistory { table, before } => self.purge_history(&table, before),
-            Statement::Listen(_) | Statement::Unlisten(_) | Statement::ShowChanges | Statement::WaitChanges(_) => {
+            Statement::Listen(_) | Statement::Unlisten(_) | Statement::ShowChanges(_) | Statement::WaitChanges { .. } => {
                 exec_err("LISTEN・SHOW CHANGES はここでは使えません")
             }
             Statement::Begin { .. }

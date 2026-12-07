@@ -42,10 +42,10 @@ pub enum Statement {
     Listen(Vec<String>),
     /// UNLISTEN 表, ... ／ UNLISTEN *（None は全部）
     Unlisten(Option<Vec<String>>),
-    /// SHOW CHANGES
-    ShowChanges,
-    /// WAIT FOR CHANGES [TIMEOUT 秒]
-    WaitChanges(Option<f64>),
+    /// SHOW CHANGES [SINCE 番号]
+    ShowChanges(Option<u64>),
+    /// WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]
+    WaitChanges { since: Option<u64>, timeout: Option<f64> },
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
     Maintain { op: String, tables: Vec<String> },
     ShowVariables,

@@ -409,6 +409,7 @@ impl Parser {
             self.advance();
             self.advance();
             self.expect_kw("CHANGES")?;
+            let since = if self.eat_kw("SINCE") { Some(self.uint()?) } else { None };
             let t = if self.eat_kw("TIMEOUT") {
                 Some(match self.advance() {
                     Token::Int(i) if i >= 0 => i as f64,
@@ -419,7 +420,7 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(Statement::WaitChanges(t));
+            return Ok(Statement::WaitChanges { since, timeout: t });
         }
         if self.eat_kw("VACUUM") {
             return Ok(Statement::Maintain { op: "OPTIMIZE".into(), tables: Vec::new() });
@@ -649,7 +650,8 @@ impl Parser {
             return Ok(Statement::ShowWarnings);
         }
         if self.eat_kw("CHANGES") {
-            return Ok(Statement::ShowChanges);
+            let since = if self.eat_kw("SINCE") { Some(self.uint()?) } else { None };
+            return Ok(Statement::ShowChanges(since));
         }
         if self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
             || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS")

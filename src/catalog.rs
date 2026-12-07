@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v10";
+const VERSION: &str = "hakodb-catalog-v11";
+/// 変更の通知を保存していなかった形式
+const VERSION_V10: &str = "hakodb-catalog-v10";
 /// ひらがな・カタカナを区別していた形式（インデックスのキーの作り方が違う）
 const VERSION_V9: &str = "hakodb-catalog-v9";
 /// 履歴のインデックスが無い形式
@@ -218,6 +220,19 @@ pub struct Catalog {
     pub grants: Vec<GrantMeta>,
     /// 前の形式から読んだ：文字のキーの作り方が変わったので、インデックスを作り直す必要がある
     pub needs_reindex: bool,
+    /// 変更の通知を入れるページのつながり
+    pub changes: ChangeStore,
+}
+
+/// 変更の通知の置き場（行と同じページの形。確定と同じ WAL で書く）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChangeStore {
+    pub first_page: PageId,
+    pub last_page: PageId,
+    /// 入っている通知の数
+    pub count: u32,
+    /// 最後の通知の番号
+    pub seq: u64,
 }
 
 impl Catalog {
@@ -369,6 +384,10 @@ impl Catalog {
             w.str(&g.privs.join(","));
             w.u8(g.grant_option as u8);
         }
+        w.u32(self.changes.first_page);
+        w.u32(self.changes.last_page);
+        w.u32(self.changes.count);
+        w.i64(self.changes.seq as i64);
         w.0
     }
 
@@ -379,7 +398,8 @@ impl Catalog {
         let v7 = v == VERSION_V7;
         let v8 = v == VERSION_V8;
         let v9 = v == VERSION_V9;
-        if v != VERSION && !v6 && !v7 && !v8 && !v9 {
+        let v10 = v == VERSION_V10;
+        if v != VERSION && !v6 && !v7 && !v8 && !v9 && !v10 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -537,7 +557,13 @@ impl Catalog {
             let grant_option = r.u8()? != 0;
             grants.push(GrantMeta { name, host, db, table, privs, grant_option });
         }
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION })
+        let changes = if v == VERSION {
+            ChangeStore { first_page: r.u32()?, last_page: r.u32()?, count: r.u32()?, seq: r.i64()? as u64 }
+        } else {
+            ChangeStore::default()
+        };
+        // v10 までは かな の区別が違うので作り直す（v10 は同じなので要らない）
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION && !v10, changes })
     }
 }
 

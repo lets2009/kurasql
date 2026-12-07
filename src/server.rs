@@ -914,7 +914,11 @@ impl Conn {
             return r;
         }
         // WAIT FOR CHANGES：登録した表に変更が来るまで待つ（既定 60 秒。0 は待たない）
-        if let Statement::WaitChanges(t) = &st {
+        if let Statement::WaitChanges { since, timeout: t } = &st {
+            // SINCE 番号：その続きから（接続し直し・再起動の後も取りこぼさない）
+            if let Some(n) = *since {
+                self.with_db(|db| db.session.seen = n)?;
+            }
             let deadline = Instant::now() + Duration::from_secs_f64(t.unwrap_or(60.0).min(86_400.0));
             loop {
                 let (ready, listening) = self.with_db(|db| (db.has_changes(), !db.session.listen.is_empty()))?;

@@ -347,7 +347,7 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
                 let g = sh.waits.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = sh.released.wait_timeout(g, Duration::from_millis(300));
             }
-            let out = with_db(sh, &mut se, |db| db.execute_statement(Statement::ShowChanges));
+            let out = with_db(sh, &mut se, |db| db.execute_statement(Statement::ShowChanges(None)));
             put_back(se);
             match out {
                 Ok(o) => json_resp(s, "200 OK", output_json(o, None), &[]),

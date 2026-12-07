@@ -293,7 +293,7 @@ impl Database {
             for n in names {
                 self.table_commits.insert(n, ts);
             }
-            self.record_changes(col, ts, schema);
+            self.record_changes(col, ts, schema)?;
             self.catalog.save(&mut self.pager)?;
         }
         self.finish_txn();

@@ -65,6 +65,8 @@ DB 本体とは別のプロジェクト [hakodb-kotoba](../hakodb-kotoba) にし
 LISTEN orders, items;            -- LISTEN * は全部の表
 WAIT FOR CHANGES TIMEOUT 30;     -- 変更が来るまで待って返す（来なければ 30 秒で空を返す）
 SHOW CHANGES;                    -- 待たずに、前回見た後の変更を返す
+SHOW CHANGES SINCE 120;          -- 番号 120 の続きから（接続し直し・再起動の後も取りこぼさない）
+WAIT FOR CHANGES SINCE 120 TIMEOUT 30;
 UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つだけ）
 ```
 
@@ -77,7 +79,8 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | `own` | 自分の接続の変更か |
 
 - 確定した変更だけを、確定ごと・表ごとに知らせる（取り消した変更は知らせない）
-- 通知はメモリに 1 万件まで覚える（サーバーを止めると消える）。登録した時より前の変更は知らせない
+- 通知は DB のファイルにも残す（確定と同じ WAL で書くので、確定した変更の通知だけが残る）。サーバーを止めても消えず、番号は続きから数える。新しい 1 万件を残し、1 万 2 千件を超えたら古い分を詰めて捨てる
+- `LISTEN` の後は、登録した時より後の変更を知らせる。それより前は `SINCE 番号` で
 - 主キーの無い表は、入れた数・消した数だけ（更新は両方に数える）
 - MySQL の通信方式にはサーバーから知らせる手段が無いので、`WAIT FOR CHANGES` で待つ（ロングポーリング）。待っている間もほかの接続は止まらない
 
@@ -118,7 +121,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
 | 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
 | 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ） |
-| hakodb 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES`・`WAIT FOR CHANGES [TIMEOUT 秒]`）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
+| hakodb 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES [SINCE 番号]`・`WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]`、ファイルにも残す）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
 

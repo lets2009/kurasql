@@ -412,3 +412,66 @@ fn history_lookups_use_the_primary_key() {
     assert_eq!(col(&mut db, "SELECT price FROM p ALL VERSIONS WHERE id = 1"), ["101"]);
     assert_eq!(col(&mut db, "SELECT price FROM p ALL VERSIONS WHERE id = 3"), ["103"]);
 }
+
+#[test]
+fn change_notifications_survive_reopen() {
+    let f = TempFile::new();
+    let changes = |db: &mut Database, sql: &str| -> Vec<Vec<Value>> {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows,
+            o => panic!("{o:?}"),
+        }
+    };
+    {
+        let mut db = Database::open(&f.0).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+        db.execute("BEGIN; UPDATE t SET v = 99; ROLLBACK").unwrap();
+        db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    }
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("LISTEN *").unwrap();
+    // 開き直しても残っている。取り消した変更は無い
+    let rows = changes(&mut db, "SHOW CHANGES SINCE 0");
+    let got: Vec<(i64, String, String)> = rows.iter().map(|r| (match r[0] { Value::Int(i) => i, _ => 0 }, r[2].to_string(), r[3].to_string())).collect();
+    assert_eq!(got, [(1, "t".into(), "create".into()), (2, "t".into(), "data".into()), (3, "t".into(), "data".into())], "{rows:?}");
+    assert_eq!(rows[1][4], Value::Int(2));
+    assert!(rows[2][7].to_string().contains("\"updated\": [1]"), "{}", rows[2][7]);
+    // 番号は続きから
+    db.execute("DELETE FROM t WHERE id = 2").unwrap();
+    let rows = changes(&mut db, "SHOW CHANGES");
+    assert_eq!((rows.len(), rows[0][0].clone()), (1, Value::Int(4)));
+    // 途中から
+    assert_eq!(changes(&mut db, "SHOW CHANGES SINCE 2").len(), 2);
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("LISTEN t").unwrap();
+    assert_eq!(changes(&mut db, "SHOW CHANGES SINCE 3")[0][6], Value::Int(1));
+}
+
+#[test]
+fn old_change_notifications_are_trimmed() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    // 100 表 × 125 回の確定 = 12,500 件の通知
+    for i in 0..100 {
+        db.execute(&format!("CREATE TABLE t{i} (id INT PRIMARY KEY)")).unwrap();
+    }
+    for k in 0..125 {
+        let mut sql = String::from("BEGIN;");
+        for i in 0..100 {
+            sql.push_str(&format!("INSERT INTO t{i} VALUES ({k});"));
+        }
+        sql.push_str("COMMIT");
+        db.execute(&sql).unwrap();
+    }
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("LISTEN *").unwrap();
+    let rows = match db.execute("SHOW CHANGES SINCE 0").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows,
+        o => panic!("{o:?}"),
+    };
+    // 新しい 1 万件まで（詰め直すのは 1 万 2 千件を超えたとき）。最後の番号は 100 + 12,500
+    assert!(rows.len() <= 12_000 && rows.len() >= 10_000, "{}", rows.len());
+    assert_eq!(rows.last().unwrap()[0], Value::Int(12_600));
+}

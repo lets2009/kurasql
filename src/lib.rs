@@ -182,6 +182,8 @@ impl Database {
         };
         // 前回、確定していないトランザクションの版が残っていたら掃除する
         db.recover_pending()?;
+        // 残っている変更の通知を読み戻す
+        db.load_changes()?;
         // 前の形式のファイルなら、インデックスを今のキーの作り方で作り直す
         if db.catalog.needs_reindex && !db.catalog.tables.is_empty() {
             db.reindex_all()?;
@@ -333,7 +335,12 @@ impl Database {
             }
             Statement::Listen(t) => self.listen(t),
             Statement::Unlisten(t) => self.unlisten(t),
-            Statement::ShowChanges | Statement::WaitChanges(_) => Ok(self.show_changes()),
+            Statement::ShowChanges(since) | Statement::WaitChanges { since, .. } => {
+                if let Some(n) = since {
+                    self.session.seen = n;
+                }
+                Ok(self.show_changes())
+            }
             Statement::Savepoint(name) => {
                 let t = &mut self.session.txn;
                 if t.in_txn {

@@ -611,6 +611,16 @@ fn change_notifications() {
         }
         r => panic!("{r:?}"),
     }
+    // 接続し直しても、番号の続きから受け取れる（取りこぼさない）
+    drop(a);
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("LISTEN item");
+    let t0 = Instant::now();
+    match c.one("WAIT FOR CHANGES SINCE 0 TIMEOUT 5") {
+        Reply::Rows { rows, .. } => assert!(rows.len() >= 4, "{rows:?}"),
+        r => panic!("{r:?}"),
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2));
     let _ = std::fs::remove_dir_all(dir);
 }
 
