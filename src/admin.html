@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hakodb 管理画面</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #1d232b; --sub: #66707c; --line: #e2e5ea;
+  --accent: #2f6fde; --accent-ink: #ffffff; --soft: #eef3fd; --ok: #1f8a4c; --warn: #b26a00; --bad: #c62f2f;
+  --code: #f1f3f6; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14171c; --panel: #1c2027; --ink: #e5e8ec; --sub: #98a2ae; --line: #2c323b;
+    --accent: #5b8ff0; --soft: #1f2a3d; --code: #232831; --ok: #4cc283; --warn: #e0a040; --bad: #ef6b6b; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.6 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 6px 14px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+input, textarea { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }
+input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.hidden { display: none !important; }
+
+/* ログイン */
+#login { min-height: 100%; display: grid; place-items: center; padding: 16px; }
+#login form { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; width: min(360px, 100%); display: grid; gap: 12px; }
+#login h1 { margin: 0 0 4px; font-size: 20px; }
+#login p { margin: 0; color: var(--sub); font-size: 13px; }
+.err { color: var(--bad); font-size: 13px; min-height: 1em; }
+
+/* 本体 */
+#app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
+header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header .logo { font-weight: 700; letter-spacing: .02em; }
+header .db { color: var(--sub); }
+header .spacer { flex: 1; }
+.badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--soft); color: var(--accent); }
+.badge.txn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+main { display: grid; grid-template-columns: 220px 1fr 300px; min-height: 0; }
+aside, section { min-height: 0; overflow: auto; }
+aside { border-right: 1px solid var(--line); padding: 12px; }
+#feed { border-left: 1px solid var(--line); border-right: 0; }
+h2 { font-size: 12px; font-weight: 600; color: var(--sub); margin: 4px 4px 8px; text-transform: none; letter-spacing: .04em; }
+.tables button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; border-radius: 6px; }
+.tables button:hover { background: var(--soft); }
+.tables .kind { color: var(--sub); font-size: 11px; margin-left: 4px; }
+section.center { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.editor { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: grid; gap: 8px; }
+.editor textarea { min-height: 92px; resize: vertical; font-family: var(--mono); font-size: 13px; border: 0; padding: 4px; }
+.editor .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.hint { color: var(--sub); font-size: 12px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chips button { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: var(--soft); border-color: transparent; color: var(--accent); }
+.result { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.result .meta { padding: 8px 12px; font-size: 12px; color: var(--sub); border-bottom: 1px solid var(--line); display: flex; gap: 10px; flex-wrap: wrap; }
+.result .sql { font-family: var(--mono); background: var(--code); border-radius: 6px; padding: 2px 8px; color: var(--ink); white-space: pre-wrap; word-break: break-all; }
+.result .msg { padding: 10px 12px; }
+.result .msg.ok { color: var(--ok); }
+.result .msg.bad { color: var(--bad); }
+.tablewrap { overflow: auto; max-height: 60vh; }
+table { border-collapse: collapse; width: auto; min-width: 40%; font-size: 13px; }
+th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+th { position: sticky; top: 0; background: var(--panel); font-weight: 600; z-index: 1; }
+th.num { text-align: right; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.null { color: var(--sub); font-style: italic; }
+tr:hover td { background: var(--soft); }
+.confirm { padding: 12px; display: grid; gap: 10px; }
+.confirm .q { font-weight: 600; }
+.confirm .row { display: flex; gap: 8px; }
+.feeditem { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); margin-bottom: 8px; background: var(--panel); font-size: 13px; }
+.feeditem .top { display: flex; justify-content: space-between; gap: 8px; }
+.feeditem .t { font-weight: 600; }
+.feeditem .when { color: var(--sub); font-size: 11px; }
+.feeditem .nums { color: var(--sub); font-size: 12px; }
+.feeditem.own { border-style: dashed; }
+.empty { color: var(--sub); font-size: 13px; padding: 4px 8px; }
+@media (max-width: 960px) {
+  main { grid-template-columns: 1fr; }
+  aside { border: 0; border-bottom: 1px solid var(--line); max-height: 30vh; }
+  #feed { border: 0; border-top: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+
+<div id="login">
+  <form id="loginform" autocomplete="on">
+    <h1>hakodb 管理画面</h1>
+    <p>hakodb のユーザー名とパスワードでログインします。</p>
+    <input id="user" name="username" placeholder="ユーザー名" autocomplete="username" required>
+    <input id="pw" name="password" type="password" placeholder="パスワード" autocomplete="current-password">
+    <div class="err" id="loginerr"></div>
+    <button class="primary" type="submit">ログイン</button>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <span class="logo">hakodb</span>
+    <span class="db" id="dbname"></span>
+    <span class="badge txn hidden" id="txn">トランザクション中</span>
+    <span class="spacer"></span>
+    <span class="badge" id="me"></span>
+    <button id="logout">ログアウト</button>
+  </header>
+  <main>
+    <aside>
+      <h2>表</h2>
+      <div class="tables" id="tables"></div>
+    </aside>
+    <section class="center">
+      <div class="editor">
+        <textarea id="text" spellcheck="false" placeholder="SQL か日本語で書いて、Ctrl＋Enter（⌘＋Enter）で実行&#10;例：値段が100円以下の商品を先頭10件 ／ SELECT * FROM 商品;"></textarea>
+        <div class="row">
+          <button class="primary" id="run">実行</button>
+          <span class="hint">日本語で始めると、普段の言葉として読みます</span>
+        </div>
+        <div class="chips" id="history"></div>
+      </div>
+      <div id="results"></div>
+    </section>
+    <aside id="feed">
+      <h2>変更の通知</h2>
+      <div id="feeditems"><div class="empty">ほかの接続が表を変えると、ここに出ます</div></div>
+    </aside>
+  </main>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+
+async function api(path, body) {
+  const opt = { method: body ? "POST" : "GET", headers: { "X-Hakodb": "1" }, credentials: "same-origin" };
+  if (body) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({ error: "応答を読めません" }));
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error(j.error || "ログインしてください"); }
+  return j;
+}
+
+// ---------- ログイン ----------
+function showLogin() { $("app").classList.add("hidden"); $("login").classList.remove("hidden"); }
+async function showApp(user, db) {
+  $("login").classList.add("hidden"); $("app").classList.remove("hidden");
+  $("me").textContent = user; $("dbname").textContent = db ? "／ " + db : "";
+  await loadTables(); watchChanges(); $("text").focus();
+}
+$("loginform").addEventListener("submit", async (e) => {
+  e.preventDefault(); $("loginerr").textContent = "";
+  const j = await api("/api/login", { user: $("user").value, password: $("pw").value });
+  if (j.error) { $("loginerr").textContent = j.error; return; }
+  $("pw").value = ""; showApp(j.user, j.database);
+});
+$("logout").addEventListener("click", async () => { await api("/api/logout", {}); watching = false; showLogin(); });
+
+// ---------- 表の一覧 ----------
+async function loadTables() {
+  const j = await api("/api/run", { text: "SHOW FULL TABLES" });
+  const box = $("tables"); box.replaceChildren();
+  const r = j.results && j.results[0];
+  if (!r || !r.rows || r.rows.length === 0) { box.append(el("div", "empty", "表はまだありません")); return; }
+  for (const row of r.rows) {
+    const b = el("button"); b.append(row[0]);
+    if (row[1] === "VIEW") b.append(el("span", "kind", "ビュー"));
+    b.addEventListener("click", () => { $("text").value = "SELECT * FROM `" + String(row[0]).replace(/`/g, "``") + "` LIMIT 100;"; run(); });
+    box.append(b);
+  }
+}
+
+// ---------- 実行 ----------
+const HKEY = "hakodb_history";
+function history() { try { return JSON.parse(localStorage.getItem(HKEY) || "[]"); } catch { return []; } }
+function remember(t) {
+  try { const h = [t, ...history().filter((x) => x !== t)].slice(0, 8); localStorage.setItem(HKEY, JSON.stringify(h)); } catch {}
+  drawHistory();
+}
+function drawHistory() {
+  const box = $("history"); box.replaceChildren();
+  for (const t of history()) {
+    const b = el("button", null, t.length > 40 ? t.slice(0, 40) + "…" : t); b.title = t;
+    b.addEventListener("click", () => { $("text").value = t; $("text").focus(); });
+    box.append(b);
+  }
+}
+
+async function run(text) {
+  const t = (text ?? $("text").value).trim();
+  if (!t) return;
+  if (text === undefined) remember(t);
+  $("run").disabled = true;
+  try {
+    const j = await api("/api/run", { text: t });
+    draw(j);
+    if (/^\s*(create|drop|alter|rename|truncate)\b/i.test(t)) loadTables();
+  } catch (e) {
+    draw({ results: [{ error: String(e.message || e) }], warnings: [] });
+  } finally { $("run").disabled = false; }
+}
+$("run").addEventListener("click", () => run());
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } });
+
+function draw(j) {
+  const box = $("results"); box.replaceChildren();
+  $("txn").classList.toggle("hidden", !j.in_transaction);
+  const notes = (j.warnings || []).filter((w) => /^(解釈|実行)：/.test(w));
+  for (const r of j.results || []) box.append(drawOne(r, notes));
+}
+
+function drawOne(r, notes) {
+  const card = el("div", "result");
+  const meta = el("div", "meta");
+  const sql = r.sql || (notes[0] || "").replace(/^(解釈|実行)：/, "");
+  if (sql) { meta.append(el("span", null, "解釈")); meta.append(el("span", "sql", sql)); }
+  if (r.error) { card.append(el("div", "msg bad", r.error)); return card; }
+  // 普段の言葉の書き換え：確認
+  if (r.columns && r.columns[0] === "確認" && r.rows && r.rows.length === 1) {
+    const c = el("div", "confirm");
+    c.append(el("div", "q", String(r.rows[0][0]).replace(/。.*$/, "。")));
+    c.append(el("div", "sql", r.rows[0][1]));
+    const row = el("div", "row");
+    const yes = el("button", "primary", "はい、実行する"); yes.addEventListener("click", () => run("はい"));
+    const no = el("button", null, "やめる"); no.addEventListener("click", () => run("いいえ"));
+    row.append(yes, no); c.append(row); card.append(c); return card;
+  }
+  if (r.columns) {
+    meta.append(el("span", null, r.total + " 行" + (r.total > r.rows.length ? "（先頭 " + r.rows.length + " 行を表示）" : "")));
+    card.append(meta);
+    const wrap = el("div", "tablewrap"); const tb = el("table");
+    // 数の列（全部の行が数か NULL）は右寄せ
+    const isNum = r.columns.map((_, i) => r.rows.length > 0 && r.rows.every((row) => row[i] === null || typeof row[i] === "number"));
+    const hr = el("tr"); r.columns.forEach((c, i) => hr.append(el("th", isNum[i] ? "num" : null, c)));
+    const thead = el("thead"); thead.append(hr); tb.append(thead);
+    const body = el("tbody");
+    for (const row of r.rows) {
+      const tr = el("tr");
+      for (const v of row) {
+        if (v === null) tr.append(el("td", "null", "NULL"));
+        else tr.append(el("td", typeof v === "number" ? "num" : null, String(v)));
+      }
+      body.append(tr);
+    }
+    tb.append(body); wrap.append(tb); card.append(wrap);
+    if (r.rows.length === 0) card.append(el("div", "msg", "結果は 0 行です"));
+    return card;
+  }
+  if (sql) card.append(meta);
+  if (r.affected !== undefined) card.append(el("div", "msg ok", r.affected + " 行に反映しました"));
+  else card.append(el("div", "msg ok", r.message || "OK"));
+  return card;
+}
+
+// ---------- 変更の通知（来るまで待つ要求をくり返す） ----------
+let watching = false;
+async function watchChanges() {
+  if (watching) return; watching = true;
+  while (watching) {
+    try {
+      const j = await api("/api/changes?wait=25");
+      if (j.rows && j.rows.length) addFeed(j.rows);
+    } catch (e) { await new Promise((r) => setTimeout(r, 3000)); }
+  }
+}
+function addFeed(rows) {
+  const box = $("feeditems");
+  const empty = box.querySelector(".empty"); if (empty) empty.remove();
+  let schema = false;
+  for (const r of rows) {
+    // seq, committed_at, table_name, kind, inserted, updated, deleted, keys, own
+    const it = el("div", "feeditem" + (r[8] ? " own" : ""));
+    const top = el("div", "top");
+    top.append(el("span", "t", r[2] === "*" ? "（ユーザー・権限など）" : r[2]));
+    top.append(el("span", "when", String(r[1]).slice(11, 19)));
+    it.append(top);
+    const kind = r[3] === "data" ? "追加 " + r[4] + "・変更 " + r[5] + "・削除 " + r[6] : ({ create: "表を作成", alter: "表の形を変更", drop: "表を削除", truncate: "中身を全部削除", rename: "名前を変更", optimize: "詰め直し" }[r[3]] || r[3]);
+    it.append(el("div", "nums", kind + (r[8] ? "（自分）" : "")));
+    if (r[3] !== "data") schema = true;
+    box.prepend(it);
+  }
+  while (box.children.length > 100) box.lastChild.remove();
+  if (schema) loadTables();
+}
+
+// ---------- 始め ----------
+drawHistory();
+api("/api/me").then((j) => { if (j.user) showApp(j.user, j.database || ""); }).catch(() => {});
+</script>
+</body>
+</html>

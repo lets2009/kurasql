@@ -23,6 +23,8 @@ fn serve(args: Vec<String>) {
     let mut path = String::from("hakodb.hdb");
     let mut port: u16 = 3306;
     let mut bind = String::from("127.0.0.1");
+    let mut http_port: Option<u16> = None;
+    let mut http_bind = "127.0.0.1".to_string();
     let mut cfg = hakodb::server::ServerConfig {
         password: std::env::var("HAKODB_PASSWORD").unwrap_or_default(),
         ..Default::default()
@@ -55,6 +57,14 @@ fn serve(args: Vec<String>) {
             "--tls-key" => tls_key = Some(need(it.next(), "--tls-key")),
             "--no-tls" => no_tls = true,
             "--require-tls" => cfg.require_tls = true,
+            "--http" => {
+                let p: u16 = need(it.next(), "--http").parse().unwrap_or_else(|_| {
+                    eprintln!("--http はポートの数で書いてください");
+                    std::process::exit(2);
+                });
+                http_port = Some(p);
+            }
+            "--http-bind" => http_bind = need(it.next(), "--http-bind"),
             _ => path = a,
         }
     }
@@ -101,6 +111,7 @@ fn serve(args: Vec<String>) {
             }
         }
     }
+    cfg.http = http_port.map(|p| (http_bind.clone(), p));
     let listener = match std::net::TcpListener::bind((bind.as_str(), port)) {
         Ok(l) => l,
         Err(e) => {

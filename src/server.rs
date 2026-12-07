@@ -27,6 +27,8 @@ pub struct ServerConfig {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// 暗号化していない接続を断る
     pub require_tls: bool,
+    /// 管理画面（ブラウザ）の待ち受け（アドレス, ポート）。127.0.0.1 以外は HTTPS
+    pub http: Option<(String, u16)>,
 }
 
 impl Default for ServerConfig {
@@ -38,6 +40,7 @@ impl Default for ServerConfig {
             lock_wait: Duration::from_secs(50),
             tls: None,
             require_tls: false,
+            http: None,
         }
     }
 }
@@ -175,18 +178,18 @@ const SHA2_PLUGIN: &str = "caching_sha2_password";
 const NATIVE_PLUGIN: &str = "mysql_native_password";
 
 /// すべての接続で 1 つのデータベースを共有する
-struct Shared {
-    db: Mutex<Database>,
+pub(crate) struct Shared {
+    pub(crate) db: Mutex<Database>,
     /// 読み取り専用の窓口（トランザクションの外の SELECT は、これで同時に読む）
-    reader: ReaderHandle,
+    pub(crate) reader: ReaderHandle,
     /// 確定の反映と読み取りが重ならないようにする
-    io_lock: Arc<RwLock<()>>,
+    pub(crate) io_lock: Arc<RwLock<()>>,
     /// ロック待ち：待っているトランザクション → 待たれているトランザクション（デッドロックを見つける）
-    waits: Mutex<HashMap<i64, i64>>,
+    pub(crate) waits: Mutex<HashMap<i64, i64>>,
     /// トランザクションが終わったかもしれない合図
-    released: Condvar,
-    cfg: ServerConfig,
-    next_id: AtomicU32,
+    pub(crate) released: Condvar,
+    pub(crate) cfg: ServerConfig,
+    pub(crate) next_id: AtomicU32,
 }
 
 /// 待ち受けを始める（戻らない）
@@ -203,6 +206,20 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         cfg,
         next_id: AtomicU32::new(1),
     });
+    // 管理画面
+    if let Some((bind, port)) = shared.cfg.http.clone() {
+        let local = matches!(bind.as_str(), "127.0.0.1" | "localhost" | "::1");
+        let tls = if local { None } else { shared.cfg.tls.clone() };
+        if !local && tls.is_none() {
+            return Err(io::Error::other("管理画面をほかのマシンから開くには TLS が要ります（--no-tls を外してください）"));
+        }
+        let l = TcpListener::bind((bind.as_str(), port))?;
+        let sh = shared.clone();
+        if !shared.cfg.quiet {
+            eprintln!("管理画面：{}://{bind}:{port}/", if tls.is_some() { "https" } else { "http" });
+        }
+        std::thread::spawn(move || crate::http::run(l, sh, tls));
+    }
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -234,6 +251,11 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         });
     }
     Ok(())
+}
+
+/// 推測できない文字列（管理画面のクッキーなど）
+pub(crate) fn random_hex(n: usize) -> String {
+    random_bytes(n).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {

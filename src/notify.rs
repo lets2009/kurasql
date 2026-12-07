@@ -137,6 +137,11 @@ impl Database {
         Ok(Output::Message("通知の登録を外しました".into()))
     }
 
+    /// 今の通知の番号（これより後の変更を知らせる）
+    pub fn changes_seq(&self) -> u64 {
+        self.changes.seq
+    }
+
     /// まだ見ていない変更があるか（WAIT FOR CHANGES 用）
     pub fn has_changes(&self) -> bool {
         if self.changes.seq <= self.session.seen || self.session.listen.is_empty() {

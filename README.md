@@ -38,6 +38,19 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
   - 確定の反映（ファイルへの書き込み）の間だけ、読み取りは少し待つ。半端な状態は見えない
 - エラー番号は MySQL と同じ（1062 重複・1146 表が無い・1452 外部キー など）なので、アプリのエラー処理がそのまま効く
 
+### 管理画面（ブラウザ）
+
+```sh
+HAKODB_PASSWORD=himitsu ./target/release/hakodb serve app.hdb --port 3306 --http 8080
+# → http://127.0.0.1:8080/ をブラウザで開き、hakodb のユーザーでログイン
+```
+
+- 左に表の一覧（押すと中身）、真ん中に SQL か日本語（普段の言葉）を打つ欄と結果、右に変更の通知（ほかの接続の変更がその場で流れる）
+- 普段の言葉の書き換えは「はい、実行する」「やめる」のボタンで答える。打った文は 8 件までボタンで呼び戻せる
+- ログインは MySQL の口と同じユーザー・パスワード・権限。30 分使わないと、途中のトランザクションを取り消して閉じる
+- 既定は `127.0.0.1` だけ。ほかのマシンから開くとき（`--http-bind 0.0.0.0`）は、MySQL の口と同じ証明書で HTTPS になる
+- 外部のライブラリは使わない（HTTP も Rust の標準だけ）。クッキーは `HttpOnly`・`SameSite=Strict`、書き換えの要求は専用のヘッダーが無いと断る
+
 ### 普段の言葉で問い合わせる（hakodb 独自）
 
 日本語で始まる文は、SQL ではなく普段の言葉のお願いとして読む。
@@ -196,6 +209,9 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | `src/ddl.rs` / `src/viewdml.rs` | 表の定義の変更 / ビューへの書き込み |
 | `src/fulltext.rs` / `src/jsontable.rs` / `src/loaddata.rs` | FULLTEXT / JSON_TABLE / LOAD DATA |
 | `src/privs.rs` | ユーザーと権限 |
+| `src/nl.rs` | 普段の言葉（日本語のお願い）を SQL に直す |
+| `src/notify.rs` | 変更の通知 |
+| `src/http.rs` / `src/admin.html` | 管理画面（ブラウザ） |
 | `src/time.rs` | 履歴の時刻（現地時間との変換） |
 | `src/format.rs` | 結果を表の形で表示する |
 

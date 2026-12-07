@@ -29,6 +29,7 @@ pub(crate) mod sha;
 pub mod time;
 pub mod value;
 mod viewdml;
+mod http;
 pub mod nl;
 mod notify;
 pub mod txn;

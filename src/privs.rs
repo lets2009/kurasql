@@ -280,6 +280,15 @@ impl Database {
         c.first().map(|u| (*u).clone())
     }
 
+    /// パスワードそのものでの照合（管理画面）
+    pub fn check_password(u: &UserMeta, pw: &str) -> bool {
+        if u.empty {
+            return pw.is_empty();
+        }
+        let h = sha256(&sha256(pw.as_bytes()));
+        h.iter().map(|b| format!("{b:02x}")).collect::<String>() == u.sha2.to_ascii_lowercase()
+    }
+
     /// ログインの照合（caching_sha2_password・mysql_native_password）
     pub fn verify_login(u: &UserMeta, plugin: &str, scramble: &[u8], auth: &[u8]) -> bool {
         if u.empty {

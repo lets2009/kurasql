@@ -634,3 +634,41 @@ fn natural_language_queries_over_the_wire() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn admin_web_ui() {
+    // 空いているポートを探して、管理画面を開く
+    let http = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (_port, dir) = start_with(ServerConfig { user: "root".into(), password: "pw".into(), quiet: true, http: Some(("127.0.0.1".into(), http)), ..Default::default() });
+    std::thread::sleep(Duration::from_millis(200));
+    let req = |method: &str, path: &str, body: &str, cookie: &str, mark: bool| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", http)).unwrap();
+        let mut r = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n", body.len());
+        if mark {
+            r.push_str("X-Hakodb: 1\r\n");
+        }
+        if !cookie.is_empty() {
+            r.push_str(&format!("Cookie: {cookie}\r\n"));
+        }
+        r.push_str("\r\n");
+        r.push_str(body);
+        s.write_all(r.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(req("GET", "/", "", "", false).contains("hakodb 管理画面"));
+    assert!(req("GET", "/api/me", "", "", false).contains("\"login\": false"));
+    assert!(req("POST", "/api/login", r#"{"user":"root","password":"x"}"#, "", true).starts_with("HTTP/1.1 401"));
+    let login = req("POST", "/api/login", r#"{"user":"root","password":"pw"}"#, "", true);
+    let cookie = login.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string();
+    // 印のヘッダーが無い書き換えの要求は断る
+    assert!(req("POST", "/api/run", r#"{"text":"SELECT 1"}"#, &cookie, false).contains("画面からの要求ではありません"));
+    let r = req("POST", "/api/run", r#"{"text":"CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10)"}"#, &cookie, true);
+    assert!(r.contains("\"affected\": 1"), "{r}");
+    let r = req("POST", "/api/run", r#"{"text":"SELECT v FROM t"}"#, &cookie, true);
+    assert!(r.contains("\"rows\": [[10]]"), "{r}");
+    let r = req("GET", "/api/changes?wait=0", "", &cookie, false);
+    assert!(r.contains("\"rows\""), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
