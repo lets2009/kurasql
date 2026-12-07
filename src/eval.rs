@@ -153,6 +153,8 @@ thread_local! {
     pub static ROW_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
     /// @変数（文の間は Database の session に戻す）
     pub static USER_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
+    /// 文の実行中に出た警告（IGNORE で飛ばした行など）
+    pub static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// @@システム変数
     pub static SYS_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
 }
@@ -192,6 +194,24 @@ fn truth(v: &Value) -> Result<Option<bool>> {
         },
         Value::Blob(_) => return exec_err("BLOB は真偽値として使えません"),
     })
+}
+
+/// 警告を 1 つ足す（SHOW WARNINGS で見える）
+pub fn push_warning(msg: String) {
+    WARNINGS.with(|w| w.borrow_mut().push(msg));
+}
+
+/// x 比較 ANY/ALL (...) の判定（NULL を含む 3 値。空なら ANY は偽・ALL は真）
+pub fn quantified(v: &Value, op: BinaryOp, all: bool, list: &[Value]) -> Result<Value> {
+    let mut saw_null = false;
+    for x in list {
+        match truth(&binary(op, v.clone(), x.clone())?)? {
+            Some(t) if t != all => return Ok(Value::Bool(t)),
+            None => saw_null = true,
+            _ => {}
+        }
+    }
+    Ok(if saw_null { Value::Null } else { Value::Bool(all) })
 }
 
 /// x IN (...) の判定（NULL を含む 3 値）
@@ -415,10 +435,14 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
             expr,
             query,
             negated,
+            quant,
         } => {
             let v = eval(expr, ctx)?;
             let list = first_column(run_sub(query, ctx)?)?;
-            in_list(&v, &list, *negated)
+            match quant {
+                None => in_list(&v, &list, *negated),
+                Some((op, all)) => quantified(&v, *op, *all, &list),
+            }
         }
     }
 }
@@ -1228,6 +1252,18 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "CAST" => {
             let ty = vals[1].to_string();
             cast(vals[0].clone(), &ty)
+        }
+        "__QUANT" => {
+            // 外側を参照しない ANY/ALL を先に実行したもの：[x, 演算子, ALL か, 値...]
+            let op = match vals[1].to_string().as_str() {
+                "=" => BinaryOp::Eq,
+                "<>" | "!=" => BinaryOp::Ne,
+                "<" => BinaryOp::Lt,
+                "<=" => BinaryOp::Le,
+                ">" => BinaryOp::Gt,
+                _ => BinaryOp::Ge,
+            };
+            quantified(&vals[0], op, matches!(vals[2], Value::Bool(true)), &vals[3..])
         }
         "IS_TRUTH" => {
             let t = truth(&vals[0])?;

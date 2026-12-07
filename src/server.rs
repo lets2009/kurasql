@@ -324,7 +324,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// hakodb のエラーを MySQL のエラー番号と SQLSTATE に
-fn error_code(e: &DbError) -> (u16, &'static str) {
+pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
     let m = e.to_string();
     let has = |a: &str| m.contains(a);
     match e {
@@ -610,7 +610,7 @@ impl Conn {
         put_lenenc_int(&mut b, insert_id);
         let st = self.status() | if more { STATUS_MORE_RESULTS } else { 0 };
         b.extend_from_slice(&st.to_le_bytes());
-        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&(self.session.warnings.len().min(65535) as u16).to_le_bytes());
         self.write_packet(&b)
     }
 

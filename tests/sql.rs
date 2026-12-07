@@ -346,3 +346,127 @@ fn decorrelated_matches_row_by_row() {
         assert!(plan.contains("準結合"), "{plan}");
     }
 }
+
+#[test]
+fn any_all_comparisons() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+         INSERT INTO t VALUES (1,10),(2,20),(3,30),(4,NULL);
+         CREATE TABLE s (x INT);
+         INSERT INTO s VALUES (15),(25);",
+    )
+    .unwrap();
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT id FROM t WHERE v > ANY (SELECT x FROM s) ORDER BY id"
+        ),
+        ["2", "3"]
+    );
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT id FROM t WHERE v > ALL (SELECT x FROM s) ORDER BY id"
+        ),
+        ["3"]
+    );
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT id FROM t WHERE v < SOME (SELECT x FROM s) ORDER BY id"
+        ),
+        ["1", "2"]
+    );
+    // 空なら ANY は偽・ALL は真（x が NULL でも）
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT v > ALL (SELECT x FROM s WHERE x > 100), v = ANY (SELECT x FROM s WHERE x > 100) FROM t WHERE id = 4"
+        ),
+        vec![vec![Value::Bool(true), Value::Bool(false)]]
+    );
+    // NULL を含むと、決まらないときは NULL
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT v > ALL (SELECT v FROM t) FROM t ORDER BY id"
+        ),
+        ["FALSE", "FALSE", "FALSE", "NULL"]
+    );
+    assert_eq!(
+        one(&mut db, "SELECT 5 <> ALL (SELECT x FROM s)"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        one(&mut db, "SELECT 15 = ANY (SELECT x FROM s)"),
+        Value::Bool(true)
+    );
+    // 外側を参照する形
+    assert_eq!(
+        col(
+            &mut db,
+            "SELECT id FROM t WHERE v >= ALL (SELECT t2.v FROM t t2 WHERE t2.v IS NOT NULL AND t2.id <= t.id) ORDER BY id"
+        ),
+        ["1", "2", "3"]
+    );
+    assert!(err(&mut db, "SELECT 1 = ANY (1, 2)").contains("サブクエリ"));
+}
+
+#[test]
+fn update_delete_ignore_and_warnings() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+         INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,4);
+         CREATE TABLE p (id INT PRIMARY KEY);
+         CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p(id));
+         INSERT INTO p VALUES (1),(2),(3);
+         INSERT INTO c VALUES (2);",
+    )
+    .unwrap();
+    // 重複になる行は飛ばす（前から順に。MySQL と同じ結果）
+    assert!(matches!(
+        db.execute("UPDATE IGNORE t SET id = id + 1").unwrap().pop(),
+        Some(Output::Affected(1))
+    ));
+    let w = rows(&mut db, "SHOW WARNINGS");
+    assert_eq!(w.len(), 3);
+    assert_eq!(w[0][1], int(1062));
+    assert_eq!(
+        col(&mut db, "SELECT id FROM t ORDER BY id"),
+        ["1", "2", "3", "5"]
+    );
+    // 次の文で警告は消える
+    col(&mut db, "SELECT 1");
+    assert!(rows(&mut db, "SHOW WARNINGS").is_empty());
+    // 参照されている親は消さずに残す
+    assert!(matches!(
+        db.execute("DELETE IGNORE FROM p").unwrap().pop(),
+        Some(Output::Affected(2))
+    ));
+    assert_eq!(rows(&mut db, "SHOW WARNINGS")[0][1], int(1451));
+    assert_eq!(col(&mut db, "SELECT id FROM p"), ["2"]);
+    // IGNORE なしは全部取り消し
+    assert!(err(&mut db, "UPDATE t SET id = 1").contains("既に"));
+    assert_eq!(
+        col(&mut db, "SELECT id FROM t ORDER BY id"),
+        ["1", "2", "3", "5"]
+    );
+    // トランザクションの中でも、取り消せば元どおり
+    db.execute("BEGIN; UPDATE IGNORE t SET id = id + 10; ROLLBACK")
+        .unwrap();
+    assert_eq!(
+        col(&mut db, "SELECT id FROM t ORDER BY id"),
+        ["1", "2", "3", "5"]
+    );
+    // 確定した後も整合している（インデックスで引ける）
+    db.execute("UPDATE IGNORE t SET v = v * 10 WHERE id > 1")
+        .unwrap();
+    assert_eq!(one(&mut db, "SELECT v FROM t WHERE id = 5"), int(40));
+    db.execute("INSERT IGNORE INTO t VALUES (1, 0), (9, 9)")
+        .unwrap();
+    assert_eq!(rows(&mut db, "SHOW WARNINGS")[0][1], int(1062));
+}

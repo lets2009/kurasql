@@ -48,7 +48,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 制約 | 複数列の `PRIMARY KEY`・`UNIQUE`・`KEY`/`INDEX`、`FOREIGN KEY ... REFERENCES ... ON DELETE/UPDATE CASCADE・SET NULL・RESTRICT・NO ACTION`（自分の表への参照・連鎖も可）、`CHECK`、`CONSTRAINT 名前` |
 | ALTER TABLE | `ADD/DROP/MODIFY/CHANGE [COLUMN]`（`FIRST`・`AFTER`）、`RENAME COLUMN`・`RENAME TO`、`ALTER COLUMN ... SET/DROP DEFAULT`、`ADD/DROP INDEX・UNIQUE・PRIMARY KEY・FOREIGN KEY・CHECK・CONSTRAINT`、`AUTO_INCREMENT=`、カンマでまとめて書ける。過去の版（履歴）もそろえて作り直す |
 | インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN` |
-| 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可） |
+| 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可）、`INSERT`・`UPDATE`・`DELETE` の `IGNORE`（失敗した行は飛ばして `SHOW WARNINGS` に残す） |
 | SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合 |
 | 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
@@ -59,7 +59,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | WITH | `WITH`、`WITH RECURSIVE` |
 | 型 | 整数 `TINYINT SMALLINT MEDIUMINT INT BIGINT`（`UNSIGNED`・MySQL と同じ範囲の検査）、`DECIMAL(p,s)`（正確な小数・38 桁まで）、`FLOAT DOUBLE`、`CHAR(n) VARCHAR(n)`（長さの検査）`TEXT`、`ENUM`、`BOOL`、`DATE DATETIME(fsp) TIMESTAMP TIME`、`BINARY VARBINARY BLOB`、`JSON` |
 | 値の書き方 | `1.5`（DECIMAL）、`1e3`（DOUBLE）、`X'CAFE'`・`0xCAFE`、`DATE '2026-12-07'`・`TIMESTAMP '...'`、`INTERVAL 1 DAY` |
-| 式 | `AND OR XOR NOT`、比較、`<=>`、`IS [NOT] NULL/TRUE/FALSE/UNKNOWN`、`[NOT] LIKE ... [ESCAPE]`、`[NOT] REGEXP`・`RLIKE`、`[NOT] IN`、`[NOT] BETWEEN`、`CASE`、`+ - * / DIV % MOD`、`& \| ^ << >> ~`、`\|\|`（つなぐ）、`->`・`->>`（JSON）、`BINARY x`、数字の文字列と数の比較（`id = '5'`） |
+| 式 | `AND OR XOR NOT`、比較、`<=>`、`IS [NOT] NULL/TRUE/FALSE/UNKNOWN`、`[NOT] LIKE ... [ESCAPE]`、`[NOT] REGEXP`・`RLIKE`、`[NOT] IN`、`比較 ANY`・`SOME`・`ALL (SELECT ...)`、`[NOT] BETWEEN`、`CASE`、`+ - * / DIV % MOD`、`& \| ^ << >> ~`、`\|\|`（つなぐ）、`->`・`->>`（JSON）、`BINARY x`、数字の文字列と数の比較（`id = '5'`） |
 | 関数（文字） | `CONCAT CONCAT_WS SUBSTRING SUBSTRING_INDEX LEFT RIGHT LPAD RPAD TRIM LTRIM RTRIM REPLACE INSERT INSTR LOCATE POSITION REPEAT REVERSE SPACE UPPER LOWER LENGTH CHAR_LENGTH OCTET_LENGTH ASCII ORD CHAR FIELD ELT FIND_IN_SET STRCMP FORMAT HEX UNHEX TO_BASE64 FROM_BASE64 QUOTE REGEXP_LIKE REGEXP_REPLACE REGEXP_SUBSTR REGEXP_INSTR` |
 | 関数（数） | `ABS SIGN ROUND TRUNCATE FLOOR CEIL MOD POW SQRT EXP LN LOG LOG10 LOG2 SIN COS TAN ASIN ACOS ATAN COT DEGREES RADIANS PI RAND GREATEST LEAST` |
 | 関数（日付） | `NOW CURDATE CURTIME CURRENT_DATE CURRENT_TIMESTAMP UTC_TIMESTAMP DATE TIME YEAR MONTH DAY HOUR MINUTE SECOND QUARTER WEEK WEEKDAY DAYOFWEEK DAYOFYEAR LAST_DAY DAYNAME MONTHNAME EXTRACT DATE_ADD DATE_SUB ADDDATE SUBDATE ADDTIME SUBTIME DATEDIFF TIMEDIFF TIMESTAMPDIFF TIMESTAMPADD DATE_FORMAT TIME_FORMAT STR_TO_DATE UNIX_TIMESTAMP FROM_UNIXTIME MAKEDATE MAKETIME SEC_TO_TIME TIME_TO_SEC TO_DAYS FROM_DAYS` |
@@ -77,9 +77,9 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 分類 | 内容 |
 |---|---|
-| 式 | `= ANY (SELECT ...)`・`ALL`、`JSON_TABLE`、`REGEXP` の後方参照、`INTERVAL '1 2' DAY_HOUR` のような複合単位、`SET` 型の選択肢の検査、`MD5`・`SHA2` |
+| 式 | `JSON_TABLE`、`REGEXP` の後方参照、`INTERVAL '1 2' DAY_HOUR` のような複合単位、`SET` 型の選択肢の検査、`MD5`・`SHA2` |
 | 表の定義 | 生成列（`GENERATED ALWAYS AS`）、`FULLTEXT` インデックス、`RENAME INDEX`、`ADD (列, 列)` の書き方、列ごとの `COLLATE`（今は受け付けて無視） |
-| 追加・更新 | `UPDATE IGNORE`・`DELETE IGNORE` |
+| 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
 | 窓関数 | `RANGE` の `n PRECEDING`（`ROWS` なら使える）、`IGNORE NULLS` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
 | その他 | 書き込めるビュー（ビューへの `INSERT`・`UPDATE`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
@@ -145,6 +145,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - 履歴の分だけファイルが大きくなる（`PURGE HISTORY` で減らす）。空いたページの一部はすぐには使い回さない
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
+- `UPDATE IGNORE` で `NOT NULL` の列に NULL を入れようとした行は飛ばす（MySQL は 0 や空文字にして入れる）
 - 書き込みは 1 本ずつ順番に動く（行ごとのロックは無く、トランザクション中はその接続が終わるまでほかの書き込みは待つ）
 - 管理者（起動時の `--user`）は表の中には持たず、いつでも全部の権限を持つ。権限の変更はすぐに効く（`FLUSH PRIVILEGES` は受け付けるだけ）
 - 権限はデータベース全体（`db.*`）・表（`db.表`）・全体（`*.*`）の 3 段。列ごとの権限は無い
@@ -153,7 +154,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 上の「まだ」の表を順に（`ANY`・`ALL`、`UPDATE IGNORE`、書き込めるビュー、生成列など） |
+| 次 | 上の「まだ」の表を順に（生成列、`RENAME INDEX`、書き込めるビュー、`LOAD DATA` など） |
 | その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）

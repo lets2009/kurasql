@@ -68,6 +68,8 @@ pub struct Session {
     pub user: Option<(String, String)>,
     /// CURRENT_USER() に出す名前
     pub login: String,
+    /// 直前の文の警告（SHOW WARNINGS）
+    pub warnings: Vec<String>,
 }
 
 impl Default for Session {
@@ -81,6 +83,7 @@ impl Default for Session {
             row_count: -1,
             user: None,
             login: "root@localhost".into(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -230,7 +233,22 @@ impl Database {
         let vars = std::mem::take(&mut self.session.user_vars);
         eval::USER_VARS.with(|v| *v.borrow_mut() = vars);
         eval::SYS_VARS.with(|v| *v.borrow_mut() = self.system_variables());
+        if matches!(stmt, Statement::ShowWarnings) {
+            self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+            let rows = self
+                .session
+                .warnings
+                .iter()
+                .map(|m| {
+                    let code = server::error_code(&DbError::Exec(m.clone())).0;
+                    vec![Value::Text("Warning".into()), Value::Int(code as i64), Value::Text(m.clone())]
+                })
+                .collect();
+            return Ok(Output::Rows { columns: vec!["Level".into(), "Code".into(), "Message".into()], rows });
+        }
+        eval::WARNINGS.with(|w| w.borrow_mut().clear());
         let res = self.execute_inner(stmt);
+        self.session.warnings = eval::WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()));
         self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         self.session.row_count = match &res {
             Ok(Output::Affected(n)) => *n as i64,

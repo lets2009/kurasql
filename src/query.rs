@@ -1072,14 +1072,27 @@ impl Database {
                 expr,
                 query,
                 negated,
+                quant,
             } => {
                 let mut ex = *expr;
                 self.resolve_subqueries(&mut ex, scope)?;
                 let list = first_column(self.sub_rows(*query)?)?;
-                Expr::InList {
-                    expr: Box::new(ex),
-                    list: list.into_iter().map(Expr::Literal).collect(),
-                    negated,
+                match quant {
+                    None => Expr::InList {
+                        expr: Box::new(ex),
+                        list: list.into_iter().map(Expr::Literal).collect(),
+                        negated,
+                    },
+                    Some((op, all)) => {
+                        let mut args = vec![ex, Expr::Literal(Value::Text(op.to_string())), Expr::Literal(Value::Bool(all))];
+                        args.extend(list.into_iter().map(Expr::Literal));
+                        Expr::Function {
+                            name: "__QUANT".into(),
+                            args,
+                            star: false,
+                            distinct: false,
+                        }
+                    }
                 }
             }
             _ => unreachable!(),

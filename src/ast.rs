@@ -17,12 +17,15 @@ pub enum Statement {
         where_: Option<Expr>,
         order_by: Vec<(Expr, bool)>,
         limit: Option<u64>,
+        /// UPDATE IGNORE：失敗した行は飛ばす
+        ignore: bool,
     },
     Delete {
         table: String,
         where_: Option<Expr>,
         order_by: Vec<(Expr, bool)>,
         limit: Option<u64>,
+        ignore: bool,
     },
     /// SET @x = 1, autocommit = 0, NAMES utf8mb4 ...
     Set(Vec<(SetTarget, Expr)>),
@@ -31,6 +34,8 @@ pub enum Statement {
     ReleaseSavepoint(String),
     Use(String),
     ShowDatabases,
+    /// 直前の文の警告
+    ShowWarnings,
     ShowVariables,
     /// SHOW ... LIKE 'x' / WHERE 式
     ShowFiltered(Box<Statement>, ShowFilter),
@@ -359,6 +364,7 @@ impl Statement {
             Statement::Select(s) => !s.locking,
             Statement::ShowTables(_)
             | Statement::ShowDatabases
+            | Statement::ShowWarnings
             | Statement::ShowVariables
             | Statement::ShowCreateTable(_)
             | Statement::ShowCreateView(_)
@@ -487,10 +493,12 @@ pub enum Expr {
     },
     /// (SELECT ...) … 値 1 つ
     Subquery(Box<Select>),
+    /// x IN (SELECT ...)、quant があれば x 比較 ANY/ALL (SELECT ...)（true なら ALL）
     InSubquery {
         expr: Box<Expr>,
         query: Box<Select>,
         negated: bool,
+        quant: Option<(BinaryOp, bool)>,
     },
     Exists(Box<Select>),
     /// @変数
@@ -820,8 +828,11 @@ impl fmt::Display for Expr {
                 }
             }
             Expr::Subquery(_) => f.write_str("(SELECT ...)"),
-            Expr::InSubquery { expr, negated, .. } => {
+            Expr::InSubquery { expr, negated, quant: None, .. } => {
                 write!(f, "{} {}IN (SELECT ...)", sub(expr), not(negated))
+            }
+            Expr::InSubquery { expr, quant: Some((op, all)), .. } => {
+                write!(f, "{} {op} {} (SELECT ...)", sub(expr), if *all { "ALL" } else { "ANY" })
             }
             Expr::Exists(_) => f.write_str("EXISTS (SELECT ...)"),
             Expr::UserVar(v) => write!(f, "@{v}"),

@@ -64,7 +64,7 @@ struct Header {
 }
 
 /// 1 つの文の取り消し用：変更前のページと、ヘッダーの値
-struct Undo {
+pub struct Undo {
     /// None = 文の中で新しく作ったページ
     pages: HashMap<PageId, Option<(Box<PageBuf>, bool)>>,
     header: Header,
@@ -355,6 +355,28 @@ impl Pager {
             }
             self.h = u.header;
             self.header_dirty = u.header_dirty;
+        }
+    }
+
+    /// 文の中で、さらに小さい単位（1 行分）の取り消しを始める。戻り値は外側の控え
+    pub fn begin_nested(&mut self) -> Option<Undo> {
+        let outer = self.undo.take();
+        self.begin_statement();
+        outer
+    }
+
+    /// 小さい単位を終える。ok でなければその分だけ取り消す。外側の控えに戻す
+    pub fn end_nested(&mut self, outer: Option<Undo>, ok: bool) {
+        if !ok {
+            self.undo_statement();
+        }
+        let inner = self.undo.take();
+        self.undo = outer;
+        if let (Some(o), Some(i)) = (self.undo.as_mut(), inner) {
+            // 外側が先に控えたページはそちらを残す（文の始めの状態）
+            for (id, pre) in i.pages {
+                o.pages.entry(id).or_insert(pre);
+            }
         }
     }
 

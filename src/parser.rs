@@ -414,9 +414,7 @@ impl Parser {
         if self.eat_kw("DELETE") {
             self.eat_kw("LOW_PRIORITY");
             self.eat_kw("QUICK");
-            if self.eat_kw("IGNORE") {
-                return syntax_err("DELETE IGNORE はまだ使えません");
-            }
+            let ignore = self.eat_kw("IGNORE");
             if !self.is_kw("FROM") {
                 // DELETE a, b FROM a JOIN b ...
                 let mut targets = Vec::new();
@@ -433,6 +431,9 @@ impl Parser {
                 self.expect_kw("FROM")?;
                 let from = self.parse_from_list()?;
                 let where_ = self.opt_where()?;
+                if ignore {
+                    return syntax_err("複数の表をまたぐ DELETE IGNORE はまだ使えません");
+                }
                 return Ok(Statement::DeleteMulti { targets, from, where_ });
             }
             self.expect_kw("FROM")?;
@@ -456,6 +457,9 @@ impl Parser {
                 self.expect_kw("USING")?;
                 let from = self.parse_from_list()?;
                 let where_ = self.opt_where()?;
+                if ignore {
+                    return syntax_err("複数の表をまたぐ DELETE IGNORE はまだ使えません");
+                }
                 return Ok(Statement::DeleteMulti { targets, from, where_ });
             }
             if self.is_kw("AS") || self.at_plain_name() {
@@ -464,11 +468,14 @@ impl Parser {
                 let from = vec![self.parse_from_source(JoinKind::Cross)?];
                 let target = from[0].alias.clone().unwrap_or_else(|| table.clone());
                 let where_ = self.opt_where()?;
+                if ignore {
+                    return syntax_err("別名を付けた DELETE IGNORE はまだ使えません");
+                }
                 return Ok(Statement::DeleteMulti { targets: vec![target], from, where_ });
             }
             let where_ = self.opt_where()?;
             let (order_by, limit) = self.order_limit()?;
-            return Ok(Statement::Delete { table, where_, order_by, limit });
+            return Ok(Statement::Delete { table, where_, order_by, limit, ignore });
         }
         if self.eat_kw("EXPLAIN") {
             return Ok(Statement::Explain(Box::new(self.statement()?)));
@@ -570,7 +577,10 @@ impl Parser {
             from_db(self)?;
             return Ok(Statement::ShowIndex(t));
         }
-        if self.eat_kw("WARNINGS") || self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
+        if self.eat_kw("WARNINGS") {
+            return Ok(Statement::ShowWarnings);
+        }
+        if self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
             || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS")
         {
             // 中身の無い結果を返すだけ
@@ -1661,9 +1671,7 @@ impl Parser {
 
     fn update(&mut self) -> Result<Statement> {
         self.eat_kw("LOW_PRIORITY");
-        if self.eat_kw("IGNORE") {
-            return syntax_err("UPDATE IGNORE はまだ使えません");
-        }
+        let ignore = self.eat_kw("IGNORE");
         let from = self.parse_from_list()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
@@ -1685,7 +1693,10 @@ impl Parser {
             let table = table.clone();
             let (order_by, limit) = self.order_limit()?;
             let assignments = assignments.into_iter().map(|(_, c, e)| (c, e)).collect();
-            return Ok(Statement::Update { table, assignments, where_, order_by, limit });
+            return Ok(Statement::Update { table, assignments, where_, order_by, limit, ignore });
+        }
+        if ignore {
+            return syntax_err("複数の表をまたぐ UPDATE IGNORE はまだ使えません");
         }
         if self.is_kw("ORDER") || self.is_kw("LIMIT") {
             return syntax_err("複数の表をまたぐ UPDATE には ORDER BY・LIMIT は使えません（MySQL と同じ）");
@@ -1757,9 +1768,26 @@ impl Parser {
             };
             if let Some(op) = op {
                 self.advance();
-                // x = ANY (SELECT ...) などはまだ
-                if self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL") {
-                    return syntax_err("ANY・SOME・ALL の比較はまだ使えません（IN や EXISTS で書けます）");
+                // x = ANY (SELECT ...)・x > ALL (SELECT ...)
+                if (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL")) && self.peek_at(1) == &Token::LParen {
+                    let all = self.is_kw("ALL");
+                    self.advance();
+                    self.expect(&Token::LParen)?;
+                    if !self.at_query() {
+                        return syntax_err("ANY・SOME・ALL の後ろはサブクエリ（SELECT ...）にしてください");
+                    }
+                    if op == BinaryOp::NullSafeEq {
+                        return syntax_err("<=> は ANY・ALL と組み合わせられません");
+                    }
+                    let q = self.select()?;
+                    self.expect(&Token::RParen)?;
+                    l = Expr::InSubquery {
+                        expr: Box::new(l),
+                        query: Box::new(q),
+                        negated: false,
+                        quant: Some((op, all)),
+                    };
+                    continue;
                 }
                 let r = self.bitor_expr()?;
                 l = Expr::binary(op, l, r);
@@ -1825,6 +1853,7 @@ impl Parser {
                         expr: Box::new(l),
                         query: Box::new(q),
                         negated,
+                        quant: None,
                     };
                     continue;
                 }

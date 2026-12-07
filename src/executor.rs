@@ -536,6 +536,8 @@ impl Database {
             Statement::Set(items) => self.set_vars(items),
             Statement::Use(db) => self.use_database(&db),
             Statement::ShowDatabases => Ok(self.show_databases()),
+            // execute_statement で答える
+            Statement::ShowWarnings => exec_err("SHOW WARNINGS はここでは使えません"),
             Statement::ShowVariables => Ok(self.show_variables()),
             Statement::ShowFiltered(inner, f) => {
                 let out = self.run(*inner)?;
@@ -545,8 +547,10 @@ impl Database {
                 let (columns, rows) = self.query(*s)?;
                 Ok(Output::Rows { columns, rows })
             }
-            Statement::Update { table, assignments, where_, order_by, limit } => self.update(&table, assignments, where_, order_by, limit),
-            Statement::Delete { table, where_, order_by, limit } => self.delete(&table, where_, order_by, limit),
+            Statement::Update { table, assignments, where_, order_by, limit, ignore } => {
+                self.update(&table, assignments, where_, order_by, limit, ignore)
+            }
+            Statement::Delete { table, where_, order_by, limit, ignore } => self.delete(&table, where_, order_by, limit, ignore),
             Statement::ShowTables(full) => {
                 let mut names: Vec<(String, &str)> = self.catalog.tables.iter().map(|t| (t.name.clone(), "BASE TABLE")).collect();
                 names.extend(self.catalog.views.iter().map(|v| (v.name.clone(), "VIEW")));
@@ -905,7 +909,11 @@ impl Database {
             let full = self.complete_row(ti, vals, &mut row_id)?;
             let conflicts = if plain { Vec::new() } else { self.find_conflicts(ti, &full)? };
             if conflicts.is_empty() {
-                if mode.ignore && mode.on_dup.is_none() && self.check_fk_child(ti, &full).is_err() {
+                if mode.ignore
+                    && mode.on_dup.is_none()
+                    && let Err(e) = self.check_fk_child(ti, &full)
+                {
+                    crate::eval::push_warning(e.to_string());
                     continue;
                 }
                 insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, &full)?;
@@ -945,7 +953,10 @@ impl Database {
                 }
                 affected += 1;
             }
-            // INSERT IGNORE でぶつかった行は入れない
+            else {
+                // INSERT IGNORE でぶつかった行は入れない
+                crate::eval::push_warning(format!("{} 行目：主キーか一意インデックスに同じ値が既にあります（入れませんでした）", ri + 1));
+            }
         }
         if let Some(id) = first_id {
             self.set_last_insert_id(id);
@@ -1278,6 +1289,7 @@ impl Database {
         where_: Option<Expr>,
         order_by: Vec<(Expr, bool)>,
         limit: Option<u64>,
+        ignore: bool,
     ) -> Result<Output> {
         let ti = self.table_index(table)?;
         let mut assigns = Vec::new();
@@ -1292,7 +1304,14 @@ impl Database {
         let mut changes = Vec::new();
         for (r, nr) in self.plan_changes(ti, where_, assigns, &order_by, limit)? {
             // 型をそろえてから、変わったかどうかを見る
-            let nr = check_row(&self.catalog.tables[ti], nr)?;
+            let nr = match check_row(&self.catalog.tables[ti], nr) {
+                Ok(nr) => nr,
+                Err(DbError::Exec(m)) if ignore => {
+                    crate::eval::push_warning(m);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if nr == r.vals {
                 continue;
             }
@@ -1303,22 +1322,68 @@ impl Database {
         }
         // ON UPDATE CURRENT_TIMESTAMP など
         self.apply_on_update(ti, &assigned, &mut changes)?;
-        let n = changes.len();
         let ts = self.write_ts();
-        self.apply_updates(ti, changes, ts, 0)?;
+        let n = if ignore {
+            // 1 行ずつ試して、失敗した行（重複・外部キー・CHECK など）は飛ばす
+            let mut n = 0;
+            for c in changes {
+                if self.try_row(|db| db.apply_updates(ti, vec![c], ts, 0))?.is_some() {
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            let n = changes.len();
+            self.apply_updates(ti, changes, ts, 0)?;
+            n
+        };
         self.catalog.save(&mut self.pager)?;
         Ok(Output::Affected(n))
     }
 
-    fn delete(&mut self, table: &str, where_: Option<Expr>, order_by: Vec<(Expr, bool)>, limit: Option<u64>) -> Result<Output> {
+    /// 1 行分の変更を試す。IGNORE で飛ばせる失敗なら、その行の変更だけを取り消して警告に残し None
+    fn try_row<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        let saved = self.catalog.clone();
+        let outer = self.pager.begin_nested();
+        match f(self) {
+            Ok(v) => {
+                self.pager.end_nested(outer, true);
+                Ok(Some(v))
+            }
+            Err(DbError::Exec(m)) => {
+                self.pager.end_nested(outer, false);
+                self.catalog = saved;
+                crate::eval::push_warning(m);
+                Ok(None)
+            }
+            Err(e) => {
+                self.pager.end_nested(outer, true);
+                Err(e)
+            }
+        }
+    }
+
+    fn delete(&mut self, table: &str, where_: Option<Expr>, order_by: Vec<(Expr, bool)>, limit: Option<u64>, ignore: bool) -> Result<Output> {
         let ti = self.table_index(table)?;
         let hits: Vec<VRow> = self.plan_changes(ti, where_, Vec::new(), &order_by, limit)?.into_iter().map(|(r, _)| r).collect();
         if hits.is_empty() {
             return Ok(Output::Affected(0));
         }
-        let n = hits.len();
         let ts = self.write_ts();
-        self.delete_rows(ti, hits, ts, 0)?;
+        let n = if ignore {
+            // 外部キーで消せない行（RESTRICT）は飛ばす
+            let mut n = 0;
+            for r in hits {
+                if self.try_row(|db| db.delete_rows(ti, vec![r], ts, 0))?.is_some() {
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            let n = hits.len();
+            self.delete_rows(ti, hits, ts, 0)?;
+            n
+        };
         self.catalog.save(&mut self.pager)?;
         Ok(Output::Affected(n))
     }
