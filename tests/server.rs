@@ -108,7 +108,7 @@ impl Client {
             m.extend_from_slice(&scramble);
             h1.iter().zip(sha256(&m)).map(|(a, b)| a ^ b).collect()
         };
-        let caps: u32 = 1 | 4 | 8 | 512 | 8192 | 32768 | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21);
+        let caps: u32 = 1 | 4 | 8 | 128 | 512 | 8192 | 32768 | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21);
         let mut b = caps.to_le_bytes().to_vec();
         b.extend_from_slice(&(16u32 << 20).to_le_bytes());
         b.push(255);
@@ -437,4 +437,32 @@ fn require_tls_rejects_plain_connections() {
     assert_eq!(Client::connect(port, "root", "", "app").err().unwrap().0, 3159);
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(d2);
+}
+
+#[test]
+fn load_data_local() {
+    let (port, _dir) = start("himitsu", Duration::from_secs(5));
+    let mut c = Client::connect(port, "root", "himitsu", "app").unwrap();
+    assert!(matches!(c.one("CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(20))"), Reply::Ok { .. }));
+    // サーバーがファイルを頼む（0xFB ＋ ファイル名）→ 中身を送り、空のパケットで終える
+    c.seq = 0;
+    let mut b = vec![0x03];
+    b.extend_from_slice("LOAD DATA LOCAL INFILE 'x.csv' INTO TABLE p FIELDS TERMINATED BY ','".as_bytes());
+    c.write(&b);
+    let req = c.read();
+    assert_eq!(req[0], 0xfb);
+    assert_eq!(&req[1..], b"x.csv");
+    c.write("1,あ\n2,".as_bytes());
+    c.write("い\n1,dup\n".as_bytes());
+    c.write(&[]);
+    match c.reply().0 {
+        Reply::Ok { affected, .. } => assert_eq!(affected, 2),
+        r => panic!("{r:?}"),
+    }
+    // 重複は飛ばして警告に残る（LOCAL の既定は IGNORE）
+    match c.one("SHOW WARNINGS") {
+        Reply::Rows { rows, .. } => assert_eq!(rows[0][1].as_deref(), Some("1062")),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(c.value("SELECT GROUP_CONCAT(name ORDER BY id) FROM p").unwrap(), "あ,い");
 }

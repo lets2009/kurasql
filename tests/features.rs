@@ -293,3 +293,35 @@ fn file_is_locked_while_open() {
     let e = Database::open(&f.0).err().unwrap().to_string();
     assert!(e.contains("ほかのプログラム"), "{e}");
 }
+
+#[test]
+fn load_data_from_file() {
+    let f = TempFile::new();
+    let csv = format!("{}.csv", f.0.display());
+    std::fs::write(&csv, "id,name,price,day\n1,\"りんご, 青森\",120,2026-12-01\n2,\"say \"\"hi\"\"\",,2026-12-02\n3,\\N,300,\n2,dup,1,2026-01-01\n").unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(30), price INT, day DATE, note VARCHAR(10) DEFAULT 'なし')").unwrap();
+    let sql = format!(
+        "LOAD DATA INFILE '{csv}' IGNORE INTO TABLE p FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' LINES TERMINATED BY '\\n' IGNORE 1 LINES (id, name, @p, day) SET price = NULLIF(@p, '') * 2"
+    );
+    match db.execute(&sql).unwrap().pop().unwrap() {
+        Output::Affected(n) => assert_eq!(n, 3),
+        o => panic!("{o:?}"),
+    }
+    let rows = match db.execute("SELECT name, price, day, note FROM p ORDER BY id").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(rows[0][0], Value::Text("りんご, 青森".into()));
+    assert_eq!(rows[0][1], Value::Int(240));
+    assert_eq!(rows[1][0], Value::Text("say \"hi\"".into()));
+    assert_eq!(rows[1][1], Value::Null);
+    assert_eq!(rows[2][0], Value::Null);
+    assert_eq!(rows[2][2], Value::Null);
+    assert_eq!(rows[2][3], Value::Text("なし".into()));
+    // IGNORE が無ければ重複でエラー（全部取り消し）
+    db.execute("DELETE FROM p").unwrap();
+    let sql2 = sql.replace(" IGNORE INTO", " INTO");
+    assert!(db.execute(&sql2).is_err());
+    let _ = std::fs::remove_file(&csv);
+}

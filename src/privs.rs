@@ -193,6 +193,17 @@ impl Database {
             Statement::ShowCreateView(n) => vec![need("SHOW VIEW", n)],
             Statement::Describe(t) | Statement::ShowColumns(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
+            Statement::LoadData(ld) => {
+                let mut v = vec![need("INSERT", &ld.table)];
+                if ld.replace {
+                    v.push(need("DELETE", &ld.table));
+                }
+                // サーバーの上のファイルを読むときは FILE 権限
+                if ld.data.is_none() {
+                    v.push(global("FILE"));
+                }
+                v
+            }
             Statement::Explain(inner) | Statement::ShowFiltered(inner, _) => self.required(inner),
             Statement::CreateUser { .. } | Statement::DropUser { .. } => vec![global("CREATE USER")],
             Statement::SetPassword { user: Some(u), .. } if !self.is_self(u) => vec![global("CREATE USER")],

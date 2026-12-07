@@ -379,6 +379,9 @@ impl Parser {
             }
             return Ok(Statement::RenameTable(pairs));
         }
+        if self.eat_kw("LOAD") {
+            return self.load_data();
+        }
         if self.eat_kw("TRUNCATE") {
             self.eat_kw("TABLE");
             return Ok(Statement::Truncate(self.table_name()?));
@@ -665,7 +668,7 @@ impl Parser {
             const KNOWN: &[&str] = &[
                 "ALL", "USAGE", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES",
                 "CREATE VIEW", "SHOW VIEW", "GRANT OPTION", "CREATE USER", "TRIGGER", "EXECUTE", "PROCESS", "RELOAD",
-                "SHOW DATABASES", "LOCK TABLES", "CREATE TEMPORARY TABLES", "EVENT", "CREATE ROUTINE", "ALTER ROUTINE",
+                "SHOW DATABASES", "LOCK TABLES", "CREATE TEMPORARY TABLES", "EVENT", "CREATE ROUTINE", "ALTER ROUTINE", "FILE",
             ];
             if !KNOWN.contains(&p.as_str()) {
                 return syntax_err(format!("権限 {p} はありません"));
@@ -790,6 +793,122 @@ impl Parser {
             self.expect_kw("OPTION")?;
         }
         Ok(Statement::CreateView { name, columns, query: Box::new(query), sql, or_replace, check_option })
+    }
+
+    /// LOAD DATA [LOCAL] INFILE 'ファイル' [REPLACE | IGNORE] INTO TABLE 表 [FIELDS ...] [LINES ...] [IGNORE n LINES] [(列, @変数)] [SET ...]
+    fn load_data(&mut self) -> Result<Statement> {
+        if self.eat_kw("XML") {
+            return syntax_err("LOAD XML はまだ使えません");
+        }
+        self.expect_kw("DATA")?;
+        let _ = self.eat_kw("LOW_PRIORITY") || self.eat_kw("CONCURRENT");
+        let local = self.eat_kw("LOCAL");
+        self.expect_kw("INFILE")?;
+        let file = self.string()?;
+        let replace = self.eat_kw("REPLACE");
+        let ignore = !replace && self.eat_kw("IGNORE");
+        self.expect_kw("INTO")?;
+        self.expect_kw("TABLE")?;
+        let table = self.table_name()?;
+        let mut ld = LoadData {
+            file,
+            local,
+            table,
+            replace,
+            ignore,
+            fields_term: "\t".into(),
+            enclosed: None,
+            escaped: Some('\\'),
+            lines_start: String::new(),
+            lines_term: "\n".into(),
+            skip: 0,
+            targets: None,
+            set: Vec::new(),
+            data: None,
+        };
+        if self.eat_kw("CHARACTER") {
+            self.expect_kw("SET")?;
+            let cs = self.ident()?.to_lowercase();
+            if !cs.starts_with("utf8") && cs != "binary" {
+                return syntax_err(format!("文字コード {cs} のファイルは読めません（UTF-8 にしてください）"));
+            }
+        } else if self.eat_kw("CHARSET") {
+            self.ident()?;
+        }
+        let one = |s: String, what: &str| -> Result<Option<char>> {
+            let mut it = s.chars();
+            match (it.next(), it.next()) {
+                (None, _) => Ok(None),
+                (Some(c), None) => Ok(Some(c)),
+                _ => syntax_err(format!("{what} は 1 文字にしてください")),
+            }
+        };
+        if self.eat_kw("FIELDS") || self.eat_kw("COLUMNS") {
+            loop {
+                if self.eat_kw("TERMINATED") {
+                    self.expect_kw("BY")?;
+                    ld.fields_term = self.string()?;
+                } else if self.is_kw("OPTIONALLY") || self.is_kw("ENCLOSED") {
+                    self.eat_kw("OPTIONALLY");
+                    self.expect_kw("ENCLOSED")?;
+                    self.expect_kw("BY")?;
+                    ld.enclosed = one(self.string()?, "ENCLOSED BY")?;
+                } else if self.eat_kw("ESCAPED") {
+                    self.expect_kw("BY")?;
+                    ld.escaped = one(self.string()?, "ESCAPED BY")?;
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.eat_kw("LINES") {
+            loop {
+                if self.eat_kw("STARTING") {
+                    self.expect_kw("BY")?;
+                    ld.lines_start = self.string()?;
+                } else if self.eat_kw("TERMINATED") {
+                    self.expect_kw("BY")?;
+                    ld.lines_term = self.string()?;
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.eat_kw("IGNORE") {
+            ld.skip = self.uint()?;
+            if !self.eat_kw("LINES") {
+                self.expect_kw("ROWS")?;
+            }
+        }
+        if self.eat(&Token::LParen) {
+            let mut v = Vec::new();
+            loop {
+                match self.peek().clone() {
+                    Token::UserVar(n) => {
+                        self.advance();
+                        v.push(LoadTarget::Var(n));
+                    }
+                    _ => v.push(LoadTarget::Column(self.ident()?)),
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            ld.targets = Some(v);
+        }
+        if self.eat_kw("SET") {
+            loop {
+                let c = self.ident()?;
+                self.expect(&Token::Eq)?;
+                ld.set.push((c, self.expr()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        crate::loaddata::check_load(&ld)?;
+        Ok(Statement::LoadData(Box::new(ld)))
     }
 
     fn opt_if_not_exists(&mut self) -> Result<bool> {

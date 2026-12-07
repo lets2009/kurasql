@@ -605,6 +605,7 @@ impl Database {
             Statement::Set(items) => self.set_vars(items),
             Statement::Use(db) => self.use_database(&db),
             Statement::ShowDatabases => Ok(self.show_databases()),
+            Statement::LoadData(ld) => self.load_data(*ld),
             // execute_statement で答える
             Statement::ShowWarnings => exec_err("SHOW WARNINGS はここでは使えません"),
             Statement::ShowVariables => Ok(self.show_variables()),
@@ -884,7 +885,7 @@ impl Database {
 
     // ---------- 追加 ----------
 
-    fn insert(&mut self, ins: Insert) -> Result<Output> {
+    pub(crate) fn insert(&mut self, ins: Insert) -> Result<Output> {
         let ti = self.table_index(&ins.table)?;
         // 値を先に計算する（None は DEFAULT）
         let rows: Vec<Vec<Option<Value>>> = match ins.source {

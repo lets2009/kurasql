@@ -48,7 +48,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 制約 | 複数列の `PRIMARY KEY`・`UNIQUE`・`KEY`/`INDEX`、`FOREIGN KEY ... REFERENCES ... ON DELETE/UPDATE CASCADE・SET NULL・RESTRICT・NO ACTION`（自分の表への参照・連鎖も可）、`CHECK`、`CONSTRAINT 名前` |
 | ALTER TABLE | `ADD/DROP/MODIFY/CHANGE [COLUMN]`（`FIRST`・`AFTER`）、`RENAME COLUMN`・`RENAME INDEX`・`RENAME TO`、`ADD (列, 列)`、`ALTER COLUMN ... SET/DROP DEFAULT`、`ADD/DROP INDEX・UNIQUE・PRIMARY KEY・FOREIGN KEY・CHECK・CONSTRAINT`、`AUTO_INCREMENT=`、カンマでまとめて書ける。過去の版（履歴）もそろえて作り直す |
 | インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN` |
-| 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可）、`INSERT`・`UPDATE`・`DELETE` の `IGNORE`（失敗した行は飛ばして `SHOW WARNINGS` に残す） |
+| 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可）、`INSERT`・`UPDATE`・`DELETE` の `IGNORE`（失敗した行は飛ばして `SHOW WARNINGS` に残す）、`LOAD DATA [LOCAL] INFILE`（`FIELDS`・`LINES`・`IGNORE n LINES`・`(列, @変数)`・`SET`） |
 | SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合 |
 | 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
@@ -82,7 +82,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
 | 窓関数 | `RANGE` の `n PRECEDING`（`ROWS` なら使える）、`IGNORE NULLS` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
-| その他 | `LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
+| その他 | `LOAD XML`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
 | 接続 | 書き込みどうしの同時実行（行ごとのロック）、列ごとの権限、ロール（`CREATE ROLE`） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
@@ -145,6 +145,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - 履歴の分だけファイルが大きくなる（`PURGE HISTORY` で減らす）。空いたページの一部はすぐには使い回さない
 - 1 行は約 4KB まで。インデックスに入れる値は約 1000 バイトまで
 - トランザクション中の変更はすべてメモリに置く（とても大きな変更には向かない）
+- `LOAD DATA` は UTF-8 のファイルだけ。空の欄は、文字以外の列では NULL にする（MySQL は 0 にして警告）。`LOCAL` でないときはサーバーの上のファイルを読むので `FILE` 権限が要る
 - 生成列は `VIRTUAL` でも値をファイルに保存する（読むときに計算しない）
 - `UPDATE IGNORE` で `NOT NULL` の列に NULL を入れようとした行は飛ばす（MySQL は 0 や空文字にして入れる）
 - 書き込みは 1 本ずつ順番に動く（行ごとのロックは無く、トランザクション中はその接続が終わるまでほかの書き込みは待つ）
@@ -155,7 +156,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 上の「まだ」の表を順に（書き込めるビュー、`LOAD DATA`、行ごとのロックなど） |
+| 次 | 書き込みどうしの同時実行（行ごとのロック） |
 | その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）

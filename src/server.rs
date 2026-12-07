@@ -122,6 +122,8 @@ const LONG_FLAG: u32 = 4;
 const CONNECT_WITH_DB: u32 = 8;
 const IGNORE_SPACE: u32 = 256;
 const CLIENT_SSL: u32 = 2048;
+/// LOAD DATA LOCAL（クライアントの手元のファイルを送ってもらう）
+const LOCAL_FILES: u32 = 128;
 const PROTOCOL_41: u32 = 512;
 const INTERACTIVE: u32 = 1024;
 const TRANSACTIONS: u32 = 8192;
@@ -138,6 +140,7 @@ const SERVER_CAPS: u32 = LONG_PASSWORD
     | CONNECT_WITH_DB
     | IGNORE_SPACE
     | PROTOCOL_41
+    | LOCAL_FILES
     | INTERACTIVE
     | TRANSACTIONS
     | SECURE_CONNECTION
@@ -939,8 +942,33 @@ impl Conn {
             return self.send_err_code(1065, "42000", "Query was empty（SQL がありません）");
         }
         let n = stmts.len();
-        for (i, st) in stmts.into_iter().enumerate() {
+        for (i, mut st) in stmts.into_iter().enumerate() {
             let insert = matches!(st, Statement::Insert(_));
+            if let Statement::LoadData(ld) = &mut st
+                && ld.local
+            {
+                if self.caps & LOCAL_FILES == 0 {
+                    return self.send_err_code(
+                        3948,
+                        "42000",
+                        "Loading local data is disabled（クライアントで local_infile を有効にしてください）",
+                    );
+                }
+                // クライアントにファイルを頼み、空のパケットまで受け取る
+                let mut req = vec![0xfb];
+                req.extend_from_slice(ld.file.as_bytes());
+                self.write_packet(&req)?;
+                self.flush()?;
+                let mut data = Vec::new();
+                loop {
+                    let p = self.read_packet()?;
+                    if p.is_empty() {
+                        break;
+                    }
+                    data.extend_from_slice(&p);
+                }
+                ld.data = Some(data);
+            }
             match self.exec(st) {
                 Ok(out) => self.send_output(out, i + 1 < n, insert, false)?,
                 Err(e) => {
@@ -959,6 +987,9 @@ impl Conn {
         };
         if stmts.len() != 1 {
             return self.send_err_code(1064, "42000", "プリペアド文には SQL 文を 1 つだけ書いてください");
+        }
+        if matches!(stmts[0], Statement::LoadData(_)) {
+            return self.send_err_code(1295, "HY000", "LOAD DATA はプリペアド文では使えません（普通の問い合わせで送ってください）");
         }
         let columns = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).prepare_columns(&stmts[0]);
         let id = self.next_stmt;

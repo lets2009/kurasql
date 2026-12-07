@@ -34,6 +34,8 @@ pub enum Statement {
     ReleaseSavepoint(String),
     Use(String),
     ShowDatabases,
+    /// LOAD DATA [LOCAL] INFILE
+    LoadData(Box<LoadData>),
     /// 直前の文の警告
     ShowWarnings,
     ShowVariables,
@@ -210,6 +212,34 @@ pub struct Insert {
     pub ignore: bool,
     /// ON DUPLICATE KEY UPDATE（VALUES (...) AS 別名 の別名, 代入）
     pub on_dup: Option<OnDuplicate>,
+}
+
+/// LOAD DATA の欄の行き先
+#[derive(Debug, Clone)]
+pub enum LoadTarget {
+    Column(String),
+    Var(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadData {
+    pub file: String,
+    /// LOCAL：クライアントの手元のファイル
+    pub local: bool,
+    pub table: String,
+    pub replace: bool,
+    pub ignore: bool,
+    pub fields_term: String,
+    pub enclosed: Option<char>,
+    pub escaped: Option<char>,
+    pub lines_start: String,
+    pub lines_term: String,
+    /// IGNORE n LINES
+    pub skip: u64,
+    pub targets: Option<Vec<LoadTarget>>,
+    pub set: Vec<(String, Expr)>,
+    /// サーバーがクライアントから受け取ったファイルの中身
+    pub data: Option<Vec<u8>>,
 }
 
 /// ON DUPLICATE KEY UPDATE の（別名, 代入）
