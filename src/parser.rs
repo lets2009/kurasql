@@ -498,16 +498,20 @@ impl Parser {
             return Ok(Statement::Explain(Box::new(self.statement()?)));
         }
         if self.eat_kw("BEGIN") || (self.is_kw("START") && self.is_kw_at(1, "TRANSACTION")) {
+            let mut snapshot = false;
             if self.eat_kw("START") {
                 self.advance();
-                // READ ONLY・READ WRITE・WITH CONSISTENT SNAPSHOT は受け取って捨てる
+                // READ ONLY・READ WRITE は受け取って捨てる。WITH CONSISTENT SNAPSHOT はすぐに見る時点を決める
                 while !matches!(self.peek(), Token::Semi | Token::Eof) {
+                    if self.is_kw("CONSISTENT") {
+                        snapshot = true;
+                    }
                     self.advance();
                 }
             } else if !self.eat_kw("WORK") {
                 self.eat_kw("TRANSACTION");
             }
-            return Ok(Statement::Begin);
+            return Ok(Statement::Begin { snapshot });
         }
         if self.eat_kw("COMMIT") {
             self.eat_kw("WORK");
@@ -719,10 +723,43 @@ impl Parser {
             return Ok(Statement::SetPassword { user, password });
         }
         let mut items = Vec::new();
-        if self.eat_kw("TRANSACTION") || (self.is_kw("SESSION") && self.is_kw_at(1, "TRANSACTION")) {
-            // SET [SESSION] TRANSACTION ISOLATION LEVEL ... は受け取って捨てる
-            while !matches!(self.peek(), Token::Semi | Token::Eof) {
+        let scoped = (self.is_kw("SESSION") || self.is_kw("GLOBAL") || self.is_kw("LOCAL")) && self.is_kw_at(1, "TRANSACTION");
+        if scoped || self.is_kw("TRANSACTION") {
+            // SET [SESSION] TRANSACTION ISOLATION LEVEL ...（SESSION が無ければ次のトランザクションだけ）
+            if scoped {
                 self.advance();
+            }
+            self.advance();
+            loop {
+                if self.eat_kw("ISOLATION") {
+                    self.expect_kw("LEVEL")?;
+                    let level = if self.eat_kw("SERIALIZABLE") {
+                        "SERIALIZABLE"
+                    } else if self.eat_kw("REPEATABLE") {
+                        self.expect_kw("READ")?;
+                        "REPEATABLE-READ"
+                    } else {
+                        self.expect_kw("READ")?;
+                        if self.eat_kw("UNCOMMITTED") {
+                            "READ-UNCOMMITTED"
+                        } else {
+                            self.expect_kw("COMMITTED")?;
+                            "READ-COMMITTED"
+                        }
+                    };
+                    let var = if scoped { "transaction_isolation" } else { "__next_isolation" };
+                    items.push((SetTarget::System(var.into()), Expr::Literal(Value::Text(level.into()))));
+                } else if self.eat_kw("READ") {
+                    // READ ONLY・READ WRITE は受け取って捨てる
+                    if !self.eat_kw("ONLY") {
+                        self.expect_kw("WRITE")?;
+                    }
+                } else {
+                    return self.err("ISOLATION LEVEL か READ ONLY・READ WRITE");
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
             }
             return Ok(Statement::Set(items));
         }

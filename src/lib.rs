@@ -77,6 +77,10 @@ pub struct Session {
     pub warnings: Vec<String>,
     /// トランザクション
     pub txn: txn::TxnState,
+    /// 分離レベル（txn::READ_COMMITTED など）
+    pub isolation: u8,
+    /// SET TRANSACTION ISOLATION LEVEL（SESSION なし）：次のトランザクションだけの分離レベル
+    pub next_isolation: Option<u8>,
 }
 
 impl Default for Session {
@@ -92,6 +96,8 @@ impl Default for Session {
             login: "root@localhost".into(),
             warnings: Vec::new(),
             txn: txn::TxnState::default(),
+            isolation: txn::REPEATABLE_READ,
+            next_isolation: None,
         }
     }
 }
@@ -112,6 +118,8 @@ pub struct Database {
     locks: std::collections::HashMap<(String, heap::RowId), i64>,
     /// FOR SHARE・外部キーの親の行の共有ロック（複数のトランザクションが同時に持てる）
     share_locks: std::collections::HashMap<(String, heap::RowId), std::collections::HashSet<i64>>,
+    /// 表ごとの最後の確定の時刻（REPEATABLE READ で古い時点を読むとき、インデックスを使えるか）
+    table_commits: std::collections::HashMap<String, i64>,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
@@ -143,6 +151,7 @@ impl Database {
             txns: txn::TxnTable::default(),
             locks: std::collections::HashMap::new(),
             share_locks: std::collections::HashMap::new(),
+            table_commits: std::collections::HashMap::new(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -168,6 +177,7 @@ impl Database {
             txns: txn::TxnTable::default(),
             locks: std::collections::HashMap::new(),
             share_locks: std::collections::HashMap::new(),
+            table_commits: std::collections::HashMap::new(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -236,6 +246,7 @@ impl Database {
         // 見える版を決める（読み取り専用の窓口は、確定済みだけ）
         let viewer = if self.pager.is_readonly() { 0 } else { self.session.txn.id };
         executor::VIEWER.with(|v| v.set(viewer));
+        executor::SNAPSHOT.with(|v| v.set(0));
         // 式の計算で使う変数を用意する
         eval::LAST_INSERT_ID.with(|c| c.set(self.session.last_insert_id));
         eval::ROW_COUNT.with(|c| c.set(self.session.row_count));
@@ -269,12 +280,16 @@ impl Database {
 
     fn execute_inner(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
-            Statement::Begin => {
+            Statement::Begin { snapshot } => {
                 // MySQL と同じく、途中のトランザクションは確定してから始める
                 if self.session.txn.in_txn {
                     self.commit_txn()?;
                 }
                 self.session.txn.in_txn = true;
+                self.session.txn.isolation = Some(self.session.next_isolation.take().unwrap_or(self.session.isolation));
+                if snapshot {
+                    self.session.txn.snapshot = self.pager.last_ts();
+                }
                 Ok(Output::Message("トランザクションを始めました".into()))
             }
             Statement::Commit => {
@@ -294,23 +309,23 @@ impl Database {
             Statement::Savepoint(name) => {
                 let t = &mut self.session.txn;
                 if t.in_txn {
-                    t.savepoints.retain(|(n, _, _)| !n.eq_ignore_ascii_case(&name));
-                    let sp = (name.clone(), t.touches.len(), t.ddl_count);
+                    t.savepoints.retain(|(n, _, _, _)| !n.eq_ignore_ascii_case(&name));
+                    let sp = (name.clone(), t.touches.len(), t.ddl_count, t.rows.len());
                     t.savepoints.push(sp);
                 }
                 Ok(Output::Message(format!("SAVEPOINT {name} を作りました")))
             }
             Statement::RollbackTo(name) => {
-                let Some(pos) = self.session.txn.savepoints.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(&name)) else {
+                let Some(pos) = self.session.txn.savepoints.iter().position(|(n, _, _, _)| n.eq_ignore_ascii_case(&name)) else {
                     return error::exec_err(format!("SAVEPOINT {name} がありません"));
                 };
                 self.session.txn.savepoints.truncate(pos + 1);
-                let (_, at, ddl) = self.session.txn.savepoints[pos].clone();
-                self.rollback_to(at, ddl)?;
+                let (_, at, ddl, rows) = self.session.txn.savepoints[pos].clone();
+                self.rollback_to(at, ddl, rows)?;
                 Ok(Output::Message(format!("SAVEPOINT {name} まで戻しました")))
             }
             Statement::ReleaseSavepoint(name) => {
-                let Some(pos) = self.session.txn.savepoints.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(&name)) else {
+                let Some(pos) = self.session.txn.savepoints.iter().position(|(n, _, _, _)| n.eq_ignore_ascii_case(&name)) else {
                     return error::exec_err(format!("SAVEPOINT {name} がありません"));
                 };
                 self.session.txn.savepoints.truncate(pos);
@@ -321,7 +336,31 @@ impl Database {
                 // autocommit = 0 なら、最初の文でトランザクションを始める
                 if !self.session.autocommit && !self.session.txn.in_txn && !matches!(stmt, Statement::Set(_)) {
                     self.session.txn.in_txn = true;
+                    self.session.txn.isolation = Some(self.session.next_isolation.take().unwrap_or(self.session.isolation));
                 }
+                // 分離レベル：REPEATABLE READ の SELECT は最初の SELECT の時点の内容を読む。
+                // SERIALIZABLE の SELECT は FOR SHARE と同じ（読んだ行を押さえる）
+                let mut stmt = stmt;
+                let mut snap = 0;
+                if self.session.txn.in_txn
+                    && let Statement::Select(s) = &mut stmt
+                    && !s.locking
+                {
+                    match self.session.txn.isolation.unwrap_or(self.session.isolation) {
+                        txn::SERIALIZABLE => {
+                            s.locking = true;
+                            s.share = true;
+                        }
+                        txn::REPEATABLE_READ => {
+                            if self.session.txn.snapshot == 0 {
+                                self.session.txn.snapshot = self.pager.last_ts().max(1);
+                            }
+                            snap = self.session.txn.snapshot;
+                        }
+                        _ => {}
+                    }
+                }
+                executor::SNAPSHOT.with(|v| v.set(snap));
                 self.check_privileges(&stmt)?;
                 // 書き込む文：番号を決め、ほかのトランザクションとの決まりを守る
                 let writes = !stmt.is_read_only() && !matches!(stmt, Statement::Set(_) | Statement::Use(_));
@@ -335,6 +374,7 @@ impl Database {
                     return Err(DbError::LockWait(x));
                 }
                 let mark = self.session.txn.touches.len();
+                let rows_mark = self.session.txn.rows.len();
                 self.pager.begin_statement();
                 let res = self.run(stmt);
                 match res {
@@ -353,6 +393,7 @@ impl Database {
                         self.pager.undo_statement();
                         self.reload_catalog()?;
                         self.session.txn.touches.truncate(mark);
+                        self.session.txn.rows.truncate(rows_mark);
                         if !self.session.txn.in_txn {
                             // 文ごとのトランザクション：取り消して番号を手放す
                             self.rollback_txn()?;

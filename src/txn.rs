@@ -14,6 +14,25 @@ use crate::time;
 use crate::Database;
 use std::collections::HashSet;
 
+pub const READ_UNCOMMITTED: u8 = 0;
+pub const READ_COMMITTED: u8 = 1;
+pub const REPEATABLE_READ: u8 = 2;
+pub const SERIALIZABLE: u8 = 3;
+
+pub fn isolation_name(i: u8) -> &'static str {
+    ["READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"][i.min(3) as usize]
+}
+
+pub fn isolation_of(s: &str) -> Option<u8> {
+    Some(match s.to_ascii_uppercase().replace(' ', "-").as_str() {
+        "READ-UNCOMMITTED" => READ_UNCOMMITTED,
+        "READ-COMMITTED" => READ_COMMITTED,
+        "REPEATABLE-READ" => REPEATABLE_READ,
+        "SERIALIZABLE" => SERIALIZABLE,
+        _ => return None,
+    })
+}
+
 /// 書き込んだ版の控え
 #[derive(Debug, Clone)]
 pub(crate) struct Touch {
@@ -31,14 +50,20 @@ pub struct TxnState {
     /// 番号（0 = まだ書き込みをしていない）
     pub(crate) id: i64,
     pub(crate) touches: Vec<Touch>,
-    /// SAVEPOINT（名前, その時の touches の数, その時の表の形を変えた回数）
-    pub(crate) savepoints: Vec<(String, usize, usize)>,
+    /// SAVEPOINT（名前, その時の touches の数, その時の表の形を変えた回数, その時の rows の数）
+    pub(crate) savepoints: Vec<(String, usize, usize, usize)>,
     /// 表の形を変えた回数
     pub(crate) ddl_count: usize,
     /// ひとり占めを始めた時の touches の数
     pub(crate) exclusive_at: Option<usize>,
     /// ひとり占めの間の表の名前の変更（古い名前, 新しい名前）
     pub(crate) renames: Vec<(String, String)>,
+    /// REPEATABLE READ：見る時点（この時刻までに確定した内容。0 = まだ決めていない）
+    pub(crate) snapshot: i64,
+    /// このトランザクションの分離レベル（None = 接続の設定）
+    pub(crate) isolation: Option<u8>,
+    /// 書き込んだ行の主キー（表の名前（小文字）, キー）。REPEATABLE READ では、この行の古い版を見せない
+    pub(crate) rows: Vec<(String, Vec<u8>)>,
 }
 
 impl TxnState {
@@ -214,6 +239,13 @@ impl Database {
                     self.finalize_version(ti, t.rid, me, ts)?;
                 }
             }
+            // REPEATABLE READ の見る時点より後に変わった表は、インデックスに古い版が無いので全件を読む
+            let mut names: Vec<String> = touches.iter().map(|t| self.current_name(&t.table).to_lowercase()).collect();
+            names.sort();
+            names.dedup();
+            for n in names {
+                self.table_commits.insert(n, ts);
+            }
             self.catalog.save(&mut self.pager)?;
         }
         self.finish_txn();
@@ -266,7 +298,8 @@ impl Database {
     }
 
     /// ROLLBACK TO SAVEPOINT
-    pub(crate) fn rollback_to(&mut self, pos: usize, ddl_at: usize) -> Result<()> {
+    pub(crate) fn rollback_to(&mut self, pos: usize, ddl_at: usize, rows_at: usize) -> Result<()> {
+        self.session.txn.rows.truncate(rows_at);
         if self.session.txn.ddl_count != ddl_at {
             return Err(DbError::Exec("SAVEPOINT の後に表の形を変えたので、SAVEPOINT までは戻せません（ROLLBACK してください）".into()));
         }

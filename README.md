@@ -34,6 +34,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
   - 書き込みどうしも同時に進む（行ごとのロック）。ほかのトランザクションが書き換え中の行（と `SELECT ... FOR UPDATE` で押さえた行）に触ったときだけ、その終わりを待つ（50 秒で `1205 Lock wait timeout`）
   - お互いを待ち合ったら（デッドロック）、片方を MySQL と同じ `1213` で取り消す（アプリはやり直す）
   - 表の形を変える文（`CREATE`・`ALTER`・`DROP` など）は、ほかの書き込みが終わるのを待ってから、ひとり占めで動く
+  - 分離レベルは MySQL と同じく既定が `REPEATABLE READ`（トランザクションの最初の SELECT の時点の内容を読み続ける。UPDATE・DELETE・`FOR UPDATE` は最新の内容に対して動く）。`SET [SESSION] TRANSACTION ISOLATION LEVEL READ COMMITTED`・`SET transaction_isolation = '...'`・`START TRANSACTION WITH CONSISTENT SNAPSHOT` が使える。`SERIALIZABLE` では SELECT が読んだ行を共有ロックで押さえる
   - 確定の反映（ファイルへの書き込み）の間だけ、読み取りは少し待つ。半端な状態は見えない
 - エラー番号は MySQL と同じ（1062 重複・1146 表が無い・1452 外部キー など）なので、アプリのエラー処理がそのまま効く
 
@@ -72,7 +73,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
-| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
+| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
 | hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -96,7 +97,9 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - `ENUM`・`SET` の並び順は文字の順（MySQL は選択肢の順）。`SET` に数（ビットの値）は入れられない
 - ビューは作るときに一度実行して誤りを確かめる。`WITH LOCAL CHECK OPTION` も `CASCADED` として扱う
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
-- トランザクションの見え方は READ COMMITTED（文ごとに、確定済みの内容と自分の変更が見える）。MySQL の既定の REPEATABLE READ とは違い、同じトランザクションの中でも、ほかの確定がすぐ見える
+- `READ UNCOMMITTED` は `READ COMMITTED` と同じに動く（確定していない変更は見せない）
+- 主キーの無い表では、REPEATABLE READ のトランザクションで自分が書き換えた行について、見る時点の古い版も見えてしまう（主キーで行を見分けるため）
+- REPEATABLE READ で、見る時点より後にほかの接続が変えた表を読むときは、インデックスを使わず全件を読む（古い版はインデックスに無いため）
 - ロックは行（版）ごとだけで、範囲のロック（ギャップロック）は無い。`FOR SHARE`・`LOCK IN SHARE MODE` と、外部キーの子を入れたときの親の行は共有ロック（共有どうしは並び、書き換えは待つ）
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し

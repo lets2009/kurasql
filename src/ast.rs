@@ -117,7 +117,8 @@ pub enum Statement {
     ShowGrants(Option<UserSpec>),
     /// 検索の計画を見る
     Explain(Box<Statement>),
-    Begin,
+    /// BEGIN・START TRANSACTION（snapshot：WITH CONSISTENT SNAPSHOT）
+    Begin { snapshot: bool },
     Commit,
     Rollback,
     /// 古い履歴を消す

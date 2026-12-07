@@ -990,7 +990,11 @@ impl Database {
             let rows: Rows = match &mut src.data {
                 SrcData::Table { ti, ver } => {
                     let ti = *ti;
-                    let ft_rows = if matches!(ver, Version::Current) && !self.catalog.tables[ti].fulltext.is_empty() {
+                    // REPEATABLE READ で、見る時点より後に変わった表：インデックスには古い版が無いので全件を読む
+                    let snap = crate::executor::SNAPSHOT.with(|v| v.get());
+                    let stale = snap != 0
+                        && self.table_commits.get(&self.catalog.tables[ti].name.to_lowercase()).is_some_and(|&t| t > snap);
+                    let ft_rows = if !stale && matches!(ver, Version::Current) && !self.catalog.tables[ti].fulltext.is_empty() {
                         let n0 = self.notes.as_ref().map(|n| n.len());
                         let r = self.match_rows(ti, cond.as_ref())?;
                         if let (Some(n0), Some(ns)) = (n0, &mut self.notes) {
@@ -1004,7 +1008,7 @@ impl Database {
                     let vrows = match ver {
                         Version::Current if ft_rows.is_some() => ft_rows.unwrap(),
                         Version::Current => {
-                            let p = plan(t, cond.as_ref());
+                            let p = if stale { crate::executor::Plan::Full } else { plan(t, cond.as_ref()) };
                             notes.push(describe_plan(t, &p));
                             fetch(&mut self.pager, t, &p)?
                         }
@@ -1012,6 +1016,20 @@ impl Database {
                             notes.push(format!("テーブル {} を履歴も含めて全件読む", t.name));
                             scan_versions(&mut self.pager, t, v)?
                         }
+                    };
+                    // REPEATABLE READ：自分が書いた行は、見る時点の古い版を見せない（自分の版だけ）
+                    let vrows = if snap != 0 && !self.session.txn.rows.is_empty() {
+                        let tn = self.catalog.tables[ti].name.to_lowercase();
+                        let mine: HashSet<&[u8]> = self.session.txn.rows.iter().filter(|(n, _)| *n == tn).map(|(_, k)| k.as_slice()).collect();
+                        match (mine.is_empty(), self.catalog.tables[ti].primary()) {
+                            (false, Some(pk)) => {
+                                let cols = pk.columns.clone();
+                                vrows.into_iter().filter(|r| r.since < 0 || !mine.contains(crate::executor::key_prefix(&r.vals, &cols).as_slice())).collect()
+                            }
+                            _ => vrows,
+                        }
+                    } else {
+                        vrows
                     };
                     let rowid = self.rowid_mode;
                     let mut out = Vec::with_capacity(vrows.len());

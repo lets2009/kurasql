@@ -216,3 +216,49 @@ fn foreign_key_parents_are_share_locked() {
     t.b("ROLLBACK").unwrap();
     assert_eq!(t.col(true, "SELECT COUNT(*) FROM c"), ["2"]);
 }
+
+#[test]
+fn repeatable_read_keeps_the_first_view() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE t (id INT PRIMARY KEY, v INT, INDEX (v)); INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    // 既定は REPEATABLE READ（MySQL と同じ）
+    assert_eq!(t.col(true, "SELECT @@transaction_isolation"), ["REPEATABLE-READ"]);
+    t.a("BEGIN").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["10", "20"]);
+    // B が変えて確定しても、A は最初の SELECT の時点の内容を読み続ける（主キー・インデックスで引いても）
+    t.b("UPDATE t SET v = 11 WHERE id = 1; DELETE FROM t WHERE id = 2; INSERT INTO t VALUES (3, 30)").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["10", "20"]);
+    assert_eq!(t.col(true, "SELECT v FROM t WHERE id = 1"), ["10"]);
+    assert_eq!(t.col(true, "SELECT id FROM t WHERE v = 20"), ["2"]);
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM t WHERE v > 25"), ["0"]);
+    // 書き込みは最新の確定内容に対して動き、自分の変更は見える
+    t.a("UPDATE t SET v = v + 100 WHERE id = 1").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["111", "20"]);
+    t.a("COMMIT").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), ["111", "30"]);
+
+    // READ COMMITTED にすると、文ごとに最新の確定内容
+    t.a("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+    assert_eq!(t.col(true, "SELECT @@transaction_isolation"), ["READ-COMMITTED"]);
+    t.a("BEGIN").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM t"), ["2"]);
+    t.b("INSERT INTO t VALUES (4, 40)").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM t"), ["3"]);
+    t.a("COMMIT").unwrap();
+
+    // 次のトランザクションだけ REPEATABLE READ、WITH CONSISTENT SNAPSHOT はすぐに時点を決める
+    t.a("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").unwrap();
+    t.a("START TRANSACTION WITH CONSISTENT SNAPSHOT").unwrap();
+    t.b("INSERT INTO t VALUES (5, 50)").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM t"), ["3"]);
+    t.a("COMMIT").unwrap();
+    assert_eq!(t.col(true, "SELECT @@transaction_isolation"), ["READ-COMMITTED"]);
+    t.a("SET transaction_isolation = 'SERIALIZABLE'").unwrap();
+
+    // SERIALIZABLE：SELECT が読んだ行を押さえる
+    t.a("BEGIN; SELECT * FROM t WHERE id = 5").unwrap();
+    assert!(waits(t.b("UPDATE t SET v = 0 WHERE id = 5")));
+    t.a("COMMIT").unwrap();
+    assert!(t.a("SET transaction_isolation = 'X'").is_err());
+}

@@ -27,13 +27,23 @@ pub const CURRENT: i64 = i64::MAX;
 thread_local! {
     /// 今の文を実行しているトランザクションの番号（0 = 書き込みをしていない・読み取り専用）
     pub(crate) static VIEWER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// REPEATABLE READ の SELECT：この時刻までに確定した版を見る（0 = 最新）
+    pub(crate) static SNAPSHOT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
 /// この版が、今のトランザクションから見て「今の行」か
 pub(crate) fn visible_now(since: i64, until: i64) -> bool {
     let me = VIEWER.with(|v| v.get());
-    let born = since >= 0 || (me != 0 && -since == me);
-    let open = until == CURRENT || (until < 0 && -until != me);
+    let snap = SNAPSHOT.with(|v| v.get());
+    let born = if since < 0 { me != 0 && -since == me } else { snap == 0 || since <= snap };
+    let open = if until == CURRENT {
+        true
+    } else if until < 0 {
+        -until != me
+    } else {
+        // 見る時点より後に終わった版は、その時点ではまだ今の行
+        snap != 0 && until > snap
+    };
     born && open
 }
 /// 履歴を見るための見えない列
@@ -617,8 +627,19 @@ impl Database {
     pub(crate) fn put_version(&mut self, ti: usize, ts: i64, vals: &[Value]) -> Result<RowId> {
         let rid = insert_version(&mut self.pager, &mut self.catalog.tables[ti], ts, vals)?;
         let name = self.catalog.tables[ti].name.clone();
+        self.note_row(ti, vals);
         self.session.txn.touch(name, rid, true);
         Ok(rid)
+    }
+
+    /// 書き込んだ行の主キーを覚える（REPEATABLE READ で、その行の古い版を見せないため）
+    fn note_row(&mut self, ti: usize, vals: &[Value]) {
+        if self.session.txn.in_txn
+            && let Some(pk) = self.catalog.tables[ti].primary()
+        {
+            let key = key_prefix(vals, &pk.columns);
+            self.session.txn.rows.push((self.catalog.tables[ti].name.to_lowercase(), key));
+        }
     }
 
     /// ほかのトランザクションがこの行を使っていないか（使っていれば、その終わりを待つ）
@@ -679,6 +700,7 @@ impl Database {
     fn end_version(&mut self, ti: usize, r: &VRow, ts: i64) -> Result<()> {
         self.claim_row(ti, r.rid)?;
         heap::write_at(&mut self.pager, r.rid, 8, &ts.to_le_bytes())?;
+        self.note_row(ti, &r.vals);
         let name = self.catalog.tables[ti].name.clone();
         self.session.txn.touch(name, r.rid, false);
         Ok(())
@@ -789,7 +811,7 @@ impl Database {
             Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),
             Statement::PurgeHistory { table, before } => self.purge_history(&table, before),
-            Statement::Begin
+            Statement::Begin { .. }
             | Statement::Commit
             | Statement::Rollback
             | Statement::Savepoint(_)

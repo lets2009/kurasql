@@ -61,8 +61,7 @@ impl Database {
         );
         put("time_zone", t("SYSTEM"));
         put("system_time_zone", t(""));
-        put("transaction_isolation", t("READ-COMMITTED"));
-        put("tx_isolation", t("READ-COMMITTED"));
+
         put("transaction_read_only", Value::Int(0));
         put("tx_read_only", Value::Int(0));
         put("lower_case_table_names", Value::Int(1));
@@ -112,6 +111,9 @@ impl Database {
         m.insert("database".into(), t(&self.db_name));
         m.insert("current_user".into(), t(&self.session.login));
         m.insert("in_transaction".into(), Value::Int(self.session.txn.in_txn as i64));
+        let iso = crate::txn::isolation_name(self.session.isolation);
+        m.insert("transaction_isolation".into(), t(iso));
+        m.insert("tx_isolation".into(), t(iso));
         m
     }
 
@@ -138,6 +140,23 @@ impl Database {
                                 self.session.autocommit = b;
                             } else {
                                 self.session.fk_checks = b;
+                            }
+                        }
+                        "transaction_isolation" | "tx_isolation" | "__next_isolation" => {
+                            let level = if is_default {
+                                crate::txn::REPEATABLE_READ
+                            } else {
+                                crate::txn::isolation_of(&v.to_string()).ok_or_else(|| {
+                                    DbError::Exec(format!("分離レベル {} はありません（READ-COMMITTED・REPEATABLE-READ など）", v.to_sql()))
+                                })?
+                            };
+                            if key == "__next_isolation" {
+                                if self.session.txn.in_txn {
+                                    return exec_err("トランザクションの途中では分離レベルを変えられません（MySQL と同じ）");
+                                }
+                                self.session.next_isolation = Some(level);
+                            } else {
+                                self.session.isolation = level;
                             }
                         }
                         "names" => {
