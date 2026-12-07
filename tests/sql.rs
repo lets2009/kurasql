@@ -519,3 +519,21 @@ fn hashes_json_table_and_lateral() {
         ["3", "1", "0"]
     );
 }
+
+#[test]
+fn compound_intervals_regex_and_set() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    // MySQL 8.0 と照らし合わせた結果
+    assert_eq!(
+        col(&mut db, "SELECT CAST('2026-12-07 10:00:00' + INTERVAL '1 2' DAY_HOUR AS CHAR) UNION ALL SELECT CAST('2026-12-07 10:00:00' - INTERVAL '1 1:1:1' DAY_SECOND AS CHAR) UNION ALL SELECT CAST('2026-12-07' + INTERVAL '2-6' YEAR_MONTH AS CHAR) UNION ALL SELECT CAST('2026-12-07 10:00:00' + INTERVAL '-1 5' DAY_HOUR AS CHAR) UNION ALL SELECT CAST('2026-12-07 10:00:00' + INTERVAL '1.5' SECOND_MICROSECOND AS CHAR)"),
+        ["2026-12-08 12:00:00", "2026-12-06 08:58:59", "2029-06-07", "2026-12-06 05:00:00", "2026-12-07 10:00:01.500000"]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT 'abab' REGEXP '^(ab)\\\\1$', 'abac' REGEXP '^(ab)\\\\1$', REGEXP_SUBSTR('<a><b>', '<.+?>'), REGEXP_REPLACE('2026-12-07', '(\\\\d+)-(\\\\d+)-(\\\\d+)', '$3/$2/$1'), REGEXP_REPLACE('a1b2c3', '[0-9]', 'X', 1, 2), REGEXP_INSTR('foobarbar', 'bar', 1, 2, 1), REGEXP_SUBSTR('a1b22c333', '[0-9]+', 3)"),
+        vec![vec![Value::Bool(true), Value::Bool(false), text("<a>"), text("07/12/2026"), text("a1bXc3"), int(10), text("22")]]
+    );
+    db.execute("CREATE TABLE t (id INT, s SET('a','b','c')); INSERT INTO t VALUES (1,'c,a,a'),(2,'')").unwrap();
+    assert_eq!(col(&mut db, "SELECT s FROM t ORDER BY id"), ["a,c", ""]);
+    assert!(err(&mut db, "INSERT INTO t VALUES (3, 'a,x')").contains("選択肢"));
+}

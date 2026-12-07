@@ -134,10 +134,13 @@ impl TypeInfo {
                 info.len = Some(arg(0).unwrap_or(if up.ends_with("VARCHAR") { 255 } else { 1 }).max(0) as u32);
                 DataType::Text
             }
-            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "STRING" | "SET" => DataType::Text,
-            "ENUM" => {
+            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "STRING" => DataType::Text,
+            "ENUM" | "SET" => {
                 if strs.is_empty() {
-                    return Err("ENUM には選択肢が必要です（ENUM('a','b')）".into());
+                    return Err(format!("{up} には選択肢が必要です（{up}('a','b')）"));
+                }
+                if up == "SET" && strs.iter().any(|x| x.contains(',')) {
+                    return Err("SET の選択肢に , は使えません".into());
                 }
                 info.enums = strs.to_vec();
                 DataType::Text
@@ -500,6 +503,18 @@ impl Value {
                 Value::Decimal(r)
             }
             Value::Text(t) => {
+                if !info.enums.is_empty() && info.display.get(..4).is_some_and(|d| d.eq_ignore_ascii_case("SET(")) {
+                    // SET：カンマ区切りの組み合わせ。選択肢の順に並べ直し、重なりは 1 つにする
+                    let mut hit = vec![false; info.enums.len()];
+                    for part in t.split(',').filter(|p| !p.is_empty()) {
+                        match info.enums.iter().position(|e| e.eq_ignore_ascii_case(part)) {
+                            Some(i) => hit[i] = true,
+                            None => return Err(format!("{} の選択肢にありません（{part}）", info.display)),
+                        }
+                    }
+                    let v: Vec<&str> = info.enums.iter().zip(&hit).filter(|(_, h)| **h).map(|(e, _)| e.as_str()).collect();
+                    return Ok(Value::Text(v.join(",")));
+                }
                 if !info.enums.is_empty() {
                     match info.enums.iter().find(|e| e.eq_ignore_ascii_case(&t)) {
                         Some(e) => return Ok(Value::Text(e.clone())),

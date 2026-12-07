@@ -1,5 +1,5 @@
 //! 小さな正規表現（REGEXP・REGEXP_LIKE・REGEXP_REPLACE など用）。
-//! 使える書き方：文字 . [abc] [^a-z] [[:alpha:]] \d \w \s ^ $ ( ) | * + ? {m} {m,} {m,n}
+//! 使える書き方：文字 . [abc] [^a-z] [[:alpha:]] \d \w \s ^ $ ( ) (?: ) | * + ? {m} {m,} {m,n}、最短一致 *? +? ??、後方参照 \1
 //! 英字の大小は既定で区別しない（MySQL と同じ）。
 #[derive(Debug, Clone)]
 enum ClassItem {
@@ -21,7 +21,10 @@ enum Node {
     Class(Vec<ClassItem>, bool),
     Start,
     End,
-    Group(Vec<Vec<Item>>),
+    /// かっこ（番号は取り出すかっこだけ、1 から）
+    Group(Vec<Vec<Item>>, Option<usize>),
+    /// \1 など
+    Backref(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -29,11 +32,17 @@ struct Item {
     node: Node,
     min: usize,
     max: usize,
+    /// 最短一致（*? など）
+    lazy: bool,
 }
+
+type Caps = std::cell::RefCell<Vec<Option<(usize, usize)>>>;
 
 pub struct Regex {
     alts: Vec<Vec<Item>>,
     ci: bool,
+    groups: usize,
+    caps: Caps,
 }
 
 fn class_has(items: &[ClassItem], c: char, ci: bool) -> bool {
@@ -56,6 +65,7 @@ fn class_has(items: &[ClassItem], c: char, ci: bool) -> bool {
 struct Parser<'a> {
     cs: &'a [char],
     i: usize,
+    groups: usize,
 }
 
 impl Parser<'_> {
@@ -79,13 +89,13 @@ impl Parser<'_> {
                 break;
             }
             let node = self.atom()?;
-            let (min, max) = self.quant()?;
-            items.push(Item { node, min, max });
+            let (min, max, lazy) = self.quant()?;
+            items.push(Item { node, min, max, lazy });
         }
         Ok(items)
     }
 
-    fn quant(&mut self) -> Result<(usize, usize), String> {
+    fn quant(&mut self) -> Result<(usize, usize, bool), String> {
         let q = match self.cs.get(self.i) {
             Some('*') => (0, usize::MAX),
             Some('+') => (1, usize::MAX),
@@ -113,14 +123,14 @@ impl Parser<'_> {
                 self.i = j;
                 (min, max)
             }
-            _ => return Ok((1, 1)),
+            _ => return Ok((1, 1, false)),
         };
         self.i += 1;
-        // 最短一致の ? は受け取って捨てる
-        if self.cs.get(self.i) == Some(&'?') {
+        let lazy = self.cs.get(self.i) == Some(&'?');
+        if lazy {
             self.i += 1;
         }
-        Ok(q)
+        Ok((q.0, q.1, lazy))
     }
 
     fn escape(&mut self, c: char) -> Node {
@@ -133,6 +143,7 @@ impl Parser<'_> {
             'S' => Node::Class(vec![ClassItem::Space], true),
             'n' => Node::Char('\n'),
             't' => Node::Char('\t'),
+            c @ '1'..='9' => Node::Backref(c as usize - '0' as usize),
             c => Node::Char(c),
         }
     }
@@ -145,16 +156,20 @@ impl Parser<'_> {
             '^' => Node::Start,
             '$' => Node::End,
             '(' => {
-                // (?: ...) も普通のかっことして扱う
-                if self.cs.get(self.i) == Some(&'?') && self.cs.get(self.i + 1) == Some(&':') {
+                // (?: ...) は取り出さないかっこ
+                let idx = if self.cs.get(self.i) == Some(&'?') && self.cs.get(self.i + 1) == Some(&':') {
                     self.i += 2;
-                }
+                    None
+                } else {
+                    self.groups += 1;
+                    Some(self.groups)
+                };
                 let alts = self.alts()?;
                 if self.cs.get(self.i) != Some(&')') {
                     return self.err(") がありません");
                 }
                 self.i += 1;
-                Node::Group(alts)
+                Node::Group(alts, idx)
             }
             '[' => self.class()?,
             '\\' => {
@@ -231,12 +246,13 @@ impl Parser<'_> {
 impl Regex {
     pub fn new(pat: &str, ci: bool) -> Result<Regex, String> {
         let cs: Vec<char> = pat.chars().collect();
-        let mut p = Parser { cs: &cs, i: 0 };
+        let mut p = Parser { cs: &cs, i: 0, groups: 0 };
         let alts = p.alts()?;
         if p.i != cs.len() {
             return p.err("かっこの対応が正しくありません");
         }
-        Ok(Regex { alts, ci })
+        let groups = p.groups;
+        Ok(Regex { alts, ci, groups, caps: std::cell::RefCell::new(vec![None; groups + 1]) })
     }
 
     fn eq(&self, a: char, b: char) -> bool {
@@ -255,6 +271,10 @@ impl Regex {
     }
 
     fn m_rep(&self, it: &Item, n: usize, s: &[char], pos: usize, k: &dyn Fn(usize) -> bool) -> bool {
+        // 最短一致：先に続きを試す
+        if it.lazy && n >= it.min && k(pos) {
+            return true;
+        }
         // できるだけ多く当てる。空の一致を繰り返して止まらなくならないようにする
         if n < it.max && self.m_node(&it.node, s, pos, &|p| p != pos && self.m_rep(it, n + 1, s, p, k)) {
             return true;
@@ -262,7 +282,7 @@ impl Regex {
         if n < it.min && n < it.max && self.m_node(&it.node, s, pos, &|p| p == pos && self.m_rep(it, it.min, s, p, k)) {
             return true;
         }
-        n >= it.min && k(pos)
+        !it.lazy && n >= it.min && k(pos)
     }
 
     fn m_node(&self, node: &Node, s: &[char], pos: usize, k: &dyn Fn(usize) -> bool) -> bool {
@@ -272,19 +292,43 @@ impl Regex {
             Node::Class(items, neg) => pos < s.len() && class_has(items, s[pos], self.ci) != *neg && k(pos + 1),
             Node::Start => pos == 0 && k(pos),
             Node::End => pos == s.len() && k(pos),
-            Node::Group(alts) => self.m_alts(alts, s, pos, k),
+            Node::Group(alts, None) => self.m_alts(alts, s, pos, k),
+            Node::Group(alts, Some(g)) => self.m_alts(alts, s, pos, &|e| {
+                let old = self.caps.borrow()[*g];
+                self.caps.borrow_mut()[*g] = Some((pos, e));
+                if k(e) {
+                    return true;
+                }
+                self.caps.borrow_mut()[*g] = old;
+                false
+            }),
+            Node::Backref(g) => {
+                let Some(Some((a, b))) = self.caps.borrow().get(*g).copied() else { return false };
+                let n = b - a;
+                pos + n <= s.len() && (0..n).all(|i| self.eq(s[pos + i], s[a + i])) && k(pos + n)
+            }
         }
     }
 
     /// from 文字目以降で最初に当たる場所（文字の位置で 始まり, 終わり）
     pub fn find(&self, s: &[char], from: usize) -> Option<(usize, usize)> {
+        self.captures(s, from).map(|c| c[0].unwrap())
+    }
+
+    /// find と同じだが、かっこごとの位置も返す（0 番は全体）
+    pub fn captures(&self, s: &[char], from: usize) -> Option<Vec<Option<(usize, usize)>>> {
         for st in from..=s.len() {
+            *self.caps.borrow_mut() = vec![None; self.groups + 1];
             let end = std::cell::Cell::new(None);
+            let got = std::cell::RefCell::new(Vec::new());
             if self.m_alts(&self.alts, s, st, &|e| {
                 end.set(Some(e));
+                *got.borrow_mut() = self.caps.borrow().clone();
                 true
             }) {
-                return Some((st, end.get().unwrap()));
+                let mut c = got.into_inner();
+                c[0] = Some((st, end.get().unwrap()));
+                return Some(c);
             }
         }
         None
@@ -320,5 +364,12 @@ mod tests {
         let s: Vec<char> = "ab12cd345".chars().collect();
         assert_eq!(r.find(&s, 0), Some((2, 4)));
         assert_eq!(r.find(&s, 4), Some((6, 9)));
+        // 後方参照・最短一致
+        assert!(m("^(a|b)c\\1$", "aca"));
+        assert!(!m("^(a|b)c\\1$", "acb"));
+        assert!(m("(..)\\1", "xyxy"));
+        let r = Regex::new("<.+?>", true).unwrap();
+        let s: Vec<char> = "<a><b>".chars().collect();
+        assert_eq!(r.find(&s, 0), Some((0, 3)));
     }
 }

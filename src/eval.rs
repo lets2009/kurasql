@@ -1612,13 +1612,41 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             Ok(Value::Bool(regex_of(name, &vals[1], vals.get(2))?.is_match(&vals[0].to_string())))
         }
         "REGEXP_INSTR" | "REGEXP_SUBSTR" => {
-            arg_count(name, &vals, 2, 2)?;
+            // (文字, 型 [, 開始位置 [, 何番目 [, (INSTR だけ) 0=始まり 1=終わりの次 ] [, 区別]]])
+            let instr = name == "REGEXP_INSTR";
+            arg_count(name, &vals, 2, if instr { 6 } else { 5 })?;
             if any_null {
                 return Ok(Value::Null);
             }
+            let int_at = |k: usize, min: i64| -> Result<i64> {
+                match vals.get(k) {
+                    None => Ok(min.max(1)),
+                    Some(v) => match to_num(v.clone())? {
+                        Value::Int(i) if i >= min => Ok(i),
+                        _ => exec_err(format!("{name} の {} 番目の引数が正しくありません", k + 1)),
+                    },
+                }
+            };
+            let start = (int_at(2, 1)? - 1) as usize;
+            let nth = int_at(3, 1)?.max(1) as usize;
+            let ret_end = instr && int_at(4, 0).map(|x| vals.get(4).is_some() && x == 1)?;
+            let mode = vals.get(if instr { 5 } else { 4 });
             let cs: Vec<char> = vals[0].to_string().chars().collect();
-            let found = regex_of(name, &vals[1], None)?.find(&cs, 0);
+            let re = regex_of(name, &vals[1], mode)?;
+            let mut found = None;
+            let mut pos = start.min(cs.len());
+            for _ in 0..nth {
+                found = re.find(&cs, pos);
+                match found {
+                    Some((a, b)) => pos = if b > a { b } else { a + 1 },
+                    None => break,
+                }
+                if pos > cs.len() {
+                    break;
+                }
+            }
             Ok(match (name, found) {
+                ("REGEXP_INSTR", Some((_, b))) if ret_end => Value::Int(b as i64 + 1),
                 ("REGEXP_INSTR", Some((a, _))) => Value::Int(a as i64 + 1),
                 ("REGEXP_INSTR", None) => Value::Int(0),
                 (_, Some((a, b))) => Value::Text(cs[a..b].iter().collect()),
@@ -1626,18 +1654,61 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             })
         }
         "REGEXP_REPLACE" => {
-            arg_count(name, &vals, 3, 3)?;
+            // REGEXP_REPLACE(文字, 型, 置き換え [, 開始位置 [, 何番目（0 は全部） [, 区別]]])
+            arg_count(name, &vals, 3, 6)?;
             if any_null {
                 return Ok(Value::Null);
             }
             let cs: Vec<char> = vals[0].to_string().chars().collect();
-            let re = regex_of(name, &vals[1], None)?;
-            let rep = vals[2].to_string();
-            let mut out = String::new();
-            let mut pos = 0;
-            while let Some((a, b)) = re.find(&cs, pos) {
+            let re = regex_of(name, &vals[1], vals.get(5))?;
+            let rep: Vec<char> = vals[2].to_string().chars().collect();
+            let start = match vals.get(3) {
+                Some(v) => match to_num(v.clone())? {
+                    Value::Int(i) if i >= 1 => (i - 1) as usize,
+                    _ => return exec_err("REGEXP_REPLACE の開始位置は 1 以上にしてください"),
+                },
+                None => 0,
+            };
+            let nth = match vals.get(4) {
+                Some(v) => match to_num(v.clone())? {
+                    Value::Int(i) if i >= 0 => i as usize,
+                    _ => return exec_err("REGEXP_REPLACE の何番目は 0 以上にしてください"),
+                },
+                None => 0,
+            };
+            // 置き換えの $1・\1 はかっこの中身
+            let expand = |caps: &[Option<(usize, usize)>], out: &mut String| {
+                let mut i = 0;
+                while i < rep.len() {
+                    let c = rep[i];
+                    if (c == '$' || c == '\\') && i + 1 < rep.len() && rep[i + 1].is_ascii_digit() {
+                        let g = rep[i + 1] as usize - '0' as usize;
+                        if let Some(Some((a, b))) = caps.get(g) {
+                            out.extend(&cs[*a..*b]);
+                        }
+                        i += 2;
+                    } else if c == '\\' && i + 1 < rep.len() {
+                        out.push(rep[i + 1]);
+                        i += 2;
+                    } else {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            };
+            let start = start.min(cs.len());
+            let mut out: String = cs[..start].iter().collect();
+            let mut pos = start;
+            let mut count = 0;
+            while let Some(caps) = re.captures(&cs, pos) {
+                let (a, b) = caps[0].unwrap();
+                count += 1;
                 out.extend(&cs[pos..a]);
-                out.push_str(&rep);
+                if nth == 0 || count == nth {
+                    expand(&caps, &mut out);
+                } else {
+                    out.extend(&cs[a..b]);
+                }
                 if b == a {
                     if a < cs.len() {
                         out.push(cs[a]);

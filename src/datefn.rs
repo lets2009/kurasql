@@ -74,6 +74,61 @@ fn unit_months(unit: &str) -> Option<i64> {
     })
 }
 
+/// 複合単位の部品（大きい順）
+fn compound_unit(unit: &str) -> Option<Vec<&'static str>> {
+    let all = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "MICROSECOND"];
+    let (a, b) = unit.split_once('_')?;
+    let i = all.iter().position(|x| *x == a)?;
+    let j = all.iter().position(|x| *x == b)?;
+    let ok = match a {
+        "YEAR" => b == "MONTH",
+        "MONTH" => false,
+        _ => j > i && i >= 2,
+    };
+    ok.then(|| all[i..=j].to_vec())
+}
+
+/// '1 2:30' のような量を、部品ごとの数にする（足りない分は左が 0）
+fn compound_amount(n: &Value, parts: &[&str]) -> Result<(bool, Vec<i64>)> {
+    let s = n.to_string();
+    let t = s.trim();
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t),
+    };
+    let mut nums: Vec<i64> = Vec::new();
+    let mut cur = String::new();
+    let mut frac = false;
+    let mut last_frac = false;
+    for c in t.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else {
+            if !cur.is_empty() {
+                nums.push(cur.parse().map_err(|_| crate::error::DbError::Exec(format!("INTERVAL の量 {s} が大きすぎます")))?);
+                last_frac = frac;
+                cur.clear();
+            }
+            frac = c == '.';
+        }
+    }
+    // MICROSECOND の部品は、小数点の後ろなら 6 桁にそろえる（'1.5' SECOND_MICROSECOND は 1.5 秒）
+    if parts.last() == Some(&"MICROSECOND") && last_frac {
+        let digits = t.rsplit('.').next().unwrap_or("").chars().take_while(|c| c.is_ascii_digit()).count() as u32;
+        if let Some(x) = nums.last_mut()
+            && digits < 6
+        {
+            *x *= 10i64.pow(6 - digits);
+        }
+    }
+    if nums.len() > parts.len() {
+        return exec_err(format!("INTERVAL の量 {s} が単位 {} と合いません", parts.join("_")));
+    }
+    let mut out = vec![0; parts.len() - nums.len()];
+    out.extend(nums);
+    Ok((neg, out))
+}
+
 fn add_months(dt: i64, months: i64) -> i64 {
     let days = dt.div_euclid(DAY_US);
     let rest = dt.rem_euclid(DAY_US);
@@ -117,10 +172,20 @@ pub fn add_interval(v: &Value, n: &Value, unit: &str, sign: i64) -> Result<Value
         dt + sign * amount
     } else if let Some(m) = unit_months(&unit) {
         add_months(dt, sign * int_amount(n)? * m)
+    } else if let Some(parts) = compound_unit(&unit) {
+        // '1 2' DAY_HOUR・'1:30' HOUR_MINUTE・'2-6' YEAR_MONTH など
+        let (neg, nums) = compound_amount(n, &parts)?;
+        let sign = if neg { -sign } else { sign };
+        if unit == "YEAR_MONTH" {
+            add_months(dt, sign * (nums[0] * 12 + nums[1]))
+        } else {
+            let us: i64 = parts.iter().zip(&nums).map(|(p, x)| x * unit_us(p).unwrap()).sum();
+            dt + sign * us
+        }
     } else {
         return exec_err(format!("INTERVAL の単位 {unit} は使えません（YEAR・MONTH・DAY・HOUR・MINUTE・SECOND など）"));
     };
-    let day_unit = unit_months(&unit).is_some() || matches!(unit.as_str(), "DAY" | "WEEK");
+    let day_unit = unit_months(&unit).is_some() || matches!(unit.as_str(), "DAY" | "WEEK" | "YEAR_MONTH");
     Ok(if is_date_only(v) && day_unit {
         Value::Date(out.div_euclid(DAY_US))
     } else {
