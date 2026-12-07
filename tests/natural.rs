@@ -91,7 +91,6 @@ fn refuses_what_it_cannot_read() {
     let (_f, mut db) = setup();
     let err = |db: &mut Database, t: &str| db.natural_to_sql(t).unwrap_err().to_string();
     assert!(err(&mut db, "パイナップルの値段").contains("パイナップル"));
-    assert!(err(&mut db, "商品を全部消して").contains("見る・数える"));
     db.execute("CREATE TABLE 顧客 (番号 INT PRIMARY KEY, 名前 VARCHAR(20))").unwrap();
     // 表が 2 つあって、どちらか決められない
     assert!(err(&mut db, "名前の一覧").contains("決められません"));
@@ -126,4 +125,33 @@ fn joins_tables_by_foreign_keys() {
     assert!(sql(&mut db, "今月の注文の合計").starts_with("SELECT SUM(`金額`) AS `合計_金額` FROM `注文` WHERE `注文日` >="));
     assert_eq!(col(&mut db, "顧客ごとの注文の合計金額"), ["山田", "佐藤", "鈴木"]);
     assert_eq!(col(&mut db, "注文の金額が1000円以上の顧客の名前"), ["山田", "鈴木"]);
+}
+
+#[test]
+fn writes_wait_for_confirmation() {
+    let (_f, mut db) = setup();
+    let ask = |db: &mut Database, t: &str| db.ask(t).unwrap_or_else(|e| panic!("{t}\n→ {e}"));
+    // 変更：何行変わるかを見せて「はい」を待つ
+    let (sql, out) = ask(&mut db, "りんごの値段を150円に変更して");
+    assert_eq!(sql, "UPDATE `商品` SET `価格` = 150 WHERE `名前` = 'りんご'");
+    match out {
+        Output::Rows { rows, .. } => assert!(rows[0][0].to_string().starts_with("1 行を変更します")),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(col(&mut db, "りんごの値段は？"), ["120"]);
+    assert!(matches!(ask(&mut db, "はい").1, Output::Affected(1)));
+    assert_eq!(col(&mut db, "りんごの値段は？"), ["150"]);
+    // 削除：「いいえ」で取りやめ
+    let (sql, _) = ask(&mut db, "値段が70円未満の商品を削除");
+    assert_eq!(sql, "DELETE FROM `商品` WHERE `価格` < 70");
+    ask(&mut db, "いいえ");
+    assert_eq!(col(&mut db, "商品は全部で何件？"), ["7"]);
+    assert!(db.ask("はい").is_err());
+    // 追加
+    let (sql, _) = ask(&mut db, "商品に番号が8、名前がぶどう、値段が300で追加");
+    assert_eq!(sql, "INSERT INTO `商品` (`番号`, `名前`, `価格`) VALUES (8, 'ぶどう', 300)");
+    ask(&mut db, "はい。");
+    assert_eq!(col(&mut db, "ぶどうの値段"), ["300"]);
+    // 条件の無い削除・変更は受け付けない
+    assert!(db.ask("商品を全部消して").unwrap_err().to_string().contains("全部の行"));
 }

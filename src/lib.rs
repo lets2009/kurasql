@@ -90,6 +90,8 @@ pub struct Session {
     pub conn_id: u32,
     /// SET hakodb_exact_compare = 1：文字の = なども完全に一致で比べる
     pub exact_compare: bool,
+    /// 普段の言葉の書き換えで、「はい」を待っている SQL
+    pub pending_nl: Option<String>,
 }
 
 impl Default for Session {
@@ -111,6 +113,7 @@ impl Default for Session {
             seen: 0,
             conn_id: 0,
             exact_compare: false,
+            pending_nl: None,
         }
     }
 }
@@ -135,6 +138,8 @@ pub struct Database {
     table_commits: std::collections::HashMap<String, i64>,
     /// 確定した変更の記録（変更の通知）
     changes: notify::ChangeLog,
+    /// 普段の言葉の書き換え：何行が変わるかを数える SQL
+    nl_count: Option<String>,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
@@ -168,6 +173,7 @@ impl Database {
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
             changes: notify::ChangeLog::default(),
+            nl_count: None,
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -199,6 +205,7 @@ impl Database {
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
             changes: notify::ChangeLog::default(),
+            nl_count: None,
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,

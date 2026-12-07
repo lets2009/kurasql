@@ -51,7 +51,8 @@ enum Ph {
     Particle(&'static str),
     Filler,
     Sql,
-    Write,
+    /// 書き換え（DELETE・UPDATE・INSERT）
+    Write(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,13 +199,16 @@ const PHRASES: &[(&str, Ph)] = &[
     ("sqlにして", Ph::Sql),
     ("sqlで", Ph::Sql),
     ("sqlだと", Ph::Sql),
-    ("削除", Ph::Write),
-    ("消して", Ph::Write),
-    ("追加", Ph::Write),
-    ("登録", Ph::Write),
-    ("変更", Ph::Write),
-    ("更新", Ph::Write),
-    ("変えて", Ph::Write),
+    ("削除", Ph::Write("DELETE")),
+    ("消して", Ph::Write("DELETE")),
+    ("消す", Ph::Write("DELETE")),
+    ("追加", Ph::Write("INSERT")),
+    ("登録", Ph::Write("INSERT")),
+    ("入れて", Ph::Write("INSERT")),
+    ("変更", Ph::Write("UPDATE")),
+    ("更新", Ph::Write("UPDATE")),
+    ("変えて", Ph::Write("UPDATE")),
+    ("直して", Ph::Write("UPDATE")),
     ("抽出してほしい", Ph::Filler),
     ("抽出して", Ph::Filler),
     ("抽出", Ph::Filler),
@@ -633,9 +637,14 @@ impl Database {
         }
 
         // 3. 組み立てる
-        if toks.contains(&Tok::P(Ph::Write)) {
-            return exec_err("普段の言葉で書けるのは、今は見る・数えるだけです（追加・変更・削除は SQL で書いてください）");
+        let write: Option<&'static str> = toks.iter().find_map(|t| match t {
+            Tok::P(Ph::Write(w)) => Some(*w),
+            _ => None,
+        });
+        if write.is_some() && joined {
+            return exec_err("表をつないだ書き換えは、普段の言葉ではできません（SQL で書いてください）");
         }
+        let mut sets: Vec<(String, String)> = Vec::new();
         let mut q = Query { table: t.name.clone(), select: Vec::new(), conds: Vec::new(), or_next: false, group: Vec::new(), order: Vec::new(), limit: None };
         let colty = |n: &str| t.columns.iter().find(|c| c.name == n).map(|c| c.ty);
         let date_col = || -> Option<String> {
@@ -684,6 +693,37 @@ impl Database {
                         k = j + 1;
                         continue;
                     }
+                }
+                Tok::Col(ref c) if write == Some("UPDATE") && toks.get(k + 1) == Some(&Tok::P(Ph::Particle("を"))) && toks.get(k + 2).and_then(|x| lit(x, Some(c))).is_some() => {
+                    // 列 を 値 に（変更）
+                    let v = lit(&toks[k + 2], Some(c)).unwrap();
+                    let j = skip_unit(&toks, &mut used, k + 3);
+                    if toks.get(j) != Some(&Tok::P(Ph::Particle("に"))) {
+                        return exec_err(format!("{} を何に変えるのか分かりません（「{} を 150 に変更」のように書いてください）", bare(c), bare(c)));
+                    }
+                    sets.push((c.clone(), v));
+                    for x in &mut used[k..=j] {
+                        *x = true;
+                    }
+                    k = j + 1;
+                    continue;
+                }
+                Tok::Col(ref c) if write == Some("INSERT") => {
+                    // 列 [が・は・を] 値（追加）
+                    let mut j = k + 1;
+                    if matches!(toks.get(j), Some(Tok::P(Ph::Particle("が" | "は" | "を" | "に")))) {
+                        j += 1;
+                    }
+                    let Some(v) = toks.get(j).and_then(|x| lit(x, Some(c))) else {
+                        return exec_err(format!("{} に入れる値が分かりません（「{} が りんご」のように書いてください）", bare(c), bare(c)));
+                    };
+                    let j = skip_unit(&toks, &mut used, j + 1);
+                    sets.push((c.clone(), v));
+                    for x in &mut used[k..j] {
+                        *x = true;
+                    }
+                    k = j;
+                    continue;
                 }
                 Tok::Col(ref c) => {
                     used[k] = true;
@@ -975,7 +1015,7 @@ impl Database {
                         used[k] = true;
                     }
                 }
-                Tok::P(Ph::Particle(_) | Ph::Filler | Ph::ValUnit | Ph::Kara | Ph::Made | Ph::LimitUnit | Ph::Sql | Ph::Group) => used[k] = true,
+                Tok::P(Ph::Particle(_) | Ph::Filler | Ph::ValUnit | Ph::Kara | Ph::Made | Ph::LimitUnit | Ph::Sql | Ph::Group | Ph::Write(_)) => used[k] = true,
                 _ => {}
             }
             k += 1;
@@ -994,6 +1034,36 @@ impl Database {
             .collect();
         if !left.is_empty() {
             return exec_err(format!("{} が分かりませんでした（表 {} の列の値でも、言い回しでもありません）", left.join("・"), t.name));
+        }
+
+        // 4. SQL にする（書き換え）
+        self.nl_count = None;
+        if let Some(w) = write {
+            let wh = if q.conds.is_empty() { String::new() } else { format!(" WHERE {}", q.conds.join("")) };
+            let tn = quote_ident(&main.name);
+            return match w {
+                "INSERT" => {
+                    if sets.is_empty() {
+                        return exec_err("何を追加するのか分かりません（「名前が りんご、値段が 120 で追加」のように書いてください）");
+                    }
+                    let cols: Vec<String> = sets.iter().map(|(c, _)| quote_ident(c)).collect();
+                    let vals: Vec<String> = sets.iter().map(|(_, v)| v.clone()).collect();
+                    Ok(format!("INSERT INTO {tn} ({}) VALUES ({})", cols.join(", "), vals.join(", ")))
+                }
+                _ if q.conds.is_empty() => exec_err("どの行かの条件が無いので、全部の行が変わってしまいます（普段の言葉では受け付けません。SQL で書いてください）"),
+                "UPDATE" => {
+                    if sets.is_empty() {
+                        return exec_err("何をどう変えるのか分かりません（「値段 を 150 に変更」のように書いてください）");
+                    }
+                    self.nl_count = Some(format!("SELECT COUNT(*) FROM {tn}{wh}"));
+                    let st: Vec<String> = sets.iter().map(|(c, v)| format!("{} = {v}", quote_ident(c))).collect();
+                    Ok(format!("UPDATE {tn} SET {}{wh}", st.join(", ")))
+                }
+                _ => {
+                    self.nl_count = Some(format!("SELECT COUNT(*) FROM {tn}{wh}"));
+                    Ok(format!("DELETE FROM {tn}{wh}"))
+                }
+            };
         }
 
         // 4. SQL にする
@@ -1061,10 +1131,48 @@ impl Database {
 
     /// 普段の言葉の文を実行する。（解釈した SQL, 結果）
     pub fn ask(&mut self, text: &str) -> Result<(String, Output)> {
+        // 確かめ中の書き換えへの返事
+        let answer: String = fold(text).chars().filter(|c| !matches!(c, '。' | '.' | '！' | '!' | '、' | ' ' | '　')).collect();
+        const YES: &[&str] = &["はい", "実行", "実行して", "ok", "おk", "お願いします", "おねがいします", "yes", "いいよ", "どうぞ", "やって"];
+        const NO: &[&str] = &["いいえ", "やめる", "やめて", "やめます", "きゃんせる", "no", "とりけし", "取り消し", "中止"];
+        if YES.iter().any(|y| fold(y) == answer) {
+            let Some(sql) = self.session.pending_nl.take() else {
+                return exec_err("確かめ中の書き換えがありません");
+            };
+            let st = crate::parser::parse(&sql)?.pop().ok_or_else(|| DbError::Exec("SQL を作れませんでした".into()))?;
+            let out = self.execute_statement(st)?;
+            self.session.warnings.insert(0, format!("実行：{sql}"));
+            return Ok((sql, out));
+        }
+        if NO.iter().any(|y| fold(y) == answer) {
+            return Ok(match self.session.pending_nl.take() {
+                Some(sql) => (sql, Output::Message("取りやめました".into())),
+                None => (String::new(), Output::Message("確かめ中の書き換えはありません".into())),
+            });
+        }
         let only_sql = fold(text).contains("sql");
         let sql = self.natural_to_sql(text)?;
         if only_sql {
             return Ok((sql.clone(), Output::Rows { columns: vec!["SQL".into()], rows: vec![vec![Value::Text(sql)]] }));
+        }
+        // 書き換えは、すぐには実行しない。何行が変わるかを見せて、返事（はい・いいえ）を待つ
+        let verb = ["DELETE", "UPDATE", "INSERT"].into_iter().find(|w| sql.starts_with(w));
+        if let Some(verb) = verb {
+            let n = match self.nl_count.take() {
+                Some(c) => match crate::parser::parse(&c)?.pop() {
+                    Some(Statement::Select(s)) => self.query(*s)?.1.first().and_then(|r| r.first()).map(|v| v.to_string()).unwrap_or_default(),
+                    _ => String::new(),
+                },
+                None => "1".into(),
+            };
+            let what = match verb {
+                "DELETE" => "削除",
+                "UPDATE" => "変更",
+                _ => "追加",
+            };
+            let msg = format!("{n} 行を{what}します。よければ「はい」、やめるなら「いいえ」と送ってください");
+            self.session.pending_nl = Some(sql.clone());
+            return Ok((sql.clone(), Output::Rows { columns: vec!["確認".into(), "SQL".into()], rows: vec![vec![Value::Text(msg), Value::Text(sql)]] }));
         }
         let mut st = crate::parser::parse(&sql)?;
         let Some(st) = st.pop() else { return Err(DbError::Exec("SQL を作れませんでした".into())) };

@@ -313,13 +313,17 @@ fn run_sql(db: &mut Database, sql: &str, _interactive: bool) -> bool {
         return match db.ask(sql) {
             Ok((q, out)) => {
                 let secs = start.elapsed().as_secs_f64();
-                println!("解釈：{q}");
+                if !q.is_empty() {
+                    println!("解釈：{q}");
+                }
                 match out {
                     Output::Rows { columns, rows } if !rows.is_empty() => {
                         println!("{}", render_table(&columns, &rows));
                         println!("{} 行（{secs:.3} 秒）\n", rows.len());
                     }
-                    _ => println!("結果は 0 行です（{secs:.3} 秒）\n"),
+                    Output::Rows { .. } => println!("結果は 0 行です（{secs:.3} 秒）\n"),
+                    Output::Affected(n) => println!("OK：{n} 行に反映しました（{secs:.3} 秒）\n"),
+                    Output::Message(m) => println!("OK：{m}\n"),
                 }
                 true
             }
