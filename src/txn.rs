@@ -11,6 +11,7 @@ use crate::error::{DbError, Result};
 use crate::executor::{read_version, unindex_version, CURRENT, VIEWER};
 use crate::heap::{self, RowId};
 use crate::time;
+use crate::value::Value;
 use crate::Database;
 use std::collections::HashSet;
 
@@ -64,6 +65,8 @@ pub struct TxnState {
     pub(crate) isolation: Option<u8>,
     /// 書き込んだ行の主キー（表の名前（小文字）, キー）。REPEATABLE READ では、この行の古い版を見せない
     pub(crate) rows: Vec<(String, Vec<u8>)>,
+    /// 表の形を変えた表と、変え方（変更の通知用）
+    pub(crate) ddl: Vec<(String, &'static str)>,
 }
 
 impl TxnState {
@@ -80,6 +83,22 @@ pub(crate) struct TxnTable {
     pub next: i64,
     /// ひとり占めしているトランザクション
     pub exclusive: Option<i64>,
+}
+
+/// 表の形を変える文の、対象の表と変え方（変更の通知用）
+pub(crate) fn ddl_targets(st: &crate::ast::Statement) -> Vec<(String, &'static str)> {
+    use crate::ast::Statement as S;
+    match st {
+        S::CreateTable(ct) => vec![(ct.name.clone(), "create")],
+        S::DropTable { names, .. } => names.iter().map(|n| (n.clone(), "drop")).collect(),
+        S::AlterTable { table, .. } => vec![(table.clone(), "alter")],
+        S::RenameTable(pairs) => pairs.iter().flat_map(|(a, b)| [(a.clone(), "rename"), (b.clone(), "rename")]).collect(),
+        S::Truncate(t) => vec![(t.clone(), "truncate")],
+        S::CreateIndex { table, .. } => vec![(table.clone(), "alter")],
+        S::DropIndex { table: Some(t), .. } => vec![(t.clone(), "alter")],
+        S::Maintain { tables, .. } => tables.iter().map(|t| (t.clone(), "optimize")).collect(),
+        _ => vec![("*".into(), "schema")],
+    }
 }
 
 /// 表の形を変える文か（ひとり占めが要る）
@@ -173,11 +192,24 @@ impl Database {
     }
 
     /// 1 つの版を確定する（-番号 を時刻に）
-    fn finalize_version(&mut self, ti: usize, rid: RowId, me: i64, ts: i64) -> Result<()> {
+    fn finalize_version(&mut self, ti: usize, rid: RowId, me: i64, ts: i64, col: &mut crate::notify::Collect) -> Result<()> {
         let Some(r) = read_version(&mut self.pager, &self.catalog.tables[ti], rid)? else { return Ok(()) };
         let (mine_in, mine_out) = (r.since == -me, r.until == -me);
         if !mine_in && !mine_out {
             return Ok(());
+        }
+        // 変更の通知用に、主キーと「入れた・終わらせた」を集める（入れて終わらせた版は数えない）
+        if !(mine_in && mine_out) {
+            let t = &self.catalog.tables[ti];
+            let pk = t.primary().map(|p| {
+                let v = if p.columns.len() == 1 {
+                    r.vals[p.columns[0]].clone()
+                } else {
+                    Value::Json(crate::json::Json::Arr(p.columns.iter().map(|&c| crate::eval::json_val(&r.vals[c])).collect()).text())
+                };
+                (crate::executor::key_prefix(&r.vals, &p.columns), v)
+            });
+            col.add(&t.name, pk, mine_in, mine_out);
         }
         if mine_out {
             // 終わらせた版のインデックスは、ここで消す。履歴のインデックスへ移す
@@ -219,6 +251,8 @@ impl Database {
             let ts = time::now_micros().max(self.pager.last_ts() + 1);
             self.pager.set_last_ts(ts);
             let touches = std::mem::take(&mut self.session.txn.touches);
+            let mut col = crate::notify::Collect::default();
+            let schema = std::mem::take(&mut self.session.txn.ddl);
             if self.session.txn.exclusive_at.is_some() {
                 // 表の形を変えた（作り直した表は行の位置が変わる）：書いた表を読み直して確定する
                 let mut names: Vec<String> = touches.iter().map(|t| self.current_name(&t.table)).collect();
@@ -239,7 +273,7 @@ impl Database {
                         .map(|(rid, _)| rid)
                         .collect();
                     for rid in rids {
-                        self.finalize_version(ti, rid, me, ts)?;
+                        self.finalize_version(ti, rid, me, ts, &mut col)?;
                     }
                 }
             } else {
@@ -249,7 +283,7 @@ impl Database {
                         continue;
                     }
                     let Some(ti) = self.catalog.find(&t.table) else { continue };
-                    self.finalize_version(ti, t.rid, me, ts)?;
+                    self.finalize_version(ti, t.rid, me, ts, &mut col)?;
                 }
             }
             // REPEATABLE READ の見る時点より後に変わった表は、インデックスに古い版が無いので全件を読む
@@ -259,6 +293,7 @@ impl Database {
             for n in names {
                 self.table_commits.insert(n, ts);
             }
+            self.record_changes(col, ts, schema);
             self.catalog.save(&mut self.pager)?;
         }
         self.finish_txn();

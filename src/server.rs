@@ -547,7 +547,7 @@ impl Conn {
             shared,
             id,
             caps: 0,
-            session: Session::default(),
+            session: Session { conn_id: id, ..Session::default() },
             in_txn: false,
             stmts: HashMap::new(),
             next_stmt: 1,
@@ -891,6 +891,20 @@ impl Conn {
             std::mem::swap(&mut rdb.session, &mut self.session);
             return r;
         }
+        // WAIT FOR CHANGES：登録した表に変更が来るまで待つ（既定 60 秒。0 は待たない）
+        if let Statement::WaitChanges(t) = &st {
+            let deadline = Instant::now() + Duration::from_secs_f64(t.unwrap_or(60.0).min(86_400.0));
+            loop {
+                let (ready, listening) = self.with_db(|db| (db.has_changes(), !db.session.listen.is_empty()))?;
+                let now = Instant::now();
+                if ready || !listening || now >= deadline {
+                    break;
+                }
+                let g = self.shared.waits.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.shared.released.wait_timeout(g, (deadline - now).min(Duration::from_millis(200)));
+            }
+            return self.with_db(|db| db.execute_statement(st))?;
+        }
         // ほかのトランザクションが使っている行に当たったら、終わるのを待ってやり直す
         let deadline = Instant::now() + self.shared.cfg.lock_wait;
         loop {
@@ -1230,7 +1244,7 @@ impl Conn {
                 0x1f => {
                     // COM_RESET_CONNECTION
                     self.cleanup();
-                    self.session = Session::default();
+                    self.session = Session { conn_id: self.id, ..Session::default() };
                     self.stmts.clear();
                     self.send_ok(0, 0, false)?;
                 }

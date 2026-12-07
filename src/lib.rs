@@ -29,6 +29,7 @@ pub(crate) mod sha;
 pub mod time;
 pub mod value;
 mod viewdml;
+mod notify;
 pub mod txn;
 mod jsontable;
 mod fulltext;
@@ -81,6 +82,11 @@ pub struct Session {
     pub isolation: u8,
     /// SET TRANSACTION ISOLATION LEVEL（SESSION なし）：次のトランザクションだけの分離レベル
     pub next_isolation: Option<u8>,
+    /// LISTEN した表（小文字。"*" は全部）と、見たところまでの通知の番号
+    pub listen: Vec<String>,
+    pub seen: u64,
+    /// 接続の番号（サーバーが付ける。通知の「自分の変更か」に使う）
+    pub conn_id: u32,
 }
 
 impl Default for Session {
@@ -98,6 +104,9 @@ impl Default for Session {
             txn: txn::TxnState::default(),
             isolation: txn::REPEATABLE_READ,
             next_isolation: None,
+            listen: Vec::new(),
+            seen: 0,
+            conn_id: 0,
         }
     }
 }
@@ -120,6 +129,8 @@ pub struct Database {
     share_locks: std::collections::HashMap<(String, heap::RowId), std::collections::HashSet<i64>>,
     /// 表ごとの最後の確定の時刻（REPEATABLE READ で古い時点を読むとき、インデックスを使えるか）
     table_commits: std::collections::HashMap<String, i64>,
+    /// 確定した変更の記録（変更の通知）
+    changes: notify::ChangeLog,
     /// 実行中の WITH の表
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
@@ -152,6 +163,7 @@ impl Database {
             locks: std::collections::HashMap::new(),
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
+            changes: notify::ChangeLog::default(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -182,6 +194,7 @@ impl Database {
             locks: std::collections::HashMap::new(),
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
+            changes: notify::ChangeLog::default(),
             ctes: Vec::new(),
             notes: None,
             view_depth: 0,
@@ -310,6 +323,9 @@ impl Database {
                 self.rollback_txn()?;
                 Ok(Output::Message("取り消しました".into()))
             }
+            Statement::Listen(t) => self.listen(t),
+            Statement::Unlisten(t) => self.unlisten(t),
+            Statement::ShowChanges | Statement::WaitChanges(_) => Ok(self.show_changes()),
             Statement::Savepoint(name) => {
                 let t = &mut self.session.txn;
                 if t.in_txn {
@@ -380,7 +396,14 @@ impl Database {
                 let mark = self.session.txn.touches.len();
                 let rows_mark = self.session.txn.rows.len();
                 self.pager.begin_statement();
+                let ddl = if txn::is_ddl(&stmt) { txn::ddl_targets(&stmt) } else { Vec::new() };
                 let res = self.run(stmt);
+                if res.is_ok() {
+                    for (t, k) in ddl {
+                        let t = self.norm_table(&t).unwrap_or(t).to_lowercase();
+                        self.session.txn.ddl.push((t, k));
+                    }
+                }
                 match res {
                     Ok(o) => {
                         self.pager.end_statement();

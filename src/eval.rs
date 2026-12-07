@@ -967,7 +967,7 @@ fn json_path(v: &Value) -> Result<Vec<json::Step>> {
 }
 
 /// 値を JSON に入れるとき：JSON 型ならそのまま、文字列は文字列として
-fn json_val(v: &Value) -> Json {
+pub(crate) fn json_val(v: &Value) -> Json {
     to_json(v)
 }
 

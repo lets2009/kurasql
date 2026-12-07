@@ -38,6 +38,14 @@ pub enum Statement {
     LoadData(Box<LoadData>),
     /// 直前の文の警告
     ShowWarnings,
+    /// LISTEN 表, ...（"*" は全部）
+    Listen(Vec<String>),
+    /// UNLISTEN 表, ... ／ UNLISTEN *（None は全部）
+    Unlisten(Option<Vec<String>>),
+    /// SHOW CHANGES
+    ShowChanges,
+    /// WAIT FOR CHANGES [TIMEOUT 秒]
+    WaitChanges(Option<f64>),
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
     Maintain { op: String, tables: Vec<String> },
     ShowVariables,

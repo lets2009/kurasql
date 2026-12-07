@@ -38,6 +38,30 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
   - 確定の反映（ファイルへの書き込み）の間だけ、読み取りは少し待つ。半端な状態は見えない
 - エラー番号は MySQL と同じ（1062 重複・1146 表が無い・1452 外部キー など）なので、アプリのエラー処理がそのまま効く
 
+### 変更の通知（hakodb 独自）
+
+ほかの接続が表を変えたら知らせてもらう。キャッシュの消し直しや画面の自動更新に使える。
+
+```sql
+LISTEN orders, items;            -- LISTEN * は全部の表
+WAIT FOR CHANGES TIMEOUT 30;     -- 変更が来るまで待って返す（来なければ 30 秒で空を返す）
+SHOW CHANGES;                    -- 待たずに、前回見た後の変更を返す
+UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つだけ）
+```
+
+| 列 | 中身 |
+|---|---|
+| `seq`・`committed_at` | 通知の番号・確定した時刻 |
+| `table_name`・`kind` | 表と種類（`data`、表の形の変更なら `create`・`alter`・`drop`・`truncate`・`rename`・`optimize`） |
+| `inserted`・`updated`・`deleted` | 行の数 |
+| `keys` | 主キー（JSON。`{"inserted": [3], "updated": [2], "deleted": [1]}`、種類ごとに 100 件まで） |
+| `own` | 自分の接続の変更か |
+
+- 確定した変更だけを、確定ごと・表ごとに知らせる（取り消した変更は知らせない）
+- 通知はメモリに 1 万件まで覚える（サーバーを止めると消える）。登録した時より前の変更は知らせない
+- 主キーの無い表は、入れた数・消した数だけ（更新は両方に数える）
+- MySQL の通信方式にはサーバーから知らせる手段が無いので、`WAIT FOR CHANGES` で待つ（ロングポーリング）。待っている間もほかの接続は止まらない
+
 ## SQL の対応状況
 
 方針：**MySQL 8 の SQL をおおむね全部使えるようにする**。この表で、済んだもの・まだのものを管理する。
@@ -75,7 +99,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
 | 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
 | 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ） |
-| hakodb 独自 | 履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
+| hakodb 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES`・`WAIT FOR CHANGES [TIMEOUT 秒]`）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
 
@@ -167,10 +191,9 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 変更の通知、日本語 SQL（独自機能の候補から） |
+| 次 | 日本語 SQL（独自機能の候補から） |
 
 ## 独自機能の候補（履歴の次）
 
 - **JSON 列**：`data->'$.name'` のように中身で検索
 - **日本語 SQL**：`選ぶ 名前 から 商品 条件 価格 > 100` のような書き方
-- **変更の通知**：テーブルが変わったらプログラムに知らせる

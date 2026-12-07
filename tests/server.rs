@@ -555,3 +555,61 @@ fn concurrent_transfers_keep_the_total() {
     eprintln!("デッドロックで取り消し：{dead} 回");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn change_notifications() {
+    let (port, dir) = start("", Duration::from_secs(5));
+    let mut a = Client::connect(port, "root", "", "app").unwrap();
+    let mut b = Client::connect(port, "root", "", "app").unwrap();
+    a.one("CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20)); CREATE TABLE other (x INT)");
+    a.one("LISTEN item");
+    // 待っている間に B が変えると、すぐに返る
+    let h = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let r = a.one("WAIT FOR CHANGES TIMEOUT 10");
+        (a, r, t0.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    b.one("INSERT INTO other VALUES (1)");
+    std::thread::sleep(Duration::from_millis(200));
+    b.one("INSERT INTO item VALUES (1, 'a'), (2, 'b')");
+    let (mut a, r, took) = h.join().unwrap();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    match r {
+        Reply::Rows { columns, rows } => {
+            assert_eq!(columns[2], "table_name");
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0][2].as_deref(), Some("item"));
+            assert_eq!(rows[0][4].as_deref(), Some("2"));
+            assert!(rows[0][7].as_deref().unwrap().contains("[1, 2]"));
+            assert_eq!(rows[0][8].as_deref(), Some("0"));
+        }
+        r => panic!("{r:?}"),
+    }
+    // 何も無ければ時間まで待って空で返る
+    let t0 = Instant::now();
+    match a.one("WAIT FOR CHANGES TIMEOUT 0.3") {
+        Reply::Rows { rows, .. } => assert!(rows.is_empty()),
+        r => panic!("{r:?}"),
+    }
+    assert!(t0.elapsed() >= Duration::from_millis(250));
+    // 自分の変更には own = 1。更新・削除と表の形の変更も
+    a.one("UPDATE item SET name = 'B' WHERE id = 2");
+    b.one("DELETE FROM item WHERE id = 1");
+    b.one("ALTER TABLE item ADD COLUMN x INT");
+    match a.one("SHOW CHANGES") {
+        Reply::Rows { rows, .. } => {
+            let got: Vec<(String, String, String)> = rows
+                .iter()
+                .map(|r| (r[3].clone().unwrap(), r[8].clone().unwrap(), r[7].clone().unwrap_or_default()))
+                .collect();
+            assert_eq!(got.len(), 3, "{got:?}");
+            assert_eq!((got[0].0.as_str(), got[0].1.as_str()), ("data", "1"));
+            assert!(got[0].2.contains("\"updated\": [2]"));
+            assert!(got[1].2.contains("\"deleted\": [1]"));
+            assert_eq!(got[2].0, "alter");
+        }
+        r => panic!("{r:?}"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

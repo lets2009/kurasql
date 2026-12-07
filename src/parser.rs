@@ -396,6 +396,31 @@ impl Parser {
         if self.eat_kw("LOAD") {
             return self.load_data();
         }
+        if self.eat_kw("LISTEN") {
+            return Ok(Statement::Listen(self.listen_names()?));
+        }
+        if self.eat_kw("UNLISTEN") {
+            if self.eat(&Token::Star) || matches!(self.peek(), Token::Semi | Token::Eof) {
+                return Ok(Statement::Unlisten(None));
+            }
+            return Ok(Statement::Unlisten(Some(self.listen_names()?)));
+        }
+        if self.is_kw("WAIT") && self.is_kw_at(1, "FOR") {
+            self.advance();
+            self.advance();
+            self.expect_kw("CHANGES")?;
+            let t = if self.eat_kw("TIMEOUT") {
+                Some(match self.advance() {
+                    Token::Int(i) if i >= 0 => i as f64,
+                    Token::Real(r) if r >= 0.0 => r,
+                    Token::Dec(d) => d.parse().unwrap_or(0.0),
+                    t => return syntax_err(format!("TIMEOUT の後は秒数にしてください（'{t}'）")),
+                })
+            } else {
+                None
+            };
+            return Ok(Statement::WaitChanges(t));
+        }
         if self.eat_kw("VACUUM") {
             return Ok(Statement::Maintain { op: "OPTIMIZE".into(), tables: Vec::new() });
         }
@@ -622,6 +647,9 @@ impl Parser {
         }
         if self.eat_kw("WARNINGS") {
             return Ok(Statement::ShowWarnings);
+        }
+        if self.eat_kw("CHANGES") {
+            return Ok(Statement::ShowChanges);
         }
         if self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
             || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS")
@@ -866,6 +894,21 @@ impl Parser {
             self.expect_kw("OPTION")?;
         }
         Ok(Statement::CreateView { name, columns, query: Box::new(query), sql, or_replace, check_option })
+    }
+
+    /// LISTEN の表の名前（* は全部）
+    fn listen_names(&mut self) -> Result<Vec<String>> {
+        if self.eat(&Token::Star) {
+            return Ok(vec!["*".into()]);
+        }
+        let mut v = Vec::new();
+        loop {
+            v.push(self.table_name()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(v)
     }
 
     /// LOAD DATA [LOCAL] INFILE 'ファイル' [REPLACE | IGNORE] INTO TABLE 表 [FIELDS ...] [LINES ...] [IGNORE n LINES] [(列, @変数)] [SET ...]
