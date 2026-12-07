@@ -470,3 +470,52 @@ fn update_delete_ignore_and_warnings() {
         .unwrap();
     assert_eq!(rows(&mut db, "SHOW WARNINGS")[0][1], int(1062));
 }
+
+#[test]
+fn hashes_json_table_and_lateral() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT MD5('abc'), SHA1('日本'), CRC32('abc'), SHA2('abc', 224), SHA2('abc', 7), MD5(NULL)"),
+        vec![vec![
+            text("900150983cd24fb0d6963f7d28e17f72"),
+            text("44da6bbcf285cdb317aa91174217990d1b94d64d"),
+            int(891568578),
+            text("23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"),
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+    assert_eq!(one(&mut db, "SELECT SHA2('abc', 512)").to_string().len(), 128);
+    db.execute(
+        r#"CREATE TABLE o (id INT PRIMARY KEY, doc JSON);
+           INSERT INTO o VALUES (1, '{"who":"山田","items":[{"sku":"A","qty":2,"tags":["x","y"]},{"sku":"B","qty":"3"}]}'), (2, '{"items":[]}'), (3, NULL);
+           CREATE TABLE d (id INT PRIMARY KEY, name VARCHAR(10));
+           CREATE TABLE e (id INT, d_id INT, sal INT);
+           INSERT INTO d VALUES (1,'dev'),(2,'ops'),(3,'hr');
+           INSERT INTO e VALUES (1,1,300),(2,1,500),(3,2,200),(4,1,400);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, r#"SELECT o.id, j.* FROM o, JSON_TABLE(o.doc, '$.items[*]' COLUMNS (n FOR ORDINALITY, sku VARCHAR(5) PATH '$.sku', qty INT PATH '$.qty', has_tags INT EXISTS PATH '$.tags', note VARCHAR(10) PATH '$.note' DEFAULT '"なし"' ON EMPTY, NESTED PATH '$.tags[*]' COLUMNS (tag VARCHAR(5) PATH '$'))) AS j ORDER BY o.id, j.n, tag"#),
+        vec![
+            vec![int(1), int(1), text("A"), int(2), int(1), text("なし"), text("x")],
+            vec![int(1), int(1), text("A"), int(2), int(1), text("なし"), text("y")],
+            vec![int(1), int(2), text("B"), int(3), int(0), text("なし"), Value::Null],
+        ]
+    );
+    assert_eq!(
+        col(&mut db, "SELECT j.sku FROM o LEFT JOIN JSON_TABLE(o.doc, '$.items[*]' COLUMNS (sku VARCHAR(5) PATH '$.sku')) AS j ON TRUE ORDER BY o.id, j.sku"),
+        ["A", "B", "NULL", "NULL"]
+    );
+    assert_eq!(col(&mut db, "SELECT v FROM JSON_TABLE('[1,2,3]', '$[*]' COLUMNS (v INT PATH '$')) AS t WHERE v > 1"), ["2", "3"]);
+    assert!(err(&mut db, "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT PATH '$.x' DEFAULT 'なし' ON EMPTY)) AS t").contains("JSON"));
+    assert_eq!(
+        rows(&mut db, "SELECT d.name, top.id FROM d, LATERAL (SELECT id, sal FROM e WHERE e.d_id = d.id ORDER BY sal DESC LIMIT 2) AS top ORDER BY d.name, top.sal DESC"),
+        vec![vec![text("dev"), int(2)], vec![text("dev"), int(4)], vec![text("ops"), int(3)]]
+    );
+    assert_eq!(
+        col(&mut db, "SELECT x.c FROM d LEFT JOIN LATERAL (SELECT COUNT(*) AS c FROM e WHERE e.d_id = d.id) AS x ON TRUE ORDER BY d.id"),
+        ["3", "1", "0"]
+    );
+}

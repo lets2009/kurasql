@@ -250,3 +250,25 @@ fn multi_table_update_delete() {
     // 履歴にも残る
     assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM emp ALL VERSIONS WHERE id = 1"), vec!["3"]);
 }
+
+#[test]
+fn range_offsets() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    ok(
+        &mut db,
+        "CREATE TABLE s (d DATE, v INT, x INT);
+         INSERT INTO s VALUES ('2026-12-01',10,1),('2026-12-02',20,2),('2026-12-04',40,4),('2026-12-08',80,8),('2026-12-08',5,8),(NULL,1,NULL);",
+    );
+    // MySQL 8.0 と照らし合わせた結果
+    assert_eq!(
+        lines(&mut db, "SELECT x, SUM(v) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) a, MAX(v) OVER (ORDER BY d DESC RANGE BETWEEN CURRENT ROW AND INTERVAL 3 DAY FOLLOWING) b, FIRST_VALUE(v) OVER (ORDER BY x RANGE 3 PRECEDING) c FROM s ORDER BY x, v"),
+        ["NULL|1|1|1", "1|30|10|10", "2|30|20|10", "4|60|40|10", "8|85|80|80", "8|85|80|80"]
+    );
+    assert_eq!(
+        lines(&mut db, "SELECT SUM(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL 2 DAY PRECEDING AND CURRENT ROW) FROM s ORDER BY d, v"),
+        ["1", "10", "30", "60", "85", "85"]
+    );
+    assert!(err(&mut db, "SELECT SUM(v) OVER (ORDER BY d, v RANGE 1 PRECEDING) FROM s").contains("ORDER BY を 1 つ"));
+    assert!(err(&mut db, "SELECT SUM(v) OVER (ORDER BY x RANGE 'a' PRECEDING) FROM s").contains("RANGE の幅"));
+}

@@ -279,6 +279,8 @@ struct Src {
 enum SrcData {
     Table { ti: usize, ver: Version },
     Rows(Rows),
+    /// 左の行ごとに作る（LATERAL・JSON_TABLE）
+    Lateral(Source),
 }
 
 /// 2 つの表を結合する
@@ -835,6 +837,19 @@ impl Database {
                 let scope = Scope::named(Some(&alias), h);
                 (alias, scope, SrcData::Rows(rows))
             }
+            Source::Lateral(q) => {
+                let alias = f.alias.unwrap_or_default();
+                let h = self.headers_of(&q, &[]);
+                let scope = Scope::named(Some(&alias), h);
+                (alias, scope, SrcData::Lateral(Source::Lateral(q)))
+            }
+            Source::JsonTable(jt) => {
+                let alias = f.alias.unwrap_or_default();
+                let mut h = Vec::new();
+                crate::jsontable::headers(&jt.columns, &mut h);
+                let scope = Scope::named(Some(&alias), h);
+                (alias, scope, SrcData::Lateral(Source::JsonTable(jt)))
+            }
         };
         Ok(Src {
             alias,
@@ -923,6 +938,10 @@ impl Database {
         let n = srcs.len();
         let mut nullable = vec![false; n];
         for j in 0..n {
+            // 左の行ごとに作る表には、条件を先に当てない
+            if matches!(srcs[j].data, SrcData::Lateral(_)) {
+                nullable[j] = true;
+            }
             match srcs[j].join {
                 JoinKind::Left => nullable[j] = true,
                 JoinKind::Right => nullable[..j].iter_mut().for_each(|x| *x = true),
@@ -999,6 +1018,7 @@ impl Database {
                     notes.push(format!("{} を読む（サブクエリ・WITH）", src.alias));
                     std::mem::take(r)
                 }
+                SrcData::Lateral(_) => Vec::new(),
             };
             let rows = match &cond {
                 None => rows,
@@ -1016,17 +1036,25 @@ impl Database {
         }
 
         // 5. 結合
-        let mut loaded = loaded.into_iter();
-        let (mut scope, mut rows) = match loaded.next() {
-            Some(r) => (srcs[0].scope.clone(), r),
-            None => (Scope::default(), vec![Vec::new()]),
-        };
-        for (j, right) in loaded.enumerate() {
-            let src = &mut srcs[j + 1];
+        let mut scope = Scope::default();
+        let mut rows: Rows = vec![Vec::new()];
+        for (j, right) in loaded.into_iter().enumerate() {
+            let src = &mut srcs[j];
             let kind = if src.join == JoinKind::Inner && src.on.is_none() { JoinKind::Cross } else { src.join };
-            let mut note = String::new();
-            rows = join(&scope, rows, &src.scope, right, kind, src.on.take(), &mut note)?;
-            notes.push(format!("{} と結合：{note}", src.alias));
+            if let SrcData::Lateral(ls) = &src.data {
+                if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    return exec_err(format!("{} には RIGHT JOIN・FULL JOIN は使えません（LEFT JOIN か , で）", src.alias));
+                }
+                let ls = ls.clone();
+                rows = self.lateral_join(&scope, rows, &src.scope, &ls, kind, src.on.take())?;
+                notes.push(format!("{} を左の行ごとに作る", src.alias));
+            } else if j == 0 {
+                rows = right;
+            } else {
+                let mut note = String::new();
+                rows = join(&scope, rows, &src.scope, right, kind, src.on.take(), &mut note)?;
+                notes.push(format!("{} と結合：{note}", src.alias));
+            }
             scope = scope.concat(&src.scope);
         }
         if let Some(ns) = &mut self.notes {
@@ -1037,6 +1065,58 @@ impl Database {
         let rest = and_all(rest);
         let needs_sub = s.exprs().iter().any(|e| e.has_subquery()) || rest.as_ref().is_some_and(|e| e.has_subquery());
         self.with_sub(needs_sub, |sub| finish(&s, &scope, rows, rest, sub))
+    }
+
+    /// LATERAL・JSON_TABLE：左の行ごとに右の行を作ってつなぐ
+    fn lateral_join(&mut self, lscope: &Scope, left: Rows, rscope: &Scope, src: &Source, kind: JoinKind, on: Option<Expr>) -> Result<Rows> {
+        let combined = lscope.concat(rscope);
+        let rn = rscope.cols.len();
+        let mut cache: HashMap<Vec<u8>, Rows> = HashMap::new();
+        let mut out = Vec::new();
+        for l in left {
+            let right: Rows = match src {
+                Source::JsonTable(jt) => {
+                    let doc = eval(&jt.expr, &Ctx::row(lscope, &l, None))?;
+                    crate::jsontable::rows(&doc, jt)?
+                }
+                Source::Lateral(q) => {
+                    let mut q2 = (**q).clone();
+                    let mut used = Vec::new();
+                    self.bind_outer(&mut q2, lscope, &l, &mut Vec::new(), &mut used)?;
+                    let key = key_of(&used);
+                    match cache.get(&key) {
+                        Some(r) => r.clone(),
+                        None => {
+                            let notes = self.notes.take();
+                            let r = self.query(q2);
+                            self.notes = notes;
+                            let rows = r.map_err(wrap_sub)?.1;
+                            cache.insert(key, rows.clone());
+                            rows
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let mut matched = false;
+            for r in right {
+                let mut row = l.clone();
+                row.extend(r);
+                if let Some(c) = &on
+                    && !is_true(&eval(c, &Ctx::row(&combined, &row, None))?)
+                {
+                    continue;
+                }
+                matched = true;
+                out.push(row);
+            }
+            if !matched && kind == JoinKind::Left {
+                let mut row = l;
+                row.extend(vec![Value::Null; rn]);
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     // ---------- サブクエリ ----------
@@ -1219,6 +1299,13 @@ impl Database {
             }
         }
         inner.push(self.scope_of_from(&q.from, &local));
+        for f in &mut q.from {
+            match &mut f.source {
+                Source::Lateral(sq) => self.bind_outer(sq, outer, row, inner, used)?,
+                Source::JsonTable(jt) => self.bind_expr(&mut jt.expr, outer, row, inner, used)?,
+                _ => {}
+            }
+        }
         for e in q.exprs_mut() {
             self.bind_expr(e, outer, row, inner, used)?;
         }
@@ -1290,7 +1377,12 @@ impl Database {
                     };
                     (alias, names)
                 }
-                Source::Subquery(q) => (f.alias.clone().unwrap_or_default(), self.headers_of(q, local)),
+                Source::Subquery(q) | Source::Lateral(q) => (f.alias.clone().unwrap_or_default(), self.headers_of(q, local)),
+                Source::JsonTable(jt) => {
+                    let mut h = Vec::new();
+                    crate::jsontable::headers(&jt.columns, &mut h);
+                    (f.alias.clone().unwrap_or_default(), h)
+                }
             };
             scope = scope.concat(&Scope::named(Some(&alias), names));
         }

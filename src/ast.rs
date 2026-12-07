@@ -341,6 +341,34 @@ pub enum JoinKind {
 pub enum Source {
     Table { name: String, version: VersionSpec },
     Subquery(Box<Select>),
+    /// LATERAL (SELECT ...)：左の表の列を使える
+    Lateral(Box<Select>),
+    /// JSON_TABLE(...)（左の表の列を使える）
+    JsonTable(Box<JsonTable>),
+}
+
+#[derive(Debug, Clone)]
+pub struct JsonTable {
+    pub expr: Expr,
+    pub path: String,
+    pub columns: Vec<JtColumn>,
+}
+
+#[derive(Debug, Clone)]
+pub enum JtColumn {
+    /// 名前 FOR ORDINALITY
+    Ordinality(String),
+    /// 名前 型 [EXISTS] PATH 'パス' [... ON EMPTY] [... ON ERROR]
+    Path { name: String, ty: DataType, info: TypeInfo, path: String, exists: bool, on_empty: JtOn, on_error: JtOn },
+    /// NESTED [PATH] 'パス' COLUMNS (...)
+    Nested { path: String, columns: Vec<JtColumn> },
+}
+
+#[derive(Debug, Clone)]
+pub enum JtOn {
+    Null,
+    Error,
+    Default(Value),
 }
 
 #[derive(Debug, Clone)]
@@ -558,16 +586,17 @@ pub enum FrameUnits {
     Range,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 枠の端。n PRECEDING の n は、ROWS なら行数、RANGE なら値の差（数か INTERVAL）
+#[derive(Debug, Clone)]
 pub enum FrameBound {
     UnboundedPreceding,
-    Preceding(u64),
+    Preceding(Box<Expr>),
     CurrentRow,
-    Following(u64),
+    Following(Box<Expr>),
     UnboundedFollowing,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Frame {
     pub units: FrameUnits,
     pub start: FrameBound,

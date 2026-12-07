@@ -29,6 +29,7 @@ pub(crate) mod sha;
 pub mod time;
 pub mod value;
 mod viewdml;
+mod jsontable;
 mod loaddata;
 mod window;
 

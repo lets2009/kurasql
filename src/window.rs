@@ -51,29 +51,115 @@ pub(crate) fn resolve_spec(spec: &WindowSpec, named: &[(String, WindowSpec)], de
     })
 }
 
-/// 集計する範囲（パーティションの中の位置、両端を含む）。空なら None
-fn frame_of(f: Option<&Frame>, has_order: bool, p: usize, m: usize, peer_start: &[usize], peer_end: &[usize]) -> Option<(usize, usize)> {
-    let f = match f {
-        Some(f) => f.clone(),
-        None if has_order => Frame { units: FrameUnits::Range, start: FrameBound::UnboundedPreceding, end: FrameBound::CurrentRow },
-        None => return Some((0, m - 1)),
+/// 枠の端を計算できる形にしたもの
+#[derive(Clone)]
+enum Bound {
+    UnbPre,
+    UnbFol,
+    Cur,
+    /// ROWS：前後の行数（前はマイナス）
+    Rows(i64),
+    /// RANGE：今の行の値からの差（数か INTERVAL）。true なら PRECEDING
+    Range(Offset, bool),
+}
+
+#[derive(Clone)]
+enum Offset {
+    Num(Value),
+    Interval(Value, String),
+}
+
+fn to_bound(b: &FrameBound, units: FrameUnits) -> Result<Bound> {
+    let (e, pre) = match b {
+        FrameBound::UnboundedPreceding => return Ok(Bound::UnbPre),
+        FrameBound::UnboundedFollowing => return Ok(Bound::UnbFol),
+        FrameBound::CurrentRow => return Ok(Bound::Cur),
+        FrameBound::Preceding(e) => (e, true),
+        FrameBound::Following(e) => (e, false),
     };
-    let (p, m) = (p as i64, m as i64);
-    let rows = f.units == FrameUnits::Rows;
-    let pos = |b: FrameBound, is_start: bool| -> i64 {
-        match b {
-            FrameBound::UnboundedPreceding => if is_start { 0 } else { -1 },
-            FrameBound::UnboundedFollowing => if is_start { m } else { m - 1 },
-            FrameBound::Preceding(k) => p - k as i64,
-            FrameBound::Following(k) => p + k as i64,
-            FrameBound::CurrentRow if rows => p,
-            FrameBound::CurrentRow if is_start => peer_start[p as usize] as i64,
-            FrameBound::CurrentRow => peer_end[p as usize] as i64,
+    if units == FrameUnits::Rows {
+        let n = match eval(e, &Ctx::none())? {
+            Value::Int(n) if n >= 0 => n,
+            v => return exec_err(format!("ROWS の行数 {} は 0 以上の整数にしてください", v.to_sql())),
+        };
+        return Ok(Bound::Rows(if pre { -n } else { n }));
+    }
+    let off = match crate::eval::as_interval(e) {
+        Some((n, unit)) => Offset::Interval(eval(n, &Ctx::none())?, unit),
+        None => {
+            let v = eval(e, &Ctx::none())?;
+            if !matches!(v, Value::Int(_) | Value::Real(_) | Value::Decimal(_)) || crate::value::sort_cmp(&v, &Value::Int(0)) == Ordering::Less {
+                return exec_err(format!("RANGE の幅 {} は 0 以上の数か INTERVAL にしてください", v.to_sql()));
+            }
+            Offset::Num(v)
         }
     };
-    let s = pos(f.start, true).max(0);
-    let e = pos(f.end, false).min(m - 1);
-    if s > e { None } else { Some((s as usize, e as usize)) }
+    Ok(Bound::Range(off, pre))
+}
+
+/// 並びの値 k をずらす（plus なら足す）
+fn shift(k: &Value, off: &Offset, plus: bool) -> Result<Value> {
+    match off {
+        Offset::Num(v) => crate::eval::binary(if plus { crate::ast::BinaryOp::Add } else { crate::ast::BinaryOp::Sub }, k.clone(), v.clone()),
+        Offset::Interval(n, unit) => crate::datefn::add_interval(k, n, unit, if plus { 1 } else { -1 }),
+    }
+}
+
+/// 枠の情報（パーティションごとの並び順の値も持つ）
+struct FrameCtx<'a> {
+    bounds: Option<(Bound, Bound)>,
+    rows: bool,
+    /// RANGE の幅を使うとき：並び順の 1 つ目の値（パーティションの並び順）と降順か
+    keys: Vec<&'a Value>,
+    desc: bool,
+    /// keys のうち NULL でない範囲
+    non_null: (usize, usize),
+}
+
+impl FrameCtx<'_> {
+    /// 並び順で、a が b より前なら Less
+    fn order(&self, a: &Value, b: &Value) -> Ordering {
+        let o = sort_cmp(a, b);
+        if self.desc { o.reverse() } else { o }
+    }
+
+    /// 集計する範囲（パーティションの中の位置、両端を含む）。空なら None
+    fn frame_of(&self, p: usize, m: usize, peer_start: &[usize], peer_end: &[usize]) -> Result<Option<(usize, usize)>> {
+        let Some((sb, eb)) = &self.bounds else { return Ok(Some((0, m - 1))) };
+        let (pi, mi) = (p as i64, m as i64);
+        let pos = |b: &Bound, is_start: bool| -> Result<i64> {
+            Ok(match b {
+                Bound::UnbPre => if is_start { 0 } else { -1 },
+                Bound::UnbFol => if is_start { mi } else { mi - 1 },
+                Bound::Rows(k) => pi + k,
+                Bound::Cur if self.rows => pi,
+                Bound::Cur if is_start => peer_start[p] as i64,
+                Bound::Cur => peer_end[p] as i64,
+                Bound::Range(off, pre) => {
+                    let k = self.keys[p];
+                    if k.is_null() {
+                        // NULL の行は NULL どうしがピア
+                        return Ok(if is_start { peer_start[p] as i64 } else { peer_end[p] as i64 });
+                    }
+                    // 並び順の向きで「前」は、昇順なら小さい値
+                    let target = shift(k, off, *pre == self.desc)?;
+                    // NULL でない行（並び順で連続している）の中を二分探索する
+                    let (lo, hi) = self.non_null;
+                    let ks = &self.keys[lo..hi];
+                    if is_start {
+                        // target 以上（並び順で）の最初の行
+                        (lo + ks.partition_point(|k| self.order(k, &target) == Ordering::Less)) as i64
+                    } else {
+                        // target 以下の最後の行
+                        (lo + ks.partition_point(|k| self.order(k, &target) != Ordering::Greater)) as i64 - 1
+                    }
+                }
+            })
+        };
+        let s = pos(sb, true)?.max(0);
+        let e = pos(eb, false)?.min(mi - 1);
+        Ok(if s > e { None } else { Some((s as usize, e as usize)) })
+    }
 }
 
 /// 累計を 1 行ずつ足していく
@@ -166,7 +252,20 @@ pub(crate) fn compute(func: &Expr, spec: &WindowSpec, scope: &Scope, units: &Uni
         Ordering::Equal
     };
     let has_order = !spec.order_by.is_empty();
-    let frame = spec.frame.as_ref();
+    let frame: Option<Frame> = match &spec.frame {
+        Some(f) => Some(f.clone()),
+        None if has_order => Some(Frame { units: FrameUnits::Range, start: FrameBound::UnboundedPreceding, end: FrameBound::CurrentRow }),
+        None => None,
+    };
+    let bounds = match &frame {
+        Some(f) => Some((to_bound(&f.start, f.units)?, to_bound(&f.end, f.units)?)),
+        None => None,
+    };
+    let uses_range = matches!(&bounds, Some((a, b)) if matches!(a, Bound::Range(..)) || matches!(b, Bound::Range(..)));
+    if uses_range && spec.order_by.len() != 1 {
+        return exec_err("RANGE で n PRECEDING・FOLLOWING を使うときは、ORDER BY を 1 つにしてください");
+    }
+    let rows_units = frame.as_ref().is_some_and(|f| f.units == FrameUnits::Rows);
     let int_arg = |i: usize, k: usize, default: i64| -> Result<i64> {
         match avals[i].get(k) {
             None => Ok(default),
@@ -216,6 +315,19 @@ pub(crate) fn compute(func: &Expr, spec: &WindowSpec, scope: &Scope, units: &Uni
             g += 1;
             p = q + 1;
         }
+        let fc = FrameCtx {
+            bounds: bounds.clone(),
+            rows: rows_units,
+            keys: if uses_range { part.iter().map(|&i| &okeys[i][0]).collect() } else { Vec::new() },
+            desc: uses_range && spec.order_by[0].1,
+            non_null: (0, 0),
+        };
+        let mut fc = fc;
+        if uses_range {
+            let lo = fc.keys.iter().position(|k| !k.is_null()).unwrap_or(m);
+            let hi = fc.keys.iter().rposition(|k| !k.is_null()).map(|x| x + 1).unwrap_or(lo);
+            fc.non_null = (lo, hi.max(lo));
+        }
         let mut running = Running::default();
         let mut run_end: Option<usize> = None;
         let mut last: Option<((usize, usize), Value)> = None;
@@ -242,7 +354,7 @@ pub(crate) fn compute(func: &Expr, spec: &WindowSpec, scope: &Scope, units: &Uni
                         None => avals[i].get(2).cloned().unwrap_or(Value::Null),
                     }
                 }
-                "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => match frame_of(frame, has_order, p, m, &peer_start, &peer_end) {
+                "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => match fc.frame_of(p, m, &peer_start, &peer_end)? {
                     None => Value::Null,
                     Some((fs, fe)) => {
                         let t = match name {
@@ -264,7 +376,7 @@ pub(crate) fn compute(func: &Expr, spec: &WindowSpec, scope: &Scope, units: &Uni
                 },
                 _ => {
                     // 集計関数
-                    let fr = frame_of(frame, has_order, p, m, &peer_start, &peer_end);
+                    let fr = fc.frame_of(p, m, &peer_start, &peer_end)?;
                     match fr {
                         None => {
                             let empty: Vec<Vec<Value>> = Vec::new();

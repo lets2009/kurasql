@@ -72,7 +72,8 @@ fn select_tables(q: &Select, ctes: &mut Vec<String>, out: &mut Vec<String>) {
                     out.push(name.clone());
                 }
             }
-            Source::Subquery(sq) => select_tables(sq, ctes, out),
+            Source::Subquery(sq) | Source::Lateral(sq) => select_tables(sq, ctes, out),
+            Source::JsonTable(jt) => expr_tables(&jt.expr, ctes, out),
         }
     }
     for e in q.exprs() {

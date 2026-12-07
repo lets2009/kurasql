@@ -1766,6 +1766,33 @@ impl Parser {
             using: Vec::new(),
             natural: false,
         };
+        if self.is_kw("JSON_TABLE") && self.peek_at(1) == &Token::LParen {
+            self.advance();
+            self.advance();
+            let expr = self.expr()?;
+            self.expect(&Token::Comma)?;
+            let path = self.string()?;
+            let columns = self.jt_columns()?;
+            self.expect(&Token::RParen)?;
+            item.source = Source::JsonTable(Box::new(JsonTable { expr, path, columns }));
+            item.alias = self.opt_alias()?;
+            if item.alias.is_none() {
+                return syntax_err("JSON_TABLE には別名が必要です（例：JSON_TABLE(...) AS j）");
+            }
+            return Ok(item);
+        }
+        if self.is_kw("LATERAL") && self.peek_at(1) == &Token::LParen {
+            self.advance();
+            self.advance();
+            let q = self.select()?;
+            self.expect(&Token::RParen)?;
+            item.source = Source::Lateral(Box::new(q));
+            item.alias = self.opt_alias()?;
+            if item.alias.is_none() {
+                return syntax_err("LATERAL のサブクエリには別名が必要です");
+            }
+            return Ok(item);
+        }
         if self.peek() == &Token::LParen {
             self.advance();
             if !self.at_query() {
@@ -1805,6 +1832,60 @@ impl Parser {
         item.source = Source::Table { name, version };
         item.alias = self.opt_alias()?;
         Ok(item)
+    }
+
+    /// JSON_TABLE の COLUMNS (...)
+    fn jt_columns(&mut self) -> Result<Vec<JtColumn>> {
+        self.expect_kw("COLUMNS")?;
+        self.expect(&Token::LParen)?;
+        let mut cols = Vec::new();
+        loop {
+            if self.eat_kw("NESTED") {
+                self.eat_kw("PATH");
+                let path = self.string()?;
+                let columns = self.jt_columns()?;
+                cols.push(JtColumn::Nested { path, columns });
+            } else {
+                let name = self.ident()?;
+                if self.eat_kw("FOR") {
+                    self.expect_kw("ORDINALITY")?;
+                    cols.push(JtColumn::Ordinality(name));
+                } else {
+                    let (ty, info) = self.column_type()?;
+                    let exists = self.eat_kw("EXISTS");
+                    self.expect_kw("PATH")?;
+                    let path = self.string()?;
+                    let (mut on_empty, mut on_error) = (JtOn::Null, JtOn::Null);
+                    loop {
+                        let what = if self.eat_kw("NULL") {
+                            JtOn::Null
+                        } else if self.eat_kw("ERROR") {
+                            JtOn::Error
+                        } else if self.eat_kw("DEFAULT") {
+                            match self.primary()? {
+                                Expr::Literal(v) => JtOn::Default(v),
+                                _ => return syntax_err("JSON_TABLE の DEFAULT には値を書いてください"),
+                            }
+                        } else {
+                            break;
+                        };
+                        self.expect_kw("ON")?;
+                        if self.eat_kw("EMPTY") {
+                            on_empty = what;
+                        } else {
+                            self.expect_kw("ERROR")?;
+                            on_error = what;
+                        }
+                    }
+                    cols.push(JtColumn::Path { name, ty, info, path, exists, on_empty, on_error });
+                }
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(cols)
     }
 
     fn uint(&mut self) -> Result<u64> {
@@ -2360,15 +2441,13 @@ impl Parser {
             self.expect_kw("ROW")?;
             return Ok(FrameBound::CurrentRow);
         }
-        if units == FrameUnits::Range {
-            return syntax_err("RANGE で n PRECEDING・FOLLOWING はまだ使えません（ROWS なら使えます）");
-        }
-        let n = self.uint()?;
+        // ROWS は行数、RANGE は値の差（10・INTERVAL 7 DAY など）
+        let n = if units == FrameUnits::Rows { Expr::Literal(Value::Int(self.uint()? as i64)) } else { self.unary()? };
         if self.eat_kw("PRECEDING") {
-            return Ok(FrameBound::Preceding(n));
+            return Ok(FrameBound::Preceding(Box::new(n)));
         }
         self.expect_kw("FOLLOWING")?;
-        Ok(FrameBound::Following(n))
+        Ok(FrameBound::Following(Box::new(n)))
     }
 
     fn case_expr(&mut self) -> Result<Expr> {

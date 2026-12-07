@@ -272,7 +272,7 @@ pub fn first_column(rows: Vec<Vec<Value>>) -> Result<Vec<Value>> {
 }
 
 /// INTERVAL n 単位 の式なら (n の式, 単位)
-fn as_interval(e: &Expr) -> Option<(&Expr, String)> {
+pub(crate) fn as_interval(e: &Expr) -> Option<(&Expr, String)> {
     match e {
         Expr::Function { name, args, .. } if name == "INTERVAL" && args.len() == 2 => {
             Some((&args[0], args[1].to_string().trim_matches('\'').to_string()))
@@ -1264,6 +1264,33 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 _ => BinaryOp::Ge,
             };
             quantified(&vals[0], op, matches!(vals[2], Value::Bool(true)), &vals[3..])
+        }
+        "MD5" | "SHA" | "SHA1" | "SHA2" | "CRC32" => {
+            arg_count(name, &vals, if name == "SHA2" { 2 } else { 1 }, if name == "SHA2" { 2 } else { 1 })?;
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let text;
+            let b: &[u8] = match &vals[0] {
+                Value::Blob(b) => b,
+                v => {
+                    text = v.to_string();
+                    text.as_bytes()
+                }
+            };
+            let hex = |h: &[u8]| Value::Text(crate::sha::hex(h));
+            Ok(match name {
+                "MD5" => hex(&crate::sha::md5(b)),
+                "SHA" | "SHA1" => hex(&crate::sha::sha1(b)),
+                "CRC32" => Value::Int(crate::sha::crc32(b) as i64),
+                _ => match to_num(vals[1].clone())? {
+                    Value::Int(0 | 256) => hex(&crate::sha::sha256(b)),
+                    Value::Int(224) => hex(&crate::sha::sha224(b)),
+                    Value::Int(384) => hex(&crate::sha::sha384(b)),
+                    Value::Int(512) => hex(&crate::sha::sha512(b)),
+                    _ => Value::Null,
+                },
+            })
         }
         "IS_TRUTH" => {
             let t = truth(&vals[0])?;
