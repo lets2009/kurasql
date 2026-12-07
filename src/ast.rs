@@ -34,7 +34,8 @@ pub enum Statement {
     ShowVariables,
     /// SHOW ... LIKE 'x' / WHERE 式
     ShowFiltered(Box<Statement>, ShowFilter),
-    ShowTables,
+    /// SHOW [FULL] TABLES
+    ShowTables(bool),
     Describe(String),
     ShowCreateTable(String),
     ShowColumns(String),
@@ -54,6 +55,31 @@ pub enum Statement {
         actions: Vec<AlterAction>,
     },
     RenameTable(Vec<(String, String)>),
+    CreateView {
+        name: String,
+        columns: Option<Vec<String>>,
+        query: Box<Select>,
+        /// CREATE VIEW の後ろの SELECT の文字列（SHOW CREATE VIEW 用）
+        sql: String,
+        or_replace: bool,
+    },
+    DropView {
+        names: Vec<String>,
+        if_exists: bool,
+    },
+    ShowCreateView(String),
+    /// UPDATE a JOIN b ... SET a.x = ...
+    UpdateMulti {
+        from: Vec<FromItem>,
+        assignments: Vec<(Option<String>, String, Expr)>,
+        where_: Option<Expr>,
+    },
+    /// DELETE a, b FROM a JOIN b ...
+    DeleteMulti {
+        targets: Vec<String>,
+        from: Vec<FromItem>,
+        where_: Option<Expr>,
+    },
     Truncate(String),
     /// 検索の計画を見る
     Explain(Box<Statement>),
@@ -275,6 +301,8 @@ pub struct Select {
     pub where_: Option<Expr>,
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
+    /// WINDOW 名前 AS (...)
+    pub windows: Vec<(String, WindowSpec)>,
     /// UNION などで続く SELECT（ORDER BY・LIMIT は全体にかかる）
     pub compound: Vec<(SetOp, bool, Box<Select>)>,
     /// (式, 降順か)
@@ -413,7 +441,50 @@ pub enum Expr {
     AssignVar(String, Box<Expr>),
     /// ?（n 番目、0 から）
     Param(usize),
+    /// ウィンドウ関数：関数 OVER (...)
+    Window {
+        func: Box<Expr>,
+        spec: WindowSpec,
+    },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnits {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub units: FrameUnits,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+/// OVER (...) の中身
+#[derive(Debug, Clone, Default)]
+pub struct WindowSpec {
+    /// WINDOW 句で付けた名前を使うとき
+    pub base: Option<String>,
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<(Expr, bool)>,
+    pub frame: Option<Frame>,
+}
+
+/// 窓関数として使える関数（集計関数のほか）
+pub const WINDOW_ONLY: &[&str] = &[
+    "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST", "NTILE", "LAG", "LEAD", "FIRST_VALUE",
+    "LAST_VALUE", "NTH_VALUE",
+];
 
 pub const AGGREGATES: &[&str] = &[
     "COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT", "JSON_ARRAYAGG", "JSON_OBJECTAGG", "BIT_AND",
@@ -482,6 +553,13 @@ impl Expr {
                 v
             }
             Expr::Function { args, .. } => args.iter().collect(),
+            // 窓関数：関数の引数と PARTITION BY・ORDER BY の式（関数そのものは集計に数えない）
+            Expr::Window { func, spec } => {
+                let mut v: Vec<&Expr> = func.children();
+                v.extend(spec.partition_by.iter());
+                v.extend(spec.order_by.iter().map(|(e, _)| e));
+                v
+            }
         }
     }
 
@@ -524,7 +602,18 @@ impl Expr {
                 v
             }
             Expr::Function { args, .. } => args.iter_mut().collect(),
+            Expr::Window { func, spec } => {
+                let mut v: Vec<&mut Expr> = func.children_mut();
+                v.extend(spec.partition_by.iter_mut());
+                v.extend(spec.order_by.iter_mut().map(|(e, _)| e));
+                v
+            }
         }
+    }
+
+    /// 窓関数を含むか
+    pub fn has_window(&self) -> bool {
+        matches!(self, Expr::Window { .. }) || self.children().into_iter().any(|e| e.has_window())
     }
 
     /// 列を参照しているか（name が None なら、どれか 1 つでも）
@@ -679,6 +768,23 @@ impl fmt::Display for Expr {
             Expr::SysVar(v) => write!(f, "@@{v}"),
             Expr::AssignVar(v, e) => write!(f, "@{v} := {}", sub(e)),
             Expr::Param(_) => f.write_str("?"),
+            Expr::Window { func, spec } => {
+                write!(f, "{func} OVER (")?;
+                let mut parts = Vec::new();
+                if let Some(b) = &spec.base {
+                    parts.push(b.clone());
+                }
+                if !spec.partition_by.is_empty() {
+                    parts.push(format!("PARTITION BY {}", spec.partition_by.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ")));
+                }
+                if !spec.order_by.is_empty() {
+                    parts.push(format!(
+                        "ORDER BY {}",
+                        spec.order_by.iter().map(|(e, d)| format!("{e}{}", if *d { " DESC" } else { "" })).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                write!(f, "{})", parts.join(" "))
+            }
         }
     }
 }

@@ -344,6 +344,9 @@ impl Database {
 
     pub(crate) fn create_table(&mut self, ct: CreateTable) -> Result<Output> {
         let name = self.norm_table(&ct.name)?;
+        if self.catalog.find_view(&name).is_some() {
+            return exec_err(format!("{name} という名前のビューがあります"));
+        }
         if self.catalog.find(&name).is_some() {
             if ct.if_not_exists {
                 return Ok(Output::Message(format!("テーブル {name} は既にあります（作りませんでした）")));
@@ -493,8 +496,91 @@ impl Database {
         Ok(Output::Message(format!("テーブル {tname} を空にしました（履歴も消えます）")))
     }
 
+    pub(crate) fn create_view(
+        &mut self,
+        name: &str,
+        columns: Option<Vec<String>>,
+        query: crate::ast::Select,
+        sql: String,
+        or_replace: bool,
+    ) -> Result<Output> {
+        let name = self.norm_table(name)?;
+        if self.catalog.find(&name).is_some() {
+            return exec_err(format!("{name} という名前のテーブルがあります"));
+        }
+        let existing = self.catalog.find_view(&name);
+        if existing.is_some() && !or_replace {
+            return exec_err(format!("ビュー {name} は既にあります（CREATE OR REPLACE VIEW で置き換えられます）"));
+        }
+        // 一度実行して、誤りが無いかと列の名前を確かめる
+        let notes = self.notes.take();
+        let r = self.query(query);
+        self.notes = notes;
+        let (h, _) = r?;
+        let names = match &columns {
+            Some(c) if c.len() != h.len() => {
+                return exec_err(format!("ビュー {name} の列名の数（{}）が SELECT の列の数（{}）と合いません", c.len(), h.len()))
+            }
+            Some(c) => c.clone(),
+            None => h,
+        };
+        for (i, n) in names.iter().enumerate() {
+            if names[..i].iter().any(|x| x.eq_ignore_ascii_case(n)) {
+                return exec_err(format!("ビュー {name} の列 {n} が 2 回あります（別名を付けてください）"));
+            }
+        }
+        let v = crate::catalog::ViewMeta { name: name.clone(), columns, sql };
+        match existing {
+            Some(i) => self.catalog.views[i] = v,
+            None => self.catalog.views.push(v),
+        }
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!("ビュー {name} を作りました")))
+    }
+
+    pub(crate) fn drop_views(&mut self, names: Vec<String>, if_exists: bool) -> Result<Output> {
+        let mut dropped = Vec::new();
+        for n in &names {
+            let n = self.norm_table(n)?;
+            match self.catalog.find_view(&n) {
+                Some(i) => dropped.push(self.catalog.views.remove(i).name),
+                None if self.catalog.find(&n).is_some() => return exec_err(format!("{n} はビューではなくテーブルです")),
+                None if if_exists => {}
+                None => return exec_err(format!("ビュー {n} がありません")),
+            }
+        }
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Message(format!("ビュー {} を削除しました", dropped.join("、"))))
+    }
+
+    pub(crate) fn show_create_view(&self, name: &str) -> Result<Output> {
+        let n = self.norm_table(name)?;
+        let v = self
+            .catalog
+            .find_view(&n)
+            .map(|i| &self.catalog.views[i])
+            .ok_or_else(|| DbError::Exec(format!("ビュー {name} がありません")))?;
+        let cols = match &v.columns {
+            Some(c) => format!(" ({})", quote_list(c)),
+            None => String::new(),
+        };
+        let sql = format!("CREATE VIEW {}{cols} AS {}", quote(&v.name), v.sql);
+        Ok(Output::Rows {
+            columns: ["View", "Create View", "character_set_client", "collation_connection"].iter().map(|s| s.to_string()).collect(),
+            rows: vec![vec![Value::Text(v.name.clone()), Value::Text(sql), Value::Text("utf8mb4".into()), Value::Text("utf8mb4_0900_ai_ci".into())]],
+        })
+    }
+
     pub(crate) fn rename_tables(&mut self, pairs: Vec<(String, String)>) -> Result<Output> {
         for (a, b) in &pairs {
+            if let Some(vi) = self.catalog.find_view(&self.norm_table(a)?) {
+                let nb = self.norm_table(b)?;
+                if self.catalog.find(&nb).is_some() || self.catalog.find_view(&nb).is_some() {
+                    return exec_err(format!("{nb} は既にあります"));
+                }
+                self.catalog.views[vi].name = nb;
+                continue;
+            }
             let ti = self.table_index(a)?;
             let b = &self.norm_table(b)?;
             if self.catalog.find(b).is_some_and(|x| x != ti) {

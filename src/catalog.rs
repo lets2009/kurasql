@@ -6,7 +6,7 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v4";
+const VERSION: &str = "hakodb-catalog-v5";
 
 #[derive(Debug, Clone)]
 pub struct Column {
@@ -146,14 +146,28 @@ impl TableMeta {
     }
 }
 
+/// ビュー（名前の付いた SELECT）
+#[derive(Debug, Clone)]
+pub struct ViewMeta {
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    /// SELECT の文字列
+    pub sql: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: Vec<TableMeta>,
+    pub views: Vec<ViewMeta>,
 }
 
 impl Catalog {
     pub fn find(&self, name: &str) -> Option<usize> {
         self.tables.iter().position(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn find_view(&self, name: &str) -> Option<usize> {
+        self.views.iter().position(|v| v.name.eq_ignore_ascii_case(name))
     }
 
     pub fn load(pager: &mut Pager) -> Result<Catalog> {
@@ -262,6 +276,12 @@ impl Catalog {
                 w.u8(f.on_delete.to_u8());
                 w.u8(f.on_update.to_u8());
             }
+        }
+        w.u32(self.views.len() as u32);
+        for v in &self.views {
+            w.str(&v.name);
+            w.opt(&v.columns.as_ref().map(|c| c.join("\u{1}")));
+            w.str(&v.sql);
         }
         w.0
     }
@@ -381,7 +401,15 @@ impl Catalog {
                 comment,
             });
         }
-        Ok(Catalog { tables })
+        let nv = r.u32()?;
+        let mut views = Vec::new();
+        for _ in 0..nv {
+            let name = r.str()?;
+            let columns = r.opt()?.map(|c| c.split('\u{1}').map(|x| x.to_string()).collect());
+            let sql = r.str()?;
+            views.push(ViewMeta { name, columns, sql });
+        }
+        Ok(Catalog { tables, views })
     }
 }
 

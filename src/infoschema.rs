@@ -261,6 +261,12 @@ impl Database {
                         t(&tb.comment),
                     ]);
                 }
+                for v in &self.catalog.views {
+                    let mut r = vec![def.clone(), db.clone(), t(&v.name), t("VIEW")];
+                    r.extend(std::iter::repeat_n(Value::Null, 11));
+                    r.push(t("VIEW"));
+                    rows.push(r);
+                }
                 cols(&[
                     "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE", "ENGINE", "VERSION", "ROW_FORMAT", "TABLE_ROWS",
                     "AVG_ROW_LENGTH", "DATA_LENGTH", "INDEX_LENGTH", "AUTO_INCREMENT", "CREATE_TIME", "UPDATE_TIME", "TABLE_COLLATION",
@@ -441,7 +447,12 @@ impl Database {
                 cols(&["CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "CHECK_CLAUSE"])
             }
             // hakodb には無いものは空で返す
-            "views" => cols(&["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "CHECK_OPTION", "IS_UPDATABLE"]),
+            "views" => {
+                for v in &self.catalog.views {
+                    rows.push(vec![def.clone(), db.clone(), t(&v.name), t(&v.sql), t("NONE"), t("NO"), t("root@localhost"), t("DEFINER")]);
+                }
+                cols(&["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "CHECK_OPTION", "IS_UPDATABLE", "DEFINER", "SECURITY_TYPE"])
+            }
             "routines" => cols(&["ROUTINE_SCHEMA", "ROUTINE_NAME", "ROUTINE_TYPE", "DATA_TYPE", "ROUTINE_DEFINITION"]),
             "triggers" => cols(&["TRIGGER_SCHEMA", "TRIGGER_NAME", "EVENT_MANIPULATION", "EVENT_OBJECT_TABLE", "ACTION_STATEMENT"]),
             "partitions" => cols(&["TABLE_SCHEMA", "TABLE_NAME", "PARTITION_NAME", "TABLE_ROWS"]),

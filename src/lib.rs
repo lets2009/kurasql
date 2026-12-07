@@ -27,6 +27,7 @@ pub mod server;
 mod sha;
 pub mod time;
 pub mod value;
+mod window;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -90,6 +91,10 @@ pub struct Database {
     ctes: Vec<query::CteData>,
     /// EXPLAIN のときだけ、検索の計画のメモを集める
     notes: Option<Vec<String>>,
+    /// ビューの中でビューを使っている深さ（循環を防ぐ）
+    view_depth: usize,
+    /// 複数表の UPDATE・DELETE のとき、表の行に見えない列 _rowid を付ける
+    rowid_mode: bool,
     /// データベース名（ファイル名から。USE や データベース名.表名 で使う）
     db_name: String,
     /// 今の接続の状態
@@ -111,6 +116,8 @@ impl Database {
             savepoints: Vec::new(),
             ctes: Vec::new(),
             notes: None,
+            view_depth: 0,
+            rowid_mode: false,
             db_name,
             session: Session::default(),
         })

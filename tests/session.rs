@@ -190,7 +190,7 @@ fn databases_and_information_schema() {
     assert!(err(&mut db, "USE other").contains("データベース"));
     assert_eq!(lines(&mut db, "SHOW DATABASES"), vec!["information_schema", "shop"]);
     assert_eq!(lines(&mut db, "SHOW TABLES LIKE 'u%'"), vec!["users"]);
-    assert_eq!(lines(&mut db, "SHOW FULL TABLES FROM shop WHERE Tables_in_shop = 'posts'"), vec!["posts"]);
+    assert_eq!(lines(&mut db, "SHOW FULL TABLES FROM shop WHERE Tables_in_shop = 'posts'"), vec!["posts|BASE TABLE"]);
     // データベース名.表名
     ok(&mut db, "INSERT INTO shop.users (email) VALUES ('a@x')");
     assert_eq!(s(&mut db, "SELECT COUNT(*) FROM shop.users"), "1");

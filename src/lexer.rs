@@ -56,11 +56,11 @@ impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Token::Ident(s) => f.write_str(s),
-            Token::QIdent(s) => write!(f, "`{s}`"),
+            Token::QIdent(s) => write!(f, "`{}`", s.replace('`', "``")),
             Token::Int(i) => write!(f, "{i}"),
             Token::Real(r) => write!(f, "{r}"),
             Token::Dec(d) => f.write_str(d),
-            Token::Str(s) => write!(f, "'{s}'"),
+            Token::Str(s) => write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
             Token::Hex(b) => write!(f, "X'{}'", b.iter().map(|x| format!("{x:02X}")).collect::<String>()),
             Token::LParen => f.write_str("("),
             Token::RParen => f.write_str(")"),

@@ -408,6 +408,7 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
                 .ok_or_else(|| DbError::Exec(format!("システム変数 {n} はありません")))
         }
         Expr::Param(i) => exec_err(format!("{} 番目の ? に値が渡されていません", i + 1)),
+        Expr::Window { .. } => exec_err("窓関数（OVER）は SELECT の列か ORDER BY で使ってください"),
         Expr::Subquery(q) => scalar(run_sub(q, ctx)?),
         Expr::Exists(q) => Ok(Value::Bool(!run_sub(q, ctx)?.is_empty())),
         Expr::InSubquery {
@@ -738,15 +739,27 @@ fn cast(v: Value, ty: &str) -> Result<Value> {
     })
 }
 
+/// 足し算（整数があふれたら DECIMAL で続ける）
+pub fn add_values(a: Value, b: Value) -> Result<Value> {
+    let (a, b) = (to_num(a)?, to_num(b)?);
+    match arith(BinaryOp::Add, a.clone(), b.clone()) {
+        Ok(x) => Ok(x),
+        Err(_) => Ok(Value::Decimal(to_dec(&a).add(to_dec(&b)).ok_or_else(overflow)?)),
+    }
+}
+
+/// 合計を件数で割った平均（整数・DECIMAL なら小数 4 桁を足した DECIMAL、DOUBLE なら DOUBLE）
+pub fn avg_of(sum: Value, n: i64) -> Result<Value> {
+    match sum {
+        Value::Real(r) => Ok(Value::Real(r / n as f64)),
+        s => Ok(Value::Decimal(to_dec(&s).div(Decimal::from_i64(n), 4).ok_or_else(overflow)?)),
+    }
+}
+
 fn sum_values(vals: Vec<Value>) -> Result<Value> {
     let mut acc = Value::Int(0);
     for v in vals {
-        let v = to_num(v)?;
-        acc = match arith(BinaryOp::Add, acc.clone(), v.clone()) {
-            Ok(x) => x,
-            // 整数があふれたら DECIMAL で続ける
-            Err(_) => Value::Decimal(to_dec(&acc).add(to_dec(&v)).ok_or_else(overflow)?),
-        };
+        acc = add_values(acc, v)?;
     }
     Ok(acc)
 }
@@ -849,10 +862,7 @@ fn aggregate(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -
             if vals.is_empty() {
                 return Ok(Value::Null);
             }
-            match sum_values(vals)? {
-                Value::Real(r) => Ok(Value::Real(r / n as f64)),
-                s => Ok(Value::Decimal(to_dec(&s).div(Decimal::from_i64(n as i64), 4).ok_or_else(overflow)?)),
-            }
+            avg_of(sum_values(vals)?, n as i64)
         }
         "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
             let mut acc: i64 = if name == "BIT_AND" { -1 } else { 0 };
@@ -1739,6 +1749,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => Ok(Value::Text("root@localhost".into())),
         "CONNECTION_ID" => Ok(Value::Int(1)),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),
+        _ if crate::ast::WINDOW_ONLY.contains(&name) => exec_err(format!("{name} は窓関数です。{name}() OVER (...) の形で使ってください")),
         _ => exec_err(format!("関数 {name} はありません")),
     }
 }

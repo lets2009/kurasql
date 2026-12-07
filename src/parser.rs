@@ -11,7 +11,7 @@ const RESERVED: &[&str] = &[
     "GROUP", "HAVING", "ON", "JOIN", "LIKE", "IS", "NULL", "IN", "BETWEEN", "SET", "VALUES",
     "ALL", "FOR", "BEFORE", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
     "USING", "UNION", "INTERSECT", "EXCEPT", "MINUS", "DISTINCT", "CASE", "WHEN", "THEN", "ELSE",
-    "END", "WITH", "SELECT", "XOR", "DIV", "MOD", "REGEXP", "RLIKE", "ESCAPE", "COLLATE",
+    "END", "WITH", "SELECT", "OVER", "WINDOW", "XOR", "DIV", "MOD", "REGEXP", "RLIKE", "ESCAPE", "COLLATE",
 ];
 
 /// 型の名前らしいか（UNIQUE や KEY が列名として使われているかの見分け用）
@@ -198,6 +198,34 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement> {
         if self.eat_kw("CREATE") {
+            let or_replace = if self.is_kw("OR") && self.is_kw_at(1, "REPLACE") {
+                self.advance();
+                self.advance();
+                true
+            } else {
+                false
+            };
+            // ALGORITHM = ...・DEFINER = ...・SQL SECURITY ... は受け取って捨てる
+            loop {
+                if self.eat_kw("ALGORITHM") || self.eat_kw("DEFINER") {
+                    self.expect(&Token::Eq)?;
+                    self.advance();
+                    while matches!(self.peek(), Token::UserVar(_)) || self.peek() == &Token::Dot {
+                        self.advance();
+                    }
+                } else if self.eat_kw("SQL") {
+                    self.expect_kw("SECURITY")?;
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.eat_kw("VIEW") {
+                return self.create_view(or_replace);
+            }
+            if or_replace {
+                return self.err("VIEW");
+            }
             self.eat_kw("TEMPORARY");
             if self.eat_kw("UNIQUE") {
                 self.expect_kw("INDEX")?;
@@ -210,6 +238,21 @@ impl Parser {
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("VIEW") {
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                let mut names = vec![self.table_name()?];
+                while self.eat(&Token::Comma) {
+                    names.push(self.table_name()?);
+                }
+                self.eat_kw("RESTRICT");
+                self.eat_kw("CASCADE");
+                return Ok(Statement::DropView { names, if_exists });
+            }
             if self.eat_kw("INDEX") {
                 let name = self.ident()?;
                 let table = if self.eat_kw("ON") { Some(self.ident()?) } else { None };
@@ -288,10 +331,54 @@ impl Parser {
             if self.eat_kw("IGNORE") {
                 return syntax_err("DELETE IGNORE はまだ使えません");
             }
+            if !self.is_kw("FROM") {
+                // DELETE a, b FROM a JOIN b ...
+                let mut targets = Vec::new();
+                loop {
+                    targets.push(self.table_name()?);
+                    if self.peek() == &Token::Dot && self.peek_at(1) == &Token::Star {
+                        self.advance();
+                        self.advance();
+                    }
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kw("FROM")?;
+                let from = self.parse_from_list()?;
+                let where_ = self.opt_where()?;
+                return Ok(Statement::DeleteMulti { targets, from, where_ });
+            }
             self.expect_kw("FROM")?;
+            let start = self.pos;
             let table = self.table_name()?;
-            if self.is_kw("JOIN") || self.is_kw("USING") || self.peek() == &Token::Comma {
-                return syntax_err("複数の表をまたぐ DELETE はまだ使えません（サブクエリで書けます）");
+            let multi = self.is_kw("USING") || self.peek() == &Token::Comma || self.peek() == &Token::Dot;
+            if multi {
+                // DELETE FROM a, b USING a JOIN b ...
+                self.pos = start;
+                let mut targets = Vec::new();
+                loop {
+                    targets.push(self.table_name()?);
+                    if self.peek() == &Token::Dot && self.peek_at(1) == &Token::Star {
+                        self.advance();
+                        self.advance();
+                    }
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kw("USING")?;
+                let from = self.parse_from_list()?;
+                let where_ = self.opt_where()?;
+                return Ok(Statement::DeleteMulti { targets, from, where_ });
+            }
+            if self.is_kw("AS") || self.at_plain_name() {
+                // DELETE FROM t AS x WHERE ...（別名付き）
+                self.pos = start;
+                let from = vec![self.parse_from_source(JoinKind::Cross)?];
+                let target = from[0].alias.clone().unwrap_or_else(|| table.clone());
+                let where_ = self.opt_where()?;
+                return Ok(Statement::DeleteMulti { targets: vec![target], from, where_ });
             }
             let where_ = self.opt_where()?;
             let (order_by, limit) = self.order_limit()?;
@@ -349,7 +436,7 @@ impl Parser {
 
     /// SHOW の後
     fn show(&mut self) -> Result<Statement> {
-        self.eat_kw("FULL");
+        let full = self.eat_kw("FULL");
         self.eat_kw("GLOBAL");
         self.eat_kw("SESSION");
         let from_db = |p: &mut Parser| -> Result<()> {
@@ -360,7 +447,7 @@ impl Parser {
         };
         if self.eat_kw("TABLES") {
             from_db(self)?;
-            return Ok(Statement::ShowTables);
+            return Ok(Statement::ShowTables(full));
         }
         if self.eat_kw("DATABASES") || self.eat_kw("SCHEMAS") {
             return Ok(Statement::ShowDatabases);
@@ -369,6 +456,9 @@ impl Parser {
             return Ok(Statement::ShowVariables);
         }
         if self.eat_kw("CREATE") {
+            if self.eat_kw("VIEW") {
+                return Ok(Statement::ShowCreateView(self.table_name()?));
+            }
             self.expect_kw("TABLE")?;
             return Ok(Statement::ShowCreateTable(self.table_name()?));
         }
@@ -471,6 +561,29 @@ impl Parser {
         };
         let limit = if self.eat_kw("LIMIT") { Some(self.uint()?) } else { None };
         Ok((order, limit))
+    }
+
+    fn create_view(&mut self, or_replace: bool) -> Result<Statement> {
+        let name = self.table_name()?;
+        let columns = if self.eat(&Token::LParen) {
+            let c = self.ident_list()?;
+            self.expect(&Token::RParen)?;
+            Some(c)
+        } else {
+            None
+        };
+        self.expect_kw("AS")?;
+        let start = self.pos;
+        let query = self.select()?;
+        // SHOW CREATE VIEW 用に SELECT の部分を文字に戻しておく
+        let sql = self.toks[start..self.pos].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ");
+        if self.eat_kw("WITH") {
+            self.eat_kw("CASCADED");
+            self.eat_kw("LOCAL");
+            self.expect_kw("CHECK")?;
+            self.expect_kw("OPTION")?;
+        }
+        Ok(Statement::CreateView { name, columns, query: Box::new(query), sql, or_replace })
     }
 
     fn opt_if_not_exists(&mut self) -> Result<bool> {
@@ -1164,6 +1277,19 @@ impl Parser {
             }
         }
         let having = if self.eat_kw("HAVING") { Some(self.expr()?) } else { None };
+        let mut windows = Vec::new();
+        if self.eat_kw("WINDOW") {
+            loop {
+                let name = self.ident()?;
+                self.expect_kw("AS")?;
+                self.expect(&Token::LParen)?;
+                let spec = self.window_spec_body()?;
+                windows.push((name, spec));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
         Ok(Select {
             with: Vec::new(),
             recursive: false,
@@ -1173,6 +1299,7 @@ impl Parser {
             where_,
             group_by,
             having,
+            windows,
             compound: Vec::new(),
             order_by: Vec::new(),
             limit: None,
@@ -1323,29 +1450,33 @@ impl Parser {
         if self.eat_kw("IGNORE") {
             return syntax_err("UPDATE IGNORE はまだ使えません");
         }
-        let table = self.table_name()?;
-        if self.at_plain_name() {
-            self.ident()?;
-        }
-        if self.is_kw("JOIN") || self.is_kw("INNER") || self.is_kw("LEFT") || self.peek() == &Token::Comma {
-            return syntax_err("複数の表をまたぐ UPDATE はまだ使えません（サブクエリで書けます）");
-        }
+        let from = self.parse_from_list()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
         loop {
-            let mut c = self.ident()?;
-            if self.eat(&Token::Dot) {
-                c = self.ident()?;
-            }
+            let a = self.ident()?;
+            let (t, c) = if self.eat(&Token::Dot) { (Some(a), self.ident()?) } else { (None, a) };
             self.expect(&Token::Eq)?;
-            assignments.push((c, self.expr()?));
+            assignments.push((t, c, self.expr()?));
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         let where_ = self.opt_where()?;
-        let (order_by, limit) = self.order_limit()?;
-        Ok(Statement::Update { table, assignments, where_, order_by, limit })
+        let single = from.len() == 1
+            && from[0].alias.is_none()
+            && matches!(&from[0].source, Source::Table { version: VersionSpec::Current, .. });
+        if single {
+            let Source::Table { name: table, .. } = &from[0].source else { unreachable!() };
+            let table = table.clone();
+            let (order_by, limit) = self.order_limit()?;
+            let assignments = assignments.into_iter().map(|(_, c, e)| (c, e)).collect();
+            return Ok(Statement::Update { table, assignments, where_, order_by, limit });
+        }
+        if self.is_kw("ORDER") || self.is_kw("LIMIT") {
+            return syntax_err("複数の表をまたぐ UPDATE には ORDER BY・LIMIT は使えません（MySQL と同じ）");
+        }
+        Ok(Statement::UpdateMulti { from, assignments, where_ })
     }
 
     fn opt_where(&mut self) -> Result<Option<Expr>> {
@@ -1745,7 +1876,8 @@ impl Parser {
                     _ => {}
                 }
                 if self.eat(&Token::LParen) {
-                    return self.function(up);
+                    let f = self.function(up)?;
+                    return self.maybe_over(f);
                 }
                 self.column_rest(s)
             }
@@ -1755,6 +1887,97 @@ impl Parser {
             }
             _ => self.err("式"),
         }
+    }
+
+    /// 関数の後ろの OVER (...)
+    fn maybe_over(&mut self, f: Expr) -> Result<Expr> {
+        if self.eat_kw("RESPECT") {
+            self.expect_kw("NULLS")?;
+        }
+        if self.is_kw("IGNORE") && self.is_kw_at(1, "NULLS") {
+            return syntax_err("IGNORE NULLS はまだ使えません（MySQL と同じ）");
+        }
+        if self.is_kw("FROM") && (self.is_kw_at(1, "FIRST") || self.is_kw_at(1, "LAST")) {
+            self.advance();
+            if self.eat_kw("LAST") {
+                return syntax_err("FROM LAST はまだ使えません（MySQL と同じ）");
+            }
+            self.advance();
+        }
+        if !self.eat_kw("OVER") {
+            return Ok(f);
+        }
+        let spec = if self.eat(&Token::LParen) {
+            self.window_spec_body()?
+        } else {
+            WindowSpec { base: Some(self.ident()?), ..Default::default() }
+        };
+        Ok(Expr::Window { func: Box::new(f), spec })
+    }
+
+    /// ( の後：[名前] [PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...] )
+    fn window_spec_body(&mut self) -> Result<WindowSpec> {
+        let mut spec = WindowSpec::default();
+        if matches!(self.peek(), Token::Ident(s) if !["PARTITION", "ORDER", "ROWS", "RANGE"].iter().any(|k| k.eq_ignore_ascii_case(s)))
+            || matches!(self.peek(), Token::QIdent(_))
+        {
+            spec.base = Some(self.ident()?);
+        }
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                spec.partition_by.push(self.expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            spec.order_by = self.order_list()?;
+        }
+        let units = if self.eat_kw("ROWS") {
+            Some(FrameUnits::Rows)
+        } else if self.eat_kw("RANGE") {
+            Some(FrameUnits::Range)
+        } else {
+            None
+        };
+        if let Some(units) = units {
+            let (start, end) = if self.eat_kw("BETWEEN") {
+                let a = self.frame_bound(units)?;
+                self.expect_kw("AND")?;
+                (a, self.frame_bound(units)?)
+            } else {
+                (self.frame_bound(units)?, FrameBound::CurrentRow)
+            };
+            spec.frame = Some(Frame { units, start, end });
+        }
+        self.expect(&Token::RParen)?;
+        Ok(spec)
+    }
+
+    fn frame_bound(&mut self, units: FrameUnits) -> Result<FrameBound> {
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_kw("FOLLOWING")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        if units == FrameUnits::Range {
+            return syntax_err("RANGE で n PRECEDING・FOLLOWING はまだ使えません（ROWS なら使えます）");
+        }
+        let n = self.uint()?;
+        if self.eat_kw("PRECEDING") {
+            return Ok(FrameBound::Preceding(n));
+        }
+        self.expect_kw("FOLLOWING")?;
+        Ok(FrameBound::Following(n))
     }
 
     fn case_expr(&mut self) -> Result<Expr> {

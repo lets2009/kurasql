@@ -9,7 +9,7 @@
 use crate::ast::*;
 use crate::error::{exec_err, DbError, Result};
 use crate::eval::{eval, first_column, is_true, scalar, value_key, Ctx, Scope, ScopeCol, Sub, SubRunner};
-use crate::executor::{ext_values, fetch, plan, describe_plan, scan_versions, Version, SINCE, UNTIL};
+use crate::executor::{ext_values, fetch, plan, describe_plan, scan_versions, Version, ROWID, SINCE, UNTIL};
 use crate::value::{sort_cmp, Value};
 use crate::Database;
 use std::cell::RefCell;
@@ -399,6 +399,12 @@ fn join(
 
 /// 残りの WHERE から LIMIT まで
 fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Sub) -> Result<(Vec<String>, Rows)> {
+    if rest.as_ref().is_some_and(|e| e.has_window())
+        || s.having.as_ref().is_some_and(|e| e.has_window())
+        || s.group_by.iter().any(|e| e.has_window())
+    {
+        return exec_err("窓関数（OVER）は WHERE・GROUP BY・HAVING では使えません（サブクエリにしてください）");
+    }
     if let Some(w) = &rest {
         let mut kept = Vec::new();
         for r in rows {
@@ -452,6 +458,27 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
         || outs.iter().any(|(_, e)| e.has_aggregate())
         || order.iter().any(|e| e.has_aggregate());
 
+    // 窓関数：取り出して __win0 などの列に置き換えておく（計算は WHERE・GROUP BY・HAVING の後）
+    let mut wins = Vec::new();
+    let mut outs_w = outs.clone();
+    for (_, e) in &mut outs_w {
+        crate::window::extract(e, &mut wins);
+    }
+    let mut order_w = order.clone();
+    for e in &mut order_w {
+        crate::window::extract(e, &mut wins);
+    }
+    let mut wscope = scope.clone();
+    let mut specs = Vec::with_capacity(wins.len());
+    for (i, w) in wins.iter().enumerate() {
+        let Expr::Window { func, spec } = w else { unreachable!() };
+        specs.push((func.as_ref().clone(), crate::window::resolve_spec(spec, &s.windows, 0)?));
+        wscope.cols.push(ScopeCol { table: None, name: format!("__win{i}"), hidden: true, using_dup: false });
+    }
+    let calc = |units: crate::window::Units| -> Result<Vec<Vec<Value>>> {
+        specs.iter().map(|(f, sp)| crate::window::compute(f, sp, scope, &units, sub)).collect()
+    };
+
     let mut out: Rows;
     if grouped {
         let gexprs: Vec<Expr> = s.group_by.iter().map(|g| resolve_ref(g, &outs, scope)).collect();
@@ -502,22 +529,38 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             }
             groups = kept;
         }
-        if !order.is_empty() {
+        if !specs.is_empty() {
+            let vals = calc(crate::window::Units::Groups(&groups))?;
+            for (k, g) in groups.iter_mut().enumerate() {
+                for r in g.iter_mut() {
+                    r.extend(vals.iter().map(|w| w[k].clone()));
+                }
+            }
+        }
+        let scope = &wscope;
+        if !order_w.is_empty() {
             let keys = groups
                 .iter()
-                .map(|g| order.iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
+                .map(|g| order_w.iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
                 .collect::<Result<Vec<_>>>()?;
             groups = sort_by_keys(groups, keys, &desc);
         }
         out = Vec::with_capacity(groups.len());
         for g in &groups {
-            out.push(outs.iter().map(|(_, e)| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>()?);
+            out.push(outs_w.iter().map(|(_, e)| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>()?);
         }
     } else {
-        if !order.is_empty() {
+        if !specs.is_empty() {
+            let vals = calc(crate::window::Units::Rows(&rows))?;
+            for (k, r) in rows.iter_mut().enumerate() {
+                r.extend(vals.iter().map(|w| w[k].clone()));
+            }
+        }
+        let scope = &wscope;
+        if !order_w.is_empty() {
             let keys = rows
                 .iter()
-                .map(|r| order.iter().map(|e| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>())
+                .map(|r| order_w.iter().map(|e| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>())
                 .collect::<Result<Vec<_>>>()?;
             rows = sort_by_keys(rows, keys, &desc);
         }
@@ -526,7 +569,7 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
         }
         out = Vec::with_capacity(rows.len());
         for r in &rows {
-            out.push(outs.iter().map(|(_, e)| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>()?);
+            out.push(outs_w.iter().map(|(_, e)| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>()?);
         }
         if !s.distinct {
             return Ok((headers, out));
@@ -726,6 +769,34 @@ impl Database {
                     let scope = Scope::named(Some(&alias), h);
                     return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on });
                 }
+                if !self.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
+                    && let Some(vi) = self.catalog.find_view(&name)
+                {
+                    // ビュー：保存した SELECT を実行する
+                    if !matches!(version, VersionSpec::Current) {
+                        return exec_err(format!("ビュー {name} に履歴の指定は使えません"));
+                    }
+                    if self.view_depth >= 16 {
+                        return exec_err(format!("ビュー {name} の入れ子が深すぎます（循環していませんか）"));
+                    }
+                    let v = self.catalog.views[vi].clone();
+                    let q = match crate::parser::parse(&v.sql)?.pop() {
+                        Some(crate::ast::Statement::Select(q)) => *q,
+                        _ => return exec_err(format!("ビュー {name} の定義を読めません")),
+                    };
+                    self.view_depth += 1;
+                    let notes = self.notes.take();
+                    let r = self.query(q);
+                    self.notes = notes;
+                    self.view_depth -= 1;
+                    let (mut h, rows) = r.map_err(|e| DbError::Exec(format!("ビュー {name}：{e}")))?;
+                    if let Some(cols) = v.columns {
+                        h = cols;
+                    }
+                    let alias = f.alias.unwrap_or(v.name);
+                    let scope = Scope::named(Some(&alias), h);
+                    return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on });
+                }
                 if let Some(c) = self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(&name)) {
                     if !matches!(version, VersionSpec::Current) {
                         return exec_err(format!("WITH の表 {name} に履歴の指定は使えません"));
@@ -751,6 +822,9 @@ impl Database {
                                 using_dup: false,
                             });
                         }
+                    }
+                    if self.rowid_mode {
+                        scope.cols.push(ScopeCol { table: Some(alias.clone()), name: ROWID.into(), hidden: true, using_dup: false });
                     }
                     (alias, scope, SrcData::Table { ti, ver })
                 }
@@ -908,9 +982,17 @@ impl Database {
                             scan_versions(&mut self.pager, t, v)?
                         }
                     };
+                    let rowid = self.rowid_mode;
                     vrows
                         .into_iter()
-                        .map(|r| if history { ext_values(&r) } else { r.vals })
+                        .map(|r| {
+                            let id = ((r.rid.page as i64) << 16) | r.rid.slot as i64;
+                            let mut v = if history { ext_values(&r) } else { r.vals };
+                            if rowid {
+                                v.push(Value::Int(id));
+                            }
+                            v
+                        })
                         .collect()
                 }
                 SrcData::Rows(r) => {
@@ -1178,6 +1260,13 @@ impl Database {
                         h.clone()
                     } else if let Some(c) = self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(name)) {
                         c.headers.clone()
+                    } else if let Some(vi) = self.catalog.find_view(name) {
+                        let v = &self.catalog.views[vi];
+                        match (&v.columns, crate::parser::parse(&v.sql).ok().and_then(|mut s| s.pop())) {
+                            (Some(c), _) => c.clone(),
+                            (None, Some(crate::ast::Statement::Select(q))) => self.headers_of(&q, &[]),
+                            _ => Vec::new(),
+                        }
                     } else if let Some(ti) = self.catalog.find(name) {
                         let mut v: Vec<String> = self.catalog.tables[ti].columns.iter().map(|c| c.name.clone()).collect();
                         v.push(SINCE.into());

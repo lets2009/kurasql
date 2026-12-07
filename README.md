@@ -43,7 +43,9 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可） |
 | SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合 |
-| 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`、`COUNT(DISTINCT ...)` |
+| 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
+| 窓関数 | `ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE LAG LEAD FIRST_VALUE LAST_VALUE NTH_VALUE`、集計関数 `... OVER (...)`、`PARTITION BY`・`ORDER BY`、`ROWS BETWEEN ... AND ...`・`RANGE`（`UNBOUNDED`・`CURRENT ROW`）、`WINDOW w AS (...)`、`GROUP BY` との組み合わせ（`SUM(SUM(x)) OVER ()`） |
+| ビュー | `CREATE [OR REPLACE] VIEW 名前 [(列)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、`SHOW CREATE VIEW`、`SHOW FULL TABLES`、`information_schema.views`、`RENAME TABLE` |
 | サブクエリ | `(SELECT ...)`、`IN (SELECT ...)`、`EXISTS`、`FROM (SELECT ...) AS x`、外側の列を参照するもの（相関サブクエリ） |
 | 集合 | `UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（`MINUS`） |
 | WITH | `WITH`、`WITH RECURSIVE` |
@@ -56,6 +58,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 | 関数（JSON） | `JSON_EXTRACT JSON_UNQUOTE JSON_OBJECT JSON_ARRAY JSON_QUOTE JSON_SET JSON_INSERT JSON_REPLACE JSON_REMOVE JSON_ARRAY_APPEND JSON_MERGE_PATCH JSON_CONTAINS JSON_CONTAINS_PATH JSON_KEYS JSON_LENGTH JSON_DEPTH JSON_TYPE JSON_VALID`、集計 `JSON_ARRAYAGG JSON_OBJECTAGG` |
 | 関数（その他） | `CAST CONVERT IF IFNULL NULLIF COALESCE ISNULL UUID DATABASE VERSION USER`、集計 `BIT_AND BIT_OR BIT_XOR STDDEV VARIANCE` など |
 | UPSERT など | `INSERT ... ON DUPLICATE KEY UPDATE`（`VALUES(列)`・`AS new` の両方）、`REPLACE`、`INSERT IGNORE`、`INSERT ... SET`、`INSERT ... DEFAULT VALUES`、`UPDATE`・`DELETE` の `ORDER BY ... LIMIT` |
+| 複数表の更新 | `UPDATE a JOIN b ON ... SET a.x = b.y`、`UPDATE a, b SET ...`、`DELETE a FROM a JOIN b ...`、`DELETE FROM a USING a JOIN b ...`、別名付きの `UPDATE t AS x`・`DELETE FROM t AS x` |
 | トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
@@ -68,9 +71,10 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 |---|---|
 | 式 | `= ANY (SELECT ...)`・`ALL`、`JSON_TABLE`、`REGEXP` の後方参照、`INTERVAL '1 2' DAY_HOUR` のような複合単位、`SET` 型の選択肢の検査、`MD5`・`SHA2` |
 | 表の定義 | 生成列（`GENERATED ALWAYS AS`）、`FULLTEXT` インデックス、`RENAME INDEX`、`ADD (列, 列)` の書き方、列ごとの `COLLATE`（今は受け付けて無視） |
-| 追加・更新 | 複数の表をまたぐ `UPDATE`・`DELETE`（`UPDATE a JOIN b ...`）、`UPDATE IGNORE` |
+| 追加・更新 | `UPDATE IGNORE`・`DELETE IGNORE` |
+| 窓関数 | `RANGE` の `n PRECEDING`（`ROWS` なら使える）、`IGNORE NULLS` |
 | 分析 | ウィンドウ関数（`ROW_NUMBER() OVER (...)`、`RANK`、`LAG`・`LEAD`、累計） |
-| その他 | ビュー（`CREATE VIEW`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
+| その他 | 書き込めるビュー（ビューへの `INSERT`・`UPDATE`）、`LOAD DATA`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
 | 接続 | 暗号化（TLS）、複数のユーザーと権限（`CREATE USER`・`GRANT`）、読み取りどうしの同時実行（今は 1 本ずつ順番に動く） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
@@ -83,6 +87,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 - `TIMESTAMP` は `DATETIME` と同じ扱い（時差の変換はしない）
 - `\|\|` は文字列をつなぐ（MySQL の既定は OR）
 - `ENUM` の並び順は文字の順（MySQL は選択肢の順）
+- ビューは作るときに一度実行して誤りを確かめる。ビューは読み取り専用
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
 - トランザクションの分離レベルは常に SERIALIZABLE 相当（同時には 1 本ずつ動くため）
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
@@ -138,7 +143,7 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 
 | 段階 | 中身 |
 |---|---|
-| 次 | 上の「まだ」の表を順に（ウィンドウ関数・ビュー・複数表の UPDATE/DELETE など） |
+| 次 | 上の「まだ」の表を順に（読み取りの同時実行・TLS・複数ユーザーなど） |
 | その後 | 空きページの整理（VACUUM）、履歴の検索にもインデックス |
 
 ## 独自機能の候補（履歴の次）

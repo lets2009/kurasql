@@ -21,6 +21,8 @@ pub const CURRENT: i64 = i64::MAX;
 /// 履歴を見るための見えない列
 pub const SINCE: &str = "_since";
 pub const UNTIL: &str = "_until";
+/// 複数表の UPDATE・DELETE で使う見えない列（行の内部の位置）
+pub const ROWID: &str = "_rowid";
 /// 外部キーの連鎖の深さの上限（MySQL と同じ）
 const MAX_CASCADE: usize = 15;
 
@@ -545,12 +547,20 @@ impl Database {
             }
             Statement::Update { table, assignments, where_, order_by, limit } => self.update(&table, assignments, where_, order_by, limit),
             Statement::Delete { table, where_, order_by, limit } => self.delete(&table, where_, order_by, limit),
-            Statement::ShowTables => {
-                let mut names: Vec<String> = self.catalog.tables.iter().map(|t| t.name.clone()).collect();
-                names.sort_by(|a, b| crate::value::text_cmp(a, b));
+            Statement::ShowTables(full) => {
+                let mut names: Vec<(String, &str)> = self.catalog.tables.iter().map(|t| (t.name.clone(), "BASE TABLE")).collect();
+                names.extend(self.catalog.views.iter().map(|v| (v.name.clone(), "VIEW")));
+                names.sort_by(|a, b| crate::value::text_cmp(&a.0, &b.0));
+                let mut columns = vec![format!("Tables_in_{}", self.db_name)];
+                if full {
+                    columns.push("Table_type".into());
+                }
                 Ok(Output::Rows {
-                    columns: vec![format!("Tables_in_{}", self.db_name)],
-                    rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
+                    columns,
+                    rows: names
+                        .into_iter()
+                        .map(|(n, k)| if full { vec![Value::Text(n), Value::Text(k.into())] } else { vec![Value::Text(n)] })
+                        .collect(),
                 })
             }
             Statement::Describe(name) => self.describe(&name),
@@ -561,6 +571,11 @@ impl Database {
             Statement::DropIndex { name, table } => self.drop_index(&name, table.as_deref()),
             Statement::AlterTable { table, actions } => self.alter_table(&table, actions),
             Statement::RenameTable(pairs) => self.rename_tables(pairs),
+            Statement::CreateView { name, columns, query, sql, or_replace } => self.create_view(&name, columns, *query, sql, or_replace),
+            Statement::DropView { names, if_exists } => self.drop_views(names, if_exists),
+            Statement::ShowCreateView(name) => self.show_create_view(&name),
+            Statement::UpdateMulti { from, assignments, where_ } => self.update_multi(from, assignments, where_),
+            Statement::DeleteMulti { targets, from, where_ } => self.delete_multi(targets, from, where_),
             Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),
             Statement::PurgeHistory { table, before } => self.purge_history(&table, before),
@@ -577,7 +592,184 @@ impl Database {
 
     pub(crate) fn table_index(&self, name: &str) -> Result<usize> {
         let n = self.norm_table(name)?;
-        self.catalog.find(&n).ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))
+        if let Some(i) = self.catalog.find(&n) {
+            return Ok(i);
+        }
+        if self.catalog.find_view(&n).is_some() {
+            return exec_err(format!("{name} はビューです（ビューは SELECT にだけ使えます）"));
+        }
+        exec_err(format!("テーブル {name} がありません"))
+    }
+
+    /// 内部の行の位置から今の版を読む
+    fn current_row(&mut self, ti: usize, rid: RowId) -> Result<Option<VRow>> {
+        let ncols = self.catalog.tables[ti].columns.len();
+        Ok(match heap::get(&mut self.pager, rid)? {
+            Some(b) => {
+                let r = decode_version(rid, &b, ncols)?;
+                (r.until == CURRENT).then_some(r)
+            }
+            None => None,
+        })
+    }
+
+    /// 結合を実行して、対象の表ごとの「行の位置」と追加の式の値を集める（複数表の UPDATE・DELETE 用）
+    fn join_rowids(
+        &mut self,
+        targets: &[String],
+        from: &[crate::ast::FromItem],
+        extra: Vec<Expr>,
+        where_: Option<Expr>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let mut items: Vec<crate::ast::SelectItem> = targets
+            .iter()
+            .map(|a| crate::ast::SelectItem::Expr { expr: Expr::Column { table: Some(a.clone()), name: ROWID.into() }, alias: None })
+            .collect();
+        items.extend(extra.into_iter().map(|e| crate::ast::SelectItem::Expr { expr: e, alias: None }));
+        let sel = crate::ast::Select {
+            with: Vec::new(),
+            recursive: false,
+            distinct: false,
+            items,
+            from: from.to_vec(),
+            where_,
+            group_by: Vec::new(),
+            having: None,
+            windows: Vec::new(),
+            compound: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
+        };
+        self.rowid_mode = true;
+        let r = self.query(sel);
+        self.rowid_mode = false;
+        Ok(r?.1)
+    }
+
+    /// FROM の中の別名（無ければ表名）から、表の番号を探す
+    fn alias_table(&self, from: &[crate::ast::FromItem], alias: &str) -> Result<usize> {
+        for f in from {
+            if let crate::ast::Source::Table { name, .. } = &f.source {
+                let a = f.alias.clone().unwrap_or_else(|| name.split('.').next_back().unwrap_or(name).to_string());
+                if a.eq_ignore_ascii_case(alias) || f.alias.is_none() && name.eq_ignore_ascii_case(alias) {
+                    return self.table_index(name);
+                }
+            }
+        }
+        exec_err(format!("表 {alias} は FROM にありません"))
+    }
+
+    fn from_aliases(from: &[crate::ast::FromItem]) -> Vec<(String, String)> {
+        from.iter()
+            .filter_map(|f| match &f.source {
+                crate::ast::Source::Table { name, .. } => {
+                    Some((f.alias.clone().unwrap_or_else(|| name.split('.').next_back().unwrap_or(name).to_string()), name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn update_multi(&mut self, from: Vec<crate::ast::FromItem>, assignments: Vec<(Option<String>, String, Expr)>, where_: Option<Expr>) -> Result<Output> {
+        let aliases = Self::from_aliases(&from);
+        // 代入先の表（別名）を決める
+        let mut targets: Vec<String> = Vec::new();
+        let mut assigns: Vec<(usize, usize, Expr)> = Vec::new(); // (targets の番号, 列の番号, 式)
+        for (t, c, e) in assignments {
+            let alias = match t {
+                Some(t) => t,
+                None => {
+                    let hits: Vec<&(String, String)> = aliases
+                        .iter()
+                        .filter(|(_, tn)| self.table_index(tn).is_ok_and(|ti| self.catalog.tables[ti].col_index(&c).is_some()))
+                        .collect();
+                    match hits.len() {
+                        1 => hits[0].0.clone(),
+                        0 => return exec_err(format!("列 {c} はどの表にもありません")),
+                        _ => return exec_err(format!("列 {c} がどの表のものか分かりません（表名.{c} のように書いてください）")),
+                    }
+                }
+            };
+            let ti = self.alias_table(&from, &alias)?;
+            let ci = self.catalog.tables[ti]
+                .col_index(&c)
+                .ok_or_else(|| DbError::Exec(format!("列 {c} は表 {alias} にありません")))?;
+            let k = match targets.iter().position(|x| x.eq_ignore_ascii_case(&alias)) {
+                Some(k) => k,
+                None => {
+                    targets.push(alias.clone());
+                    targets.len() - 1
+                }
+            };
+            assigns.push((k, ci, e));
+        }
+        let nt = targets.len();
+        let rows = self.join_rowids(&targets, &from, assigns.iter().map(|(_, _, e)| e.clone()).collect(), where_)?;
+        let ts = self.write_ts();
+        let mut total = 0;
+        for (k, alias) in targets.iter().enumerate() {
+            let ti = self.alias_table(&from, alias)?;
+            let mine: Vec<(usize, usize)> = assigns.iter().enumerate().filter(|(_, a)| a.0 == k).map(|(j, a)| (j, a.1)).collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut changes = Vec::new();
+            for row in &rows {
+                let Value::Int(rv) = row[k] else { continue };
+                if !seen.insert(rv) {
+                    continue;
+                }
+                let rid = RowId { page: (rv >> 16) as u32, slot: (rv & 0xFFFF) as u16 };
+                let Some(r) = self.current_row(ti, rid)? else { continue };
+                let mut nv = r.vals.clone();
+                for (j, ci) in &mine {
+                    nv[*ci] = row[nt + j].clone();
+                }
+                let nv = check_row(&self.catalog.tables[ti], nv)?;
+                if nv != r.vals {
+                    changes.push((r, nv));
+                }
+            }
+            let assigned: Vec<usize> = mine.iter().map(|(_, c)| *c).collect();
+            self.apply_on_update(ti, &assigned, &mut changes)?;
+            total += changes.len();
+            self.apply_updates(ti, changes, ts, 0)?;
+        }
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Affected(total))
+    }
+
+    fn delete_multi(&mut self, targets: Vec<String>, from: Vec<crate::ast::FromItem>, where_: Option<Expr>) -> Result<Output> {
+        let aliases = Self::from_aliases(&from);
+        let mut tlist = Vec::new();
+        for t in &targets {
+            let t = t.split('.').next_back().unwrap_or(t).to_string();
+            if !aliases.iter().any(|(a, _)| a.eq_ignore_ascii_case(&t)) {
+                return exec_err(format!("削除する表 {t} が FROM（USING）にありません"));
+            }
+            tlist.push(t);
+        }
+        let rows = self.join_rowids(&tlist, &from, Vec::new(), where_)?;
+        let ts = self.write_ts();
+        let mut total = 0;
+        for (k, alias) in tlist.iter().enumerate() {
+            let ti = self.alias_table(&from, alias)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut hits = Vec::new();
+            for row in &rows {
+                let Value::Int(rv) = row[k] else { continue };
+                if !seen.insert(rv) {
+                    continue;
+                }
+                let rid = RowId { page: (rv >> 16) as u32, slot: (rv & 0xFFFF) as u16 };
+                if let Some(r) = self.current_row(ti, rid)? {
+                    hits.push(r);
+                }
+            }
+            total += hits.len();
+            self.delete_rows(ti, hits, ts, 0)?;
+        }
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Affected(total))
     }
 
     fn explain(&mut self, stmt: Statement) -> Result<Output> {
