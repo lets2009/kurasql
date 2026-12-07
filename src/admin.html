@@ -78,6 +78,18 @@ tr:hover td { background: var(--soft); }
 .feeditem .nums { color: var(--sub); font-size: 12px; }
 .feeditem.own { border-style: dashed; }
 .empty { color: var(--sub); font-size: 13px; padding: 4px 8px; }
+.grid td.edit { cursor: text; }
+.grid td.edit:hover { outline: 1px dashed var(--accent); outline-offset: -2px; }
+.grid td input { width: 100%; min-width: 80px; padding: 2px 6px; border-radius: 4px; font: inherit; }
+.grid th .ty { display: block; font-weight: 400; color: var(--sub); font-size: 11px; }
+.grid th .key { color: var(--accent); font-size: 11px; margin-left: 4px; }
+.grid tr.newrow td { background: var(--soft); }
+.grid .del { border: 0; background: transparent; color: var(--sub); padding: 0 6px; font-size: 16px; line-height: 1; }
+.grid .del:hover { color: var(--bad); }
+.bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.bar .spacer { flex: 1; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--panel); padding: 8px 16px; border-radius: 8px; font-size: 13px; max-width: 90vw; z-index: 9; }
+.toast.bad { background: var(--bad); color: #fff; }
 @media (max-width: 960px) {
   main { grid-template-columns: 1fr; }
   aside { border: 0; border-bottom: 1px solid var(--line); max-height: 30vh; }
@@ -168,7 +180,7 @@ async function loadTables() {
   for (const row of r.rows) {
     const b = el("button"); b.append(row[0]);
     if (row[1] === "VIEW") b.append(el("span", "kind", "ビュー"));
-    b.addEventListener("click", () => { $("text").value = "SELECT * FROM `" + String(row[0]).replace(/`/g, "``") + "` LIMIT 100;"; run(); });
+    b.addEventListener("click", () => (row[1] === "VIEW" ? (($("text").value = "SELECT * FROM `" + String(row[0]).replace(/`/g, "``") + "` LIMIT 100;"), run()) : openTable(String(row[0]), 0)));
     box.append(b);
   }
 }
@@ -196,6 +208,7 @@ async function run(text) {
   $("run").disabled = true;
   try {
     const j = await api("/api/run", { text: t });
+    current = null;
     draw(j);
     if (/^\s*(create|drop|alter|rename|truncate)\b/i.test(t)) loadTables();
   } catch (e) {
@@ -255,6 +268,116 @@ function drawOne(r, notes) {
   return card;
 }
 
+// ---------- 表を開いて直す ----------
+function toast(msg, bad) {
+  document.querySelectorAll(".toast").forEach((x) => x.remove());
+  const t = el("div", "toast" + (bad ? " bad" : ""), msg); document.body.append(t);
+  setTimeout(() => t.remove(), bad ? 6000 : 2500);
+}
+let current = null; // 開いている表 { name, offset }
+async function openTable(name, offset) {
+  const j = await api("/api/table?name=" + encodeURIComponent(name) + "&offset=" + offset + "&limit=100");
+  const box = $("results"); box.replaceChildren();
+  if (j.error) { box.append(drawOne({ error: j.error }, [])); current = null; return; }
+  current = { name: j.table, offset: j.offset };
+  box.append(drawGrid(j));
+}
+function keyOf(meta, row) { return meta.map((m, i) => (m.pk ? row[i] : undefined)).filter((v, i) => meta[i].pk); }
+async function send(op, body) {
+  const j = await api("/api/" + op, Object.assign({ table: current.name }, body));
+  if (j.error) { toast(j.error, true); return false; }
+  if (op !== "insert" && j.affected === 0) { toast("ほかの接続が先に変えたようです。読み直します", true); }
+  return true;
+}
+function drawGrid(j) {
+  const card = el("div", "result");
+  const meta = el("div", "meta");
+  const editable = j.meta.some((m) => m.pk);
+  meta.append(el("span", "t", j.table));
+  meta.append(el("span", null, j.total + " 行"));
+  meta.append(el("span", null, editable ? "セルをダブルクリックで書き換え（Enter で保存・Esc でやめる・空にすると NULL）" : "主キーが無いので、ここでは書き換えられません"));
+  card.append(meta);
+  const wrap = el("div", "tablewrap"); const tb = el("table", "grid");
+  const hr = el("tr");
+  if (editable) hr.append(el("th"));
+  for (const m of j.meta) {
+    const th = el("th", isNumType(m.type) ? "num" : null); th.append(m.name);
+    if (m.pk) th.append(el("span", "key", "主キー"));
+    th.append(el("span", "ty", m.type + (m.generated ? "・生成列" : "") + (m.auto ? "・自動" : "")));
+    hr.append(th);
+  }
+  const thead = el("thead"); thead.append(hr); tb.append(thead);
+  const body = el("tbody");
+  for (const row of j.rows) {
+    const tr = el("tr");
+    if (editable) {
+      const td = el("td"); const del = el("button", "del", "×"); del.title = "この行を消す";
+      del.addEventListener("click", async () => {
+        if (!confirm("この行を消しますか？")) return;
+        if (await send("delete", { key: keyOf(j.meta, row) })) { toast("消しました"); openTable(current.name, current.offset); }
+      });
+      td.append(del); tr.append(td);
+    }
+    row.forEach((v, i) => {
+      const m = j.meta[i];
+      const td = el("td", (v === null ? "null" : typeof v === "number" ? "num" : "") + (editable && !m.generated ? " edit" : ""), v === null ? "NULL" : String(v));
+      if (editable && !m.generated) td.addEventListener("dblclick", () => editCell(td, j.meta, row, i));
+      tr.append(td);
+    });
+    body.append(tr);
+  }
+  // 行を足す
+  if (editable) {
+    const tr = el("tr", "newrow"); tr.append(el("td"));
+    const inputs = {};
+    for (const m of j.meta) {
+      const td = el("td");
+      if (!m.generated) { const inp = el("input"); inp.placeholder = m.auto ? "自動" : m.nullable ? "（空なら既定値）" : m.name; inputs[m.name] = inp; td.append(inp); }
+      tr.append(td);
+    }
+    body.append(tr);
+    card._inputs = inputs;
+  }
+  tb.append(body); wrap.append(tb); card.append(wrap);
+  const bar = el("div", "bar");
+  const prev = el("button", null, "前の 100 行"); prev.disabled = j.offset <= 0;
+  prev.addEventListener("click", () => openTable(current.name, Math.max(0, j.offset - 100)));
+  const next = el("button", null, "次の 100 行"); next.disabled = j.offset + j.rows.length >= j.total;
+  next.addEventListener("click", () => openTable(current.name, j.offset + 100));
+  bar.append(prev, next, el("span", "hint", (j.total ? j.offset + 1 : 0) + "〜" + (j.offset + j.rows.length) + " 行目"), el("span", "spacer"));
+  if (editable) {
+    const add = el("button", "primary", "行を追加");
+    add.addEventListener("click", async () => {
+      const values = {};
+      for (const [k, inp] of Object.entries(card._inputs)) if (inp.value !== "") values[k] = inp.value;
+      if (await send("insert", { values })) { toast("追加しました"); openTable(current.name, current.offset); }
+    });
+    bar.append(add);
+  }
+  card.append(bar);
+  return card;
+}
+function isNumType(t) { return /^(TINYINT|SMALLINT|MEDIUMINT|INT|BIGINT|DECIMAL|FLOAT|DOUBLE|REAL)/i.test(t); }
+function editCell(td, meta, row, i) {
+  if (td.querySelector("input")) return;
+  const old = row[i];
+  const inp = el("input"); inp.value = old === null ? "" : String(old);
+  td.replaceChildren(inp); inp.focus(); inp.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return; done = true;
+    if (save && inp.value !== (old === null ? "" : String(old))) {
+      const value = inp.value === "" ? null : inp.value;
+      if (await send("edit", { key: keyOf(meta, row), column: meta[i].name, value })) { toast("保存しました"); }
+      openTable(current.name, current.offset);
+    } else {
+      td.textContent = old === null ? "NULL" : String(old);
+    }
+  };
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); });
+  inp.addEventListener("blur", () => finish(false));
+}
+
 // ---------- 変更の通知（来るまで待つ要求をくり返す） ----------
 let watching = false;
 async function watchChanges() {
@@ -284,6 +407,8 @@ function addFeed(rows) {
   }
   while (box.children.length > 100) box.lastChild.remove();
   if (schema) loadTables();
+  // 開いている表がほかの接続で変わったら読み直す（書いている途中なら読み直さない）
+  if (current && rows.some((r) => !r[8] && r[2] === current.name) && !document.querySelector(".grid td input:focus, .grid .newrow input:not(:placeholder-shown)")) openTable(current.name, current.offset);
 }
 
 // ---------- 始め ----------

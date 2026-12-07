@@ -126,6 +126,9 @@ pub struct ReaderHandle {
     db_name: String,
 }
 
+/// 管理画面用の列の情報（名前, 型, NULL 可, 主キーか, 生成列か, AUTO_INCREMENT か）
+pub type ColumnLayout = (String, String, bool, bool, bool, bool);
+
 pub struct Database {
     pager: pager::Pager,
     catalog: catalog::Catalog,
@@ -476,6 +479,21 @@ impl Database {
     pub fn table_columns(&self, name: &str) -> Option<Vec<String>> {
         let ti = self.table_index(name).ok()?;
         Some(self.catalog.tables[ti].columns.iter().map(|c| c.name.clone()).collect())
+    }
+
+    /// 管理画面用：表の列（名前, 型, NULL 可, 主キーか, 生成列か, AUTO_INCREMENT か）。見られない表は None
+    pub fn table_layout(&self, name: &str) -> Option<(String, Vec<ColumnLayout>)> {
+        let ti = self.table_index(name).ok()?;
+        let t = &self.catalog.tables[ti];
+        if !self.can_see(&t.name) {
+            return None;
+        }
+        let cols = t
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.info.display.clone(), !c.not_null, c.primary_key, c.generated.is_some(), c.auto_increment))
+            .collect();
+        Some((t.name.clone(), cols))
     }
 
     /// ファイルのページ数（確認用）

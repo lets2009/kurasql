@@ -670,5 +670,18 @@ fn admin_web_ui() {
     assert!(r.contains("\"rows\": [[10]]"), "{r}");
     let r = req("GET", "/api/changes?wait=0", "", &cookie, false);
     assert!(r.contains("\"rows\""), "{r}");
+    // 表を開いて、1 行ずつ直す・足す・消す（SQL はサーバー側で組み立てる）
+    let r = req("GET", "/api/table?name=t&offset=0&limit=10", "", &cookie, false);
+    assert!(r.contains("\"pk\": true") && r.contains("\"rows\": [[1, 10]]"), "{r}");
+    let r = req("POST", "/api/edit", r#"{"table":"t","key":[1],"column":"v","value":"20"}"#, &cookie, true);
+    assert!(r.contains("\"affected\": 1"), "{r}");
+    let r = req("POST", "/api/insert", r#"{"table":"t","values":{"id":"2","v":"x'); DROP TABLE t; --"}}"#, &cookie, true);
+    assert!(r.contains("error"), "{r}");
+    let r = req("POST", "/api/insert", r#"{"table":"t","values":{"id":"2","v":"30"}}"#, &cookie, true);
+    assert!(r.contains("\"affected\": 1"), "{r}");
+    let r = req("POST", "/api/delete", r#"{"table":"t","key":[1]}"#, &cookie, true);
+    assert!(r.contains("\"affected\": 1"), "{r}");
+    let r = req("GET", "/api/table?name=t", "", &cookie, false);
+    assert!(r.contains("\"rows\": [[2, 30]]"), "{r}");
     let _ = std::fs::remove_dir_all(dir);
 }

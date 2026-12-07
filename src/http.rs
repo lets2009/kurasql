@@ -315,6 +315,22 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
             put_back(se);
             json_resp(s, "200 OK", j, &[])
         }
+        ("GET", "/api/table") => {
+            let name = url_decode(req.query.split('&').find_map(|p| p.strip_prefix("name=")).unwrap_or(""));
+            let num = |k: &str, d: i64| req.query.split('&').find_map(|p| p.strip_prefix(k)).and_then(|v| v.parse::<i64>().ok()).unwrap_or(d);
+            let (offset, limit) = (num("offset=", 0).max(0), num("limit=", 100).clamp(1, 1000));
+            let j = table_view(sh, &mut se, &name, offset, limit);
+            put_back(se);
+            json_resp(s, "200 OK", j, &[])
+        }
+        ("POST", "/api/edit") | ("POST", "/api/insert") | ("POST", "/api/delete") => {
+            let j = match body_json(req) {
+                Some(b) => edit_row(sh, &mut se, &req.path[5..], &b),
+                None => err_json("JSON ではありません"),
+            };
+            put_back(se);
+            json_resp(s, "200 OK", j, &[])
+        }
         ("POST", "/api/run") => {
             let text = body_json(req).and_then(|j| field(&j, "text")).unwrap_or_default();
             let j = run_text(sh, &mut se, &text);
@@ -342,6 +358,158 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
             put_back(se);
             json_resp(s, "404 Not Found", err_json("そのような API はありません"), &[])
         }
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(x) => {
+                        out.push(x);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            x => out.push(x),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn qi(n: &str) -> String {
+    format!("`{}`", n.replace('`', "``"))
+}
+
+/// JSON の値を SQL の値にする（文字は ' で囲む）
+fn sql_value(j: &Json) -> String {
+    match j {
+        Json::Null => "NULL".into(),
+        Json::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Json::Int(i) => i.to_string(),
+        Json::Float(f) => format!("{f}"),
+        Json::Str(s) => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
+        other => format!("'{}'", other.text().replace('\\', "\\\\").replace('\'', "''")),
+    }
+}
+
+fn get<'a>(j: &'a Json, k: &str) -> Option<&'a Json> {
+    match j {
+        Json::Obj(kv) => kv.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// 表を開く：列の情報と、主キーの順に offset から limit 行
+fn table_view(sh: &Shared, s: &mut Session, name: &str, offset: i64, limit: i64) -> Json {
+    let layout = with_db(sh, s, |db| db.table_layout(name));
+    let Some((tname, cols)) = layout else { return err_json(&format!("表 {name} がありません（または見る権限がありません）")) };
+    let pk: Vec<&str> = cols.iter().filter(|c| c.3).map(|c| c.0.as_str()).collect();
+    let order = if pk.is_empty() { String::new() } else { format!(" ORDER BY {}", pk.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", ")) };
+    let run = |s: &mut Session, sql: String| -> Result<Output, DbError> {
+        let st = crate::parse(&sql)?.pop().ok_or_else(|| DbError::Exec("SQL を作れません".into()))?;
+        exec(sh, s, st)
+    };
+    let rows = match run(s, format!("SELECT * FROM {}{order} LIMIT {limit} OFFSET {offset}", qi(&tname))) {
+        Ok(o) => o,
+        Err(e) => return err_json(&e.to_string()),
+    };
+    let total = match run(s, format!("SELECT COUNT(*) FROM {}", qi(&tname))) {
+        Ok(Output::Rows { rows, .. }) => rows.first().and_then(|r| r.first()).map(value_json).unwrap_or(Json::Int(0)),
+        _ => Json::Int(0),
+    };
+    let meta = Json::Arr(
+        cols.iter()
+            .map(|(n, ty, null, pk, gen_, auto)| {
+                Json::Obj(vec![
+                    ("name".into(), Json::Str(n.clone())),
+                    ("type".into(), Json::Str(ty.clone())),
+                    ("nullable".into(), Json::Bool(*null)),
+                    ("pk".into(), Json::Bool(*pk)),
+                    ("generated".into(), Json::Bool(*gen_)),
+                    ("auto".into(), Json::Bool(*auto)),
+                ])
+            })
+            .collect(),
+    );
+    let mut j = output_json(rows, None);
+    if let Json::Obj(kv) = &mut j {
+        kv.retain(|(k, _)| k != "total");
+        kv.insert(0, ("table".into(), Json::Str(tname)));
+        kv.push(("meta".into(), meta));
+        kv.push(("total".into(), total));
+        kv.push(("offset".into(), Json::Int(offset)));
+    }
+    j
+}
+
+/// 1 行の書き換え・追加・削除。SQL はここで組み立てる（名前は ` で、値は ' で囲む）
+fn edit_row(sh: &Shared, s: &mut Session, op: &str, b: &Json) -> Json {
+    let name = match get(b, "table") {
+        Some(Json::Str(t)) => t.clone(),
+        _ => return err_json("表の名前がありません"),
+    };
+    let layout = with_db(sh, s, |db| db.table_layout(&name));
+    let Some((tname, cols)) = layout else { return err_json(&format!("表 {name} がありません")) };
+    let pk: Vec<&str> = cols.iter().filter(|c| c.3).map(|c| c.0.as_str()).collect();
+    let where_key = || -> Result<String, String> {
+        if pk.is_empty() {
+            return Err("主キーの無い表は、画面からは書き換えられません（SQL で書いてください）".into());
+        }
+        let Some(Json::Arr(key)) = get(b, "key") else { return Err("どの行かがありません".into()) };
+        if key.len() != pk.len() {
+            return Err("主キーの値の数が合いません".into());
+        }
+        Ok(pk.iter().zip(key).map(|(c, v)| format!("{} = {}", qi(c), sql_value(v))).collect::<Vec<_>>().join(" AND "))
+    };
+    let sql = match op {
+        "edit" => {
+            let Some(Json::Str(col)) = get(b, "column") else { return err_json("列の名前がありません") };
+            let Some(c) = cols.iter().find(|c| c.0 == *col) else { return err_json(&format!("列 {col} はありません")) };
+            if c.4 {
+                return err_json("生成列は書き換えられません");
+            }
+            let v = get(b, "value").cloned().unwrap_or(Json::Null);
+            match where_key() {
+                Ok(w) => format!("UPDATE {} SET {} = {} WHERE {w}", qi(&tname), qi(col), sql_value(&v)),
+                Err(e) => return err_json(&e),
+            }
+        }
+        "insert" => {
+            let Some(Json::Obj(vals)) = get(b, "values") else { return err_json("値がありません") };
+            let vals: Vec<&(String, Json)> = vals.iter().filter(|(k, v)| cols.iter().any(|c| c.0 == *k && !c.4) && !matches!(v, Json::Str(x) if x.is_empty())).collect();
+            if vals.is_empty() {
+                format!("INSERT INTO {} () VALUES ()", qi(&tname))
+            } else {
+                format!(
+                    "INSERT INTO {} ({}) VALUES ({})",
+                    qi(&tname),
+                    vals.iter().map(|(k, _)| qi(k)).collect::<Vec<_>>().join(", "),
+                    vals.iter().map(|(_, v)| sql_value(v)).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        _ => match where_key() {
+            Ok(w) => format!("DELETE FROM {} WHERE {w}", qi(&tname)),
+            Err(e) => return err_json(&e),
+        },
+    };
+    let st = match crate::parse(&sql).map(|mut v| v.pop()) {
+        Ok(Some(st)) => st,
+        Ok(None) => return err_json("SQL を作れません"),
+        Err(e) => return err_json(&e.to_string()),
+    };
+    match exec(sh, s, st) {
+        Ok(o) => output_json(o, Some(sql)),
+        Err(e) => Json::Obj(vec![("sql".into(), Json::Str(sql)), ("error".into(), Json::Str(e.to_string()))]),
     }
 }
 
