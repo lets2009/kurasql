@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v9";
+const VERSION: &str = "hakodb-catalog-v10";
+/// ひらがな・カタカナを区別していた形式（インデックスのキーの作り方が違う）
+const VERSION_V9: &str = "hakodb-catalog-v9";
 /// 履歴のインデックスが無い形式
 const VERSION_V8: &str = "hakodb-catalog-v8";
 /// FULLTEXT インデックスが無い形式
@@ -214,6 +216,8 @@ pub struct Catalog {
     pub views: Vec<ViewMeta>,
     pub users: Vec<UserMeta>,
     pub grants: Vec<GrantMeta>,
+    /// 前の形式から読んだ：文字のキーの作り方が変わったので、インデックスを作り直す必要がある
+    pub needs_reindex: bool,
 }
 
 impl Catalog {
@@ -374,7 +378,8 @@ impl Catalog {
         let v6 = v == VERSION_V6;
         let v7 = v == VERSION_V7;
         let v8 = v == VERSION_V8;
-        if v != VERSION && !v6 && !v7 && !v8 {
+        let v9 = v == VERSION_V9;
+        if v != VERSION && !v6 && !v7 && !v8 && !v9 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -532,7 +537,7 @@ impl Catalog {
             let grant_option = r.u8()? != 0;
             grants.push(GrantMeta { name, host, db, table, privs, grant_option });
         }
-        Ok(Catalog { tables, views, users, grants })
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION })
     }
 }
 

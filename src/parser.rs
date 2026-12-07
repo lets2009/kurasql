@@ -2326,10 +2326,12 @@ impl Parser {
                 e = Self::func("JSON_UNQUOTE", vec![e]);
             }
         }
-        // COLLATE：_bin なら大文字・小文字を区別する比べ方にする。ほかは受け取って捨てる
+        // COLLATE：区別する照合順序なら、そのまま比べる形にする。ほかは受け取って捨てる
         if self.eat_kw("COLLATE") {
             let c = self.ident()?;
-            if c.to_ascii_lowercase().ends_with("_bin") {
+            // _bin・_as_cs（utf8mb4_ja_0900_as_cs など）は、かな・大文字小文字も区別する
+            let l = c.to_ascii_lowercase();
+            if l.ends_with("_bin") || l.ends_with("_as_cs") || l.ends_with("_as_cs_ks") {
                 e = Self::func("CAST", vec![e, Expr::Literal(Value::Text("BINARY".into()))]);
             }
         }

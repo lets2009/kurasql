@@ -163,6 +163,10 @@ impl Database {
         };
         // 前回、確定していないトランザクションの版が残っていたら掃除する
         db.recover_pending()?;
+        // 前の形式のファイルなら、インデックスを今のキーの作り方で作り直す
+        if db.catalog.needs_reindex && !db.catalog.tables.is_empty() {
+            db.reindex_all()?;
+        }
         Ok(db)
     }
 

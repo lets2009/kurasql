@@ -11,16 +11,9 @@ use crate::pager::Pager;
 use crate::value::Value;
 use std::collections::HashMap;
 
-/// 比べるための形（小文字・全角英数字を半角に）
+/// 比べるための形（比較と同じ：大文字・小文字、全角・半角、ひらがな・カタカナを区別しない）
 pub fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            '\u{3000}' => ' ',
-            c => c,
-        })
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    crate::value::fold(s)
 }
 
 /// かな・漢字など（2 文字ずつに切る文字）

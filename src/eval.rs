@@ -644,7 +644,7 @@ fn like(s: &str, p: &str, esc: Option<char>) -> bool {
         Many,
     }
     let mut toks = Vec::new();
-    let mut it = p.to_lowercase().chars().collect::<Vec<_>>().into_iter();
+    let mut it = crate::value::fold(p).chars().collect::<Vec<_>>().into_iter();
     while let Some(c) = it.next() {
         if Some(c) == esc {
             match it.next() {
@@ -659,7 +659,7 @@ fn like(s: &str, p: &str, esc: Option<char>) -> bool {
             toks.push(T::Lit(c));
         }
     }
-    let s: Vec<char> = s.to_lowercase().chars().collect();
+    let s: Vec<char> = crate::value::fold_chars(s).collect();
     let (mut i, mut j) = (0, 0);
     let mut star: Option<usize> = None;
     let mut mark = 0;
@@ -1486,13 +1486,18 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 Some(v) => (int_arg(name, v)?.max(1) - 1) as usize,
                 None => 0,
             };
-            let hc: Vec<char> = hay.to_lowercase().chars().collect();
-            if from > hc.len() {
+            // 比べる形にして探し、元の文字の位置で返す
+            let n_chars = hay.chars().count();
+            if from > n_chars {
                 return Ok(Value::Int(0));
             }
-            let tail: String = hc[from..].iter().collect();
-            Ok(Value::Int(match tail.find(&needle.to_lowercase()) {
-                Some(b) => (from + tail[..b].chars().count() + 1) as i64,
+            let (hc, map) = crate::value::fold_with_map(&hay);
+            let nc: Vec<char> = crate::value::fold_chars(&needle).collect();
+            let start = map.iter().position(|&o| o >= from).unwrap_or(hc.len());
+            let hit = (start..=hc.len().saturating_sub(nc.len())).find(|&i| i + nc.len() <= hc.len() && hc[i..i + nc.len()] == nc[..]);
+            Ok(Value::Int(match hit {
+                Some(i) if i < map.len() => map[i] as i64 + 1,
+                Some(_) => n_chars as i64 + 1,
                 None => 0,
             }))
         }
@@ -1570,7 +1575,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             if any_null {
                 return Ok(Value::Null);
             }
-            Ok(Value::Int(match vals[0].to_string().to_lowercase().cmp(&vals[1].to_string().to_lowercase()) {
+            Ok(Value::Int(match crate::value::text_cmp(&vals[0].to_string(), &vals[1].to_string()) {
                 Ordering::Less => -1,
                 Ordering::Equal => 0,
                 Ordering::Greater => 1,

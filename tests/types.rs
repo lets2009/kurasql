@@ -311,3 +311,38 @@ fn aggregates_on_new_types() {
     );
     assert_eq!(s(&mut db, "SELECT STDDEV_POP(x) FROM t"), format!("{}", (((1.1f64 - 2.2).powi(2) + 0.0 + (3.3f64 - 2.2).powi(2)) / 3.0).sqrt()));
 }
+
+#[test]
+fn kana_and_width_insensitive_text() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    let r = |db: &mut Database, sql: &str| -> Vec<String> {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows.iter().map(|r| r.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).collect(),
+            o => panic!("{o:?}"),
+        }
+    };
+    // ひらがな・カタカナ・半角カナ・全角英数字・大文字小文字は同じ。濁点・半濁点は区別する
+    assert_eq!(
+        r(&mut db, "SELECT 'アイウ' = 'あいう', 'ｶﾞｷﾞ' = 'ガギ', 'ﾊﾟﾝ' = 'ぱん', 'ハハ' = 'パパ', 'ＡＢＣ' = 'abc', 'ヴァ' = 'ゔぁ'"),
+        ["TRUE|TRUE|TRUE|FALSE|TRUE|TRUE"]
+    );
+    // 区別したいとき
+    assert_eq!(r(&mut db, "SELECT 'カ' = BINARY 'か', 'カ' = 'か' COLLATE utf8mb4_ja_0900_as_cs, 'カ' = 'か' COLLATE utf8mb4_0900_ai_ci"), ["FALSE|FALSE|TRUE"]);
+    // LIKE・INSTR・LOCATE・STRCMP も同じ（位置は元の文字で数える）
+    assert_eq!(
+        r(&mut db, "SELECT 'トウキョウト' LIKE '%きょう%', INSTR('ﾄｳｷｮｳﾀﾞ', 'だ'), LOCATE('キョ', 'とうきょう'), STRCMP('あ', 'ア')"),
+        ["TRUE|6|3|0"]
+    );
+    // インデックス・一意・GROUP BY・全文検索も同じ
+    db.execute(
+        "CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(20) UNIQUE, kana VARCHAR(20), INDEX (kana), FULLTEXT (kana));
+         INSERT INTO p VALUES (1, 'りんご', 'リンゴ'), (2, 'ミカン', 'みかん'), (3, 'ﾊﾞﾅﾅ', 'ばなな');",
+    )
+    .unwrap();
+    assert!(db.execute("INSERT INTO p VALUES (4, 'リンゴ', 'x')").unwrap_err().to_string().contains("既に"));
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE kana = 'りんご'"), ["1"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'バナナ'"), ["3"]);
+    assert_eq!(r(&mut db, "SELECT COUNT(*) FROM (SELECT 'ア' AS k UNION ALL SELECT 'あ' UNION ALL SELECT 'ｱ') x GROUP BY k"), ["3"]);
+    assert_eq!(r(&mut db, "SELECT id FROM p WHERE MATCH(kana) AGAINST ('ミカン')"), ["2"]);
+}

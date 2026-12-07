@@ -532,6 +532,35 @@ impl Database {
         Ok(())
     }
 
+    /// 前の形式のファイル：文字のキーの作り方が変わったので、すべてのインデックスを作り直す
+    pub(crate) fn reindex_all(&mut self) -> Result<()> {
+        for ti in 0..self.catalog.tables.len() {
+            let t = self.catalog.tables[ti].clone();
+            for ix in &t.indexes {
+                btree::free_all(&mut self.pager, ix.root)?;
+            }
+            for f in &t.fulltext {
+                btree::free_all(&mut self.pager, f.root)?;
+            }
+            if t.hist_root != 0 {
+                btree::free_all(&mut self.pager, t.hist_root)?;
+            }
+            let tm = &mut self.catalog.tables[ti];
+            tm.indexes.iter_mut().for_each(|ix| ix.root = 0);
+            tm.fulltext.iter_mut().for_each(|f| f.root = 0);
+            tm.hist_root = 0;
+            self.fill_new_indexes(ti).map_err(|e| {
+                DbError::Exec(format!(
+                    "表 {} のインデックスを作り直せません（ひらがな・カタカナを区別しなくなったため）：{e}",
+                    t.name
+                ))
+            })?;
+        }
+        self.catalog.needs_reindex = false;
+        self.catalog.save(&mut self.pager)?;
+        self.pager.commit()
+    }
+
     /// 履歴のインデックス（主キー → 終わった版）を、主キーがあれば作る・無ければ消す
     pub(crate) fn ensure_history_index(&mut self, ti: usize) -> Result<()> {
         let t = &self.catalog.tables[ti];

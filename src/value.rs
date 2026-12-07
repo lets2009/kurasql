@@ -236,15 +236,77 @@ pub fn parse_number(s: &str) -> Option<Value> {
 }
 
 /// 文字列の比べ方：大文字・小文字と全角・半角の英数字を区別しない（MySQL の既定に近い）
+/// 半角カナ（U+FF66〜U+FF9D）を全角カナにする表
+const HALF_KANA: &str = "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
+
+/// 比べるための形にする 1 文字分（次の文字が濁点・半濁点なら合わせる）。(文字, 使った文字の数)
+fn fold_one(c: char, next: Option<char>) -> (char, usize) {
+    let u = c as u32;
+    let (mut c, mut used) = (c, 1);
+    match u {
+        // 全角の英数字・記号を半角に、全角の空白を半角に
+        0xFF01..=0xFF5E => c = char::from_u32(u - 0xFEE0).unwrap_or(c),
+        0x3000 => c = ' ',
+        // 半角カナを全角に（ｶﾞ → ガ、ﾊﾟ → パ）
+        0xFF66..=0xFF9D => {
+            c = HALF_KANA.chars().nth((u - 0xFF66) as usize).unwrap_or(c);
+            let k = c as u32;
+            let voiced = matches!(k, 0x30AB..=0x30C8 | 0x30CF..=0x30DB) && !matches!(k, 0x30C3);
+            match next {
+                Some('\u{FF9E}') if k == 0x30A6 => (c, used) = ('\u{30F4}', 2),
+                Some('\u{FF9E}') if voiced => (c, used) = (char::from_u32(k + 1).unwrap_or(c), 2),
+                Some('\u{FF9F}') if matches!(k, 0x30CF..=0x30DB) && (k - 0x30CF).is_multiple_of(3) => {
+                    (c, used) = (char::from_u32(k + 2).unwrap_or(c), 2)
+                }
+                _ => {}
+            }
+        }
+        0xFF61 => c = '。',
+        0xFF62 => c = '「',
+        0xFF63 => c = '」',
+        0xFF64 => c = '、',
+        0xFF65 => c = '・',
+        0xFF9E => c = '゛',
+        0xFF9F => c = '゜',
+        _ => {}
+    }
+    // カタカナをひらがなに（ァ〜ヶ）
+    let k = c as u32;
+    if (0x30A1..=0x30F6).contains(&k) {
+        c = char::from_u32(k - 0x60).unwrap_or(c);
+    }
+    (c, used)
+}
+
+/// 比べるための形（大文字・小文字、全角・半角の英数字、ひらがな・カタカナ、半角カナを区別しない）
 pub fn fold_chars(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.chars().flat_map(|c| {
-        let c = match c as u32 {
-            // 全角の英数字・記号を半角に
-            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            _ => c,
-        };
-        c.to_lowercase()
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i >= cs.len() {
+            return None;
+        }
+        let (c, used) = fold_one(cs[i], cs.get(i + 1).copied());
+        i += used;
+        Some(c)
     })
+    .flat_map(|c| c.to_lowercase())
+}
+
+/// fold と同じ形にし、それぞれの文字が元の何文字目から来たかも返す（INSTR などの位置用）
+pub fn fold_with_map(s: &str) -> (Vec<char>, Vec<usize>) {
+    let cs: Vec<char> = s.chars().collect();
+    let (mut out, mut map) = (Vec::with_capacity(cs.len()), Vec::with_capacity(cs.len()));
+    let mut i = 0;
+    while i < cs.len() {
+        let (c, used) = fold_one(cs[i], cs.get(i + 1).copied());
+        for l in c.to_lowercase() {
+            out.push(l);
+            map.push(i);
+        }
+        i += used;
+    }
+    (out, map)
 }
 
 pub fn fold(s: &str) -> String {
