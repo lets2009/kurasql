@@ -436,6 +436,8 @@ type Bound = Option<(Value, bool)>; // (値, その値を含むか)
 
 pub(crate) enum Plan {
     Full,
+    /// インデックスの最初の列が vals のどれかに一致する（列 IN (値, ...)）
+    In { ix: usize, vals: Vec<Value> },
     /// インデックスの左から eq の値で一致させ、次の列を lo〜hi で絞る
     Index {
         ix: usize,
@@ -582,12 +584,53 @@ pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
             best = Some((score, Plan::Index { ix: i, eq, lo, hi }));
         }
     }
+    // 列 IN (値, ...)：インデックスの最初の列なら、値ごとに引く（IN (SELECT ...) も先に値の並びになる）
+    for (i, ix) in t.indexes.iter().enumerate() {
+        let c = &t.columns[ix.columns[0]];
+        for x in &conj {
+            let Some(vals) = match_in(x, c) else { continue };
+            let score = 9 + ix.unique as u32;
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, Plan::In { ix: i, vals }));
+            }
+        }
+    }
     best.map(|(_, p)| p).unwrap_or(Plan::Full)
+}
+
+/// 列 IN (定数, ...)（NOT IN でない）なら、列の型に合わせた値（重なりを除く）。合わない値があれば None
+fn match_in(e: &Expr, c: &Column) -> Option<Vec<Value>> {
+    let Expr::InList { expr, list, negated: false } = e else { return None };
+    if !matches!(&**expr, Expr::Column { name, .. } if name.eq_ignore_ascii_case(&c.name)) || list.is_empty() || list.len() > 10_000 {
+        return None;
+    }
+    let mut keys = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for x in list {
+        if x.refers(None) || x.has_subquery() || x.has_aggregate() {
+            return None;
+        }
+        let v = eval(x, &Ctx::none()).ok()?;
+        if v.is_null() {
+            continue;
+        }
+        let v = compatible(v, c)?;
+        let mut k = Vec::new();
+        btree::encode_value(&v, &mut k);
+        if keys.insert(k) {
+            out.push(v);
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn describe_plan(t: &TableMeta, p: &Plan) -> String {
     match p {
         Plan::Full => format!("テーブル {} を全件読む", t.name),
+        Plan::In { ix, vals } => {
+            let ix = &t.indexes[*ix];
+            format!("インデックス {} で {} の {} 個の値を探す", ix.name, t.columns[ix.columns[0]].name, vals.len())
+        }
         Plan::Index { ix, eq, lo, hi } => {
             let ix = &t.indexes[*ix];
             let mut parts: Vec<String> = eq
@@ -609,6 +652,93 @@ pub(crate) fn describe_plan(t: &TableMeta, p: &Plan) -> String {
     }
 }
 
+/// WHERE の条件が全部、計画の索引で探す条件そのものか（索引の中身だけで確かめられるか）。
+/// 文字・JSON・BLOB の列の範囲、完全に一致の比較、OR などは false
+pub(crate) fn plan_covers(t: &TableMeta, p: &Plan, cond: &Expr) -> bool {
+    if crate::eval::EXACT.with(|e| e.get()) {
+        return false;
+    }
+    if let Plan::In { ix, .. } = p {
+        // 条件が IN だけのとき
+        let c = &t.columns[t.indexes[*ix].columns[0]];
+        return match_in(cond, c).is_some();
+    }
+    let Plan::Index { ix, eq, lo, hi } = p else { return false };
+    let ixm = &t.indexes[*ix];
+    let mut conj = Vec::new();
+    split_and(cond, &mut conj);
+    conj.iter().all(|x| {
+        if matches!(x, Expr::Binary { op: BinaryOp::ExactEq, .. }) {
+            return false;
+        }
+        ixm.columns.iter().enumerate().any(|(k, &col)| {
+            let c = &t.columns[col];
+            let Some((op, v)) = match_cond(x, c) else { return false };
+            match k.cmp(&eq.len()) {
+                Ordering::Less => op == BinaryOp::Eq && v.compare(&eq[k]) == Some(Ordering::Equal),
+                Ordering::Equal => {
+                    op != BinaryOp::Eq
+                        && (lo.is_some() || hi.is_some())
+                        && !matches!(c.ty, DataType::Text | DataType::Json | DataType::Blob)
+                }
+                Ordering::Greater => false,
+            }
+        })
+    })
+}
+
+/// 索引の中身だけで行を作る（本体の行を読まない）。fill の列には値を入れ、ほかは NULL。
+/// 確定していない版が無いときだけ使える（索引の中身 = 見える今の版）
+/// fill の列は、索引で = の値が決まる列（その値を入れる）
+pub(crate) fn index_only_rows(pager: &mut Pager, t: &TableMeta, p: &Plan, fill: &[usize]) -> Result<Vec<VRow>> {
+    let mut out = Vec::new();
+    let mut push = |rids: Vec<RowId>, eq: &[Value], cols: &[usize]| {
+        let mut base = vec![Value::Null; t.columns.len()];
+        for &c in fill {
+            if let Some(k) = cols.iter().position(|&x| x == c) {
+                base[c] = eq[k].clone();
+            }
+        }
+        out.extend(rids.into_iter().map(|rid| VRow { rid, since: 0, until: CURRENT, vals: base.clone() }));
+    };
+    match p {
+        Plan::Index { ix, eq, lo, hi } => {
+            let ixm = &t.indexes[*ix];
+            let rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)?;
+            push(rids, eq, &ixm.columns);
+        }
+        Plan::In { ix, vals } => {
+            let ixm = &t.indexes[*ix];
+            for v in vals {
+                let eq = std::slice::from_ref(v);
+                let rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, &None, &None)?;
+                push(rids, eq, &ixm.columns);
+            }
+        }
+        Plan::Full => {}
+    }
+    Ok(out)
+}
+
+/// 計画で引く行の位置（全件なら None）
+fn plan_rids(pager: &mut Pager, t: &TableMeta, p: &Plan, root_of: impl Fn(&crate::catalog::IndexMeta) -> crate::pager::PageId) -> Result<Option<Vec<RowId>>> {
+    Ok(match p {
+        Plan::Full => None,
+        Plan::Index { ix, eq, lo, hi } => {
+            let ixm = &t.indexes[*ix];
+            Some(index_rids(pager, t, &ixm.columns, root_of(ixm), eq, lo, hi)?)
+        }
+        Plan::In { ix, vals } => {
+            let ixm = &t.indexes[*ix];
+            let mut rids = Vec::new();
+            for v in vals {
+                rids.extend(index_rids(pager, t, &ixm.columns, root_of(ixm), std::slice::from_ref(v), &None, &None)?);
+            }
+            Some(rids)
+        }
+    })
+}
+
 /// 計画に従って今の版を集める（WHERE の残りの条件は呼び出し側で確かめる）
 pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VRow>> {
     fetch_need(pager, t, p, None)
@@ -616,11 +746,9 @@ pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VR
 
 /// fetch の、使う列だけを読む形
 pub(crate) fn fetch_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Option<&[bool]>) -> Result<Vec<VRow>> {
-    let Plan::Index { ix, eq, lo, hi } = p else {
+    let Some(rids) = plan_rids(pager, t, p, |ixm| ixm.root)? else {
         return scan_select(pager, t, &Version::Current, need, &mut |_| Ok(true));
     };
-    let ixm = &t.indexes[*ix];
-    let rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)?;
     let mut out = Vec::with_capacity(rids.len());
     for rid in rids {
         let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
@@ -635,13 +763,16 @@ pub(crate) fn fetch_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Optio
 /// 主キーの条件で、今の版と終わった版の両方から探す（履歴・REPEATABLE READ の古い時点用）。
 /// 主キーの計画でないか、履歴のインデックスが無ければ None
 pub(crate) fn fetch_versions(pager: &mut Pager, t: &TableMeta, p: &Plan, ver: &Version) -> Result<Option<Vec<VRow>>> {
-    let Plan::Index { ix, eq, lo, hi } = p else { return Ok(None) };
-    let ixm = &t.indexes[*ix];
-    if ixm.name != PRIMARY || t.hist_root == 0 {
+    let ix = match p {
+        Plan::Index { ix, .. } | Plan::In { ix, .. } => *ix,
+        Plan::Full => return Ok(None),
+    };
+    if t.indexes[ix].name != PRIMARY || t.hist_root == 0 {
         return Ok(None);
     }
-    let mut rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)?;
-    rids.extend(index_rids(pager, t, &ixm.columns, t.hist_root, eq, lo, hi)?);
+    let hist = t.hist_root;
+    let mut rids = plan_rids(pager, t, p, |ixm| ixm.root)?.unwrap_or_default();
+    rids.extend(plan_rids(pager, t, p, |_| hist)?.unwrap_or_default());
     rids.sort_by_key(|r| (r.page, r.slot));
     rids.dedup();
     let mut out = Vec::with_capacity(rids.len());

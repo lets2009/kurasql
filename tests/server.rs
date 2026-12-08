@@ -984,3 +984,24 @@ fn group_commit_with_many_writers() {
     assert_eq!(c.value("SELECT n FROM g WHERE id = 0").as_deref(), Some("200"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn index_only_respects_other_transactions() {
+    let (port, dir) = start("", Duration::from_secs(5));
+    let mut a = Client::connect(port, "root", "", "app").unwrap();
+    let mut b = Client::connect(port, "root", "", "app").unwrap();
+    a.one("CREATE TABLE q (id INT PRIMARY KEY, cat INT, INDEX (cat))");
+    let vals: Vec<String> = (0..100).map(|i| format!("({i}, {})", i % 5)).collect();
+    a.one(&format!("INSERT INTO q VALUES {}", vals.join(",")));
+    assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat = 1").as_deref(), Some("20"));
+    // A が確定していない変更を持っている間、B（読み取りの窓口）には見えない
+    a.query("BEGIN; INSERT INTO q VALUES (1000, 1), (1001, 1); DELETE FROM q WHERE id = 1; UPDATE q SET cat = 9 WHERE id = 6");
+    assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat = 1").as_deref(), Some("20"));
+    assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat IN (1, 9)").as_deref(), Some("20"));
+    assert_eq!(a.value("SELECT COUNT(*) FROM q WHERE cat = 1").as_deref(), Some("20"));
+    a.one("COMMIT");
+    assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat = 1").as_deref(), Some("20"));
+    assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat = 9").as_deref(), Some("1"));
+    assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat IN (1, 9)").as_deref(), Some("21"));
+    let _ = std::fs::remove_dir_all(dir);
+}

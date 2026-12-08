@@ -44,6 +44,12 @@ const WAL_MAGIC: &[u8; 8] = b"HAKOWAL1";
 /// 今の形の WAL の記録：目印 8 + 通し番号 8 + ページ数 4 +（ページ番号 4 + ページ）× ページ数 + WAL_END 8 + チェックサム 8
 const WAL2_MAGIC: &[u8; 8] = b"HAKOWAL2";
 const WAL2_HEAD: usize = 8 + 8 + 4;
+/// 今の形の WAL の記録：目印 8 + 通し番号 8 + 中身の長さ 4 + 項目の数 4 + 項目… + WAL_END 8 + チェックサム 8。
+/// 項目：ページ番号 4 + 種類 1（0 = ページ丸ごと 4096、1 = 差分：範囲の数 2 +（位置 2 + 長さ 2 + バイト）…）。
+/// 差分は、同じ WAL ファイルの前の記録にそのページの丸ごとがあるときだけ使う
+/// （本体のページが書きかけで壊れていても、丸ごとから戻せる。PostgreSQL の full_page_writes と同じ考え）
+const WAL3_MAGIC: &[u8; 8] = b"HAKOWAL3";
+const WAL3_HEAD: usize = 8 + 8 + 4 + 4;
 /// WAL がこれを超えたらチェックポイント
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
@@ -205,6 +211,12 @@ pub struct Pager {
     shared: SharedPages,
     /// まとめて確定（None なら確定のたびに自分で同期する）
     group: Option<Arc<GroupSync>>,
+    /// この確定の前の中身（変えたページの、最初に変える前。差分を作るため）
+    before: HashMap<PageId, Box<PageBuf>>,
+    /// 今の WAL ファイルに丸ごとを書いたページ（これらは差分で書ける）
+    logged: HashSet<PageId>,
+    /// 前の確定で書いたヘッダー（差分を作るため）
+    last_hdr: Option<Box<PageBuf>>,
 }
 
 impl Drop for Pager {
@@ -265,6 +277,9 @@ impl Pager {
             crashed: false,
             shared: Default::default(),
             group: None,
+            before: HashMap::new(),
+            logged: HashSet::new(),
+            last_hdr: None,
         };
         p.recover()?;
         let mut created = false;
@@ -316,9 +331,11 @@ impl Pager {
         let mut records: Vec<WalRecord> = Vec::new();
         for d in &datas {
             if d.starts_with(WAL_MAGIC) {
-                records.extend(parse_wal(d).map(|r| (0, r)));
-            } else {
+                records.extend(parse_wal(d).map(|r| (0, r.into_iter().map(|(id, b)| (id, Entry::Full(b))).collect())));
+            } else if d.starts_with(WAL2_MAGIC) {
                 records.extend(parse_wal2(d));
+            } else {
+                records.extend(parse_wal3(d));
             }
         }
         records.sort_by_key(|r| r.0);
@@ -326,15 +343,33 @@ impl Pager {
             self.wal_seq = last.0 + 1;
         }
         if !records.is_empty() {
-            // 通し番号の順に書く（同じページは後の記録が勝つ）
-            let mut page_count = 0;
-            for (_, pages) in &records {
-                for (id, img) in pages {
-                    if *id == 0 {
-                        page_count = get_u32(img, 8);
+            // 通し番号の順に組み立てる（丸ごとの上に差分を当てる）
+            let mut pages: HashMap<PageId, Box<PageBuf>> = HashMap::new();
+            for (_, entries) in &records {
+                for (id, e) in entries {
+                    match e {
+                        Entry::Full(img) => {
+                            let mut b = Box::new([0u8; PAGE_SIZE]);
+                            b.copy_from_slice(img);
+                            pages.insert(*id, b);
+                        }
+                        Entry::Diff(ranges) => {
+                            if !pages.contains_key(id) {
+                                let mut b = Box::new([0u8; PAGE_SIZE]);
+                                let _ = self.file.read_exact_at(&mut b[..], *id as u64 * PAGE_SIZE as u64);
+                                pages.insert(*id, b);
+                            }
+                            let b = pages.get_mut(id).unwrap();
+                            for (off, bytes) in ranges {
+                                b[*off..*off + bytes.len()].copy_from_slice(bytes);
+                            }
+                        }
                     }
-                    self.file.write_all_at(img, *id as u64 * PAGE_SIZE as u64)?;
                 }
+            }
+            let page_count = pages.get(&0).map(|h| get_u32(&h[..], 8)).unwrap_or(0);
+            for (id, b) in &pages {
+                self.file.write_all_at(&b[..], *id as u64 * PAGE_SIZE as u64)?;
             }
             // 最後の確定よりファイルが長ければ切り詰める（後で詰めて短くなったことがある）
             let want = page_count as u64 * PAGE_SIZE as u64;
@@ -375,6 +410,9 @@ impl Pager {
         }
         self.wal_active = 1 - self.wal_active;
         self.wal_len = 0;
+        // 新しい WAL には、どのページもまず丸ごと書く
+        self.logged.clear();
+        self.last_hdr = None;
         let data = self.file.clone();
         self.ckpt = Some(std::thread::spawn(move || {
             data.sync_all()?;
@@ -419,6 +457,8 @@ impl Pager {
             w.sync_all()?;
         }
         self.wal_len = 0;
+        self.logged.clear();
+        self.last_hdr = None;
         self.wal_unsynced.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(g) = &self.group {
             g.mark_all_synced();
@@ -590,6 +630,9 @@ impl Pager {
             crashed: false,
             shared,
             group: None,
+            before: HashMap::new(),
+            logged: HashSet::new(),
+            last_hdr: None,
         };
         p.read_header()?;
         Ok(p)
@@ -690,7 +733,12 @@ impl Pager {
         }
         self.load(id)?;
         self.note(id);
-        self.dirty.insert(id);
+        if self.dirty.insert(id) {
+            // 確定済みの中身を控える（WAL に差分で書くため）
+            if self.logged.contains(&id) {
+                self.before.insert(id, self.cache[&id].clone());
+            }
+        }
         Ok(self.cache.get_mut(&id).unwrap())
     }
 
@@ -817,20 +865,27 @@ impl Pager {
 
     // ---------- 確定・取り消し ----------
 
-    fn build_wal(&self) -> (Vec<u8>, Vec<PageId>, Box<PageBuf>) {
+    fn build_wal(&mut self) -> (Vec<u8>, Vec<PageId>, Box<PageBuf>) {
         let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
         let hdr = self.header_page();
-        let mut w = Vec::with_capacity(WAL2_HEAD + (ids.len() + 1) * (4 + PAGE_SIZE) + 16);
-        w.extend_from_slice(WAL2_MAGIC);
+        let mut w = Vec::with_capacity(WAL3_HEAD + 16 + ids.len() * 256);
+        w.extend_from_slice(WAL3_MAGIC);
         w.extend_from_slice(&self.wal_seq.to_le_bytes());
+        w.extend_from_slice(&0u32.to_le_bytes()); // 中身の長さ（後で書く）
         w.extend_from_slice(&(ids.len() as u32 + 1).to_le_bytes());
-        w.extend_from_slice(&0u32.to_le_bytes());
-        w.extend_from_slice(&hdr[..]);
+        let hdr_before = self.last_hdr.take();
+        put_entry(&mut w, 0, &hdr[..], if self.logged.contains(&0) { hdr_before.as_deref().map(|b| &b[..]) } else { None });
+        self.logged.insert(0);
+        self.last_hdr = Some(hdr.clone());
         for id in &ids {
-            w.extend_from_slice(&id.to_le_bytes());
-            w.extend_from_slice(&self.cache[id][..]);
+            let before = if self.logged.contains(id) { self.before.get(id).map(|b| &b[..]) } else { None };
+            put_entry(&mut w, *id, &self.cache[id][..], before);
+            self.logged.insert(*id);
         }
+        self.before.clear();
+        let body = (w.len() - WAL3_HEAD) as u32;
+        w[16..20].copy_from_slice(&body.to_le_bytes());
         let sum = sum64(&w);
         w.extend_from_slice(WAL_END);
         w.extend_from_slice(&sum.to_le_bytes());
@@ -951,6 +1006,7 @@ impl Pager {
     /// 確定していない変更をすべて捨てる
     pub fn rollback(&mut self) -> Result<()> {
         self.undo = None;
+        self.before.clear();
         for id in self.dirty.drain() {
             self.cache.remove(&id);
         }
@@ -974,7 +1030,115 @@ impl Pager {
 
 /// 今の形の WAL：読める記録を前から順に（壊れた記録から先は捨てる）
 /// WAL の 1 つの記録（通し番号, (ページ番号, ページの中身)）
-type WalRecord<'a> = (u64, Vec<(PageId, &'a [u8])>);
+/// WAL の 1 つの項目
+enum Entry<'a> {
+    Full(&'a [u8]),
+    /// (位置, バイト) の並び
+    Diff(Vec<(usize, &'a [u8])>),
+}
+
+type WalRecord<'a> = (u64, Vec<(PageId, Entry<'a>)>);
+
+/// 差分の範囲（8 バイト単位で比べ、近い範囲はつなぐ）
+fn diff_ranges(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < PAGE_SIZE {
+        if old[i..i + 8] != new[i..i + 8] {
+            let mut j = i + 8;
+            while j < PAGE_SIZE && old[j..j + 8] != new[j..j + 8] {
+                j += 8;
+            }
+            match out.last_mut() {
+                Some((s, e)) if i - (*s + *e) <= 16 => *e = j - *s,
+                _ => out.push((i, j - i)),
+            }
+            i = j;
+        } else {
+            i += 8;
+        }
+    }
+    out
+}
+
+/// WAL の項目を書く（before があり、差分の方が小さければ差分で）
+fn put_entry(w: &mut Vec<u8>, id: PageId, page: &[u8], before: Option<&[u8]>) {
+    w.extend_from_slice(&id.to_le_bytes());
+    if let Some(old) = before {
+        let ranges = diff_ranges(old, page);
+        let size: usize = ranges.iter().map(|(_, l)| 4 + l).sum::<usize>() + 2;
+        if size < PAGE_SIZE / 2 {
+            w.push(1);
+            w.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
+            for (off, len) in ranges {
+                w.extend_from_slice(&(off as u16).to_le_bytes());
+                w.extend_from_slice(&(len as u16).to_le_bytes());
+                w.extend_from_slice(&page[off..off + len]);
+            }
+            return;
+        }
+    }
+    w.push(0);
+    w.extend_from_slice(page);
+}
+
+/// 今の形（HAKOWAL3）の WAL：読める記録を前から順に（壊れた記録から先は捨てる）
+fn parse_wal3(d: &[u8]) -> Vec<WalRecord<'_>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while d.len() >= pos + WAL3_HEAD && &d[pos..pos + 8] == WAL3_MAGIC {
+        let seq = u64::from_le_bytes(d[pos + 8..pos + 16].try_into().unwrap());
+        let body_len = get_u32(d, pos + 16) as usize;
+        let n = get_u32(d, pos + 20) as usize;
+        let body = pos + WAL3_HEAD + body_len;
+        if n == 0 || d.len() < body + 16 || &d[body..body + 8] != WAL_END {
+            break;
+        }
+        let sum = u64::from_le_bytes(d[body + 8..body + 16].try_into().unwrap());
+        if sum64(&d[pos..body]) != sum {
+            break;
+        }
+        let Some(entries) = parse_entries(&d[pos + WAL3_HEAD..body], n) else { break };
+        out.push((seq, entries));
+        pos = body + 16;
+    }
+    out
+}
+
+fn parse_entries(b: &[u8], n: usize) -> Option<Vec<(PageId, Entry<'_>)>> {
+    let mut out = Vec::with_capacity(n);
+    let mut p = 0;
+    for _ in 0..n {
+        let id = get_u32(b.get(p..p + 4)?, 0);
+        let kind = *b.get(p + 4)?;
+        p += 5;
+        match kind {
+            0 => {
+                out.push((id, Entry::Full(b.get(p..p + PAGE_SIZE)?)));
+                p += PAGE_SIZE;
+            }
+            1 => {
+                let cnt = get_u16(b.get(p..p + 2)?, 0) as usize;
+                p += 2;
+                let mut ranges = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let off = get_u16(b.get(p..p + 2)?, 0) as usize;
+                    let len = get_u16(b.get(p + 2..p + 4)?, 0) as usize;
+                    p += 4;
+                    if off + len > PAGE_SIZE {
+                        return None;
+                    }
+                    ranges.push((off, b.get(p..p + len)?));
+                    p += len;
+                }
+                out.push((id, Entry::Diff(ranges)));
+            }
+            _ => return None,
+        }
+    }
+    (p == b.len()).then_some(out)
+}
+
 
 fn parse_wal2(d: &[u8]) -> Vec<WalRecord<'_>> {
     const REC: usize = 4 + PAGE_SIZE;
@@ -991,7 +1155,7 @@ fn parse_wal2(d: &[u8]) -> Vec<WalRecord<'_>> {
         if sum64(&d[pos..body]) != sum {
             break;
         }
-        out.push((seq, d[pos + WAL2_HEAD..body].chunks(REC).map(|c| (get_u32(c, 0), &c[4..])).collect()));
+        out.push((seq, d[pos + WAL2_HEAD..body].chunks(REC).map(|c| (get_u32(c, 0), Entry::Full(&c[4..]))).collect()));
         pos = body + 16;
     }
     out

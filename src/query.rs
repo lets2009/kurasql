@@ -10,7 +10,7 @@ use crate::ast::*;
 use crate::error::{exec_err, DbError, Result};
 use crate::eval::{eval, first_column, is_true, scalar, value_key, Ctx, Scope, ScopeCol, Sub, SubRunner};
 use crate::executor::{ext_values, plan, describe_plan, scan_versions, Plan, Version, ROWID, SINCE, UNTIL};
-use crate::value::{sort_cmp, Value};
+use crate::value::{sort_cmp, DataType, Value};
 use crate::Database;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -1081,7 +1081,8 @@ impl Database {
                 SrcData::Table { ti, ver } => {
                     let ti = *ti;
                     // 主キーの列は、REPEATABLE READ で自分の書いた行を見分けるのに使うので読む
-                    if let (Some(nd), Some(pk)) = (needs[j].as_mut(), self.catalog.tables[ti].primary()) {
+                    let mine_filter = crate::executor::SNAPSHOT.with(|v| v.get()) != 0 && !self.session.txn.rows.is_empty();
+                    if let (true, Some(nd), Some(pk)) = (mine_filter, needs[j].as_mut(), self.catalog.tables[ti].primary()) {
                         for &c in &pk.columns {
                             if let Some(x) = nd.get_mut(c) {
                                 *x = true;
@@ -1123,7 +1124,34 @@ impl Database {
                         Version::Current => {
                             let p = plan(t, cond.as_ref());
                             notes.push(describe_plan(t, &p));
+                            // 確定していない版が無ければ、索引の中身 = 見える今の版
+                            let clean = if self.pager.is_readonly() { !self.pager.pending() } else { self.txns.active.is_empty() };
+                            // 索引だけで答えられるか：使う列が、索引の = で決まる文字以外の列だけ
+                            let fixed = match &p {
+                                Plan::Index { eq, .. } => eq.len(),
+                                Plan::In { .. } => 1,
+                                Plan::Full => 0,
+                            };
+                            let fill: Option<Vec<usize>> = match (&p, need) {
+                                (Plan::Index { ix, .. } | Plan::In { ix, .. }, Some(nd)) if fast && clean => {
+                                    let ixc = &t.indexes[*ix].columns;
+                                    nd.iter()
+                                        .enumerate()
+                                        .filter(|(_, n)| **n)
+                                        .map(|(col, _)| {
+                                            ixc.iter().position(|&c| c == col).filter(|&k| k < fixed)?;
+                                            (!matches!(t.columns[col].ty, DataType::Text | DataType::Json | DataType::Blob)).then_some(col)
+                                        })
+                                        .collect()
+                                }
+                                _ => None,
+                            };
                             match (&p, &cond) {
+                                (Plan::Index { .. } | Plan::In { .. }, Some(c)) if fill.is_some() && crate::executor::plan_covers(t, &p, c) => {
+                                    cond_applied = true;
+                                    notes.push("（索引の中身だけで答える）".into());
+                                    crate::executor::index_only_rows(&mut self.pager, t, &p, fill.as_deref().unwrap_or(&[]))?
+                                }
                                 // 全件を読むとき：読みながら条件で絞る（合わない行を並べない）
                                 (Plan::Full, Some(c)) if fast => {
                                     cond_applied = true;

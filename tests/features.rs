@@ -658,3 +658,46 @@ fn flush_log_at_trx_commit_2() {
     assert_eq!(one(&mut db, "SELECT @@innodb_flush_log_at_trx_commit"), int(1));
     assert!(db.execute("SET GLOBAL innodb_flush_log_at_trx_commit = 3").is_err());
 }
+
+#[test]
+fn torn_pages_come_back_from_full_images_and_diffs() {
+    // チェックポイントの後に書き換わったページが、本体で全部壊れていても（書きかけ）、
+    // WAL のページ丸ごと＋差分から戻る
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, cat INT, v VARCHAR(50), INDEX (cat))").unwrap();
+    let vals: Vec<String> = (0..3000).map(|i| format!("({i}, {}, 'v{i}')", i % 10)).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    db.checkpoint().unwrap();
+    let before = std::fs::read(&f.0).unwrap();
+    // 同じページを何度も書き換える（2 回目からは WAL に差分で書かれる）
+    for k in 0..20 {
+        db.execute(&format!("UPDATE t SET v = 'k{k}' WHERE cat = {}", k % 10)).unwrap();
+        db.execute(&format!("INSERT INTO t VALUES ({}, 1, 'n')", 10000 + k)).unwrap();
+        db.execute(&format!("DELETE FROM t WHERE id = {}", k * 7)).unwrap();
+    }
+    let expect_sum = one(&mut db, "SELECT SUM(LENGTH(v)) FROM t");
+    let expect_k = one(&mut db, "SELECT COUNT(*) FROM t WHERE v = 'k19'");
+    db.simulate_crash();
+    let after = std::fs::read(&f.0).unwrap();
+    let wal_len = std::fs::metadata(f.wal()).unwrap().len();
+    // 差分で書いているので、WAL は全ページを毎回書くより十分小さい
+    assert!(wal_len < 4 * 1024 * 1024, "WAL {wal_len} バイト");
+    // 変わったページを全部こわす
+    let mut torn = after.clone();
+    let mut broken = 0;
+    for (p, chunk) in torn.chunks_mut(4096).enumerate() {
+        let old = before.get(p * 4096..(p + 1) * 4096);
+        if old != Some(&*chunk) {
+            chunk.fill(0xAB);
+            broken += 1;
+        }
+    }
+    assert!(broken > 10, "{broken}");
+    std::fs::write(&f.0, &torn).unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT SUM(LENGTH(v)) FROM t"), expect_sum);
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE v = 'k19'"), expect_k);
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE cat = 1"), int(300 + 20 - 2));
+    assert!(matches!(db.execute("CHECK TABLE t").unwrap().pop().unwrap(), Output::Rows { .. }));
+}

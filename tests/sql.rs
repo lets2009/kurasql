@@ -651,3 +651,54 @@ fn like_patterns() {
     db.execute("SET hakodb_exact_compare = 0").unwrap();
     assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w a, w b WHERE a.s LIKE CONCAT(b.s, '%') AND b.s = 'ab'"), 3);
 }
+
+#[test]
+fn index_only_counts_and_in_lists() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, cat INT, name VARCHAR(20), price DECIMAL(8,2), INDEX (cat), INDEX (name), INDEX (price))").unwrap();
+    let vals: Vec<String> = (0..1000).map(|i| format!("({i}, {}, '{}', {}.50)", i % 10, if i % 2 == 0 { "Apple" } else { "りんご" }, i % 50)).collect();
+    db.execute(&format!("INSERT INTO p VALUES {}", vals.join(","))).unwrap();
+    db.execute("DELETE FROM p WHERE id < 20; UPDATE p SET cat = 99 WHERE id BETWEEN 20 AND 29").unwrap();
+    let n = |db: &mut Database, sql: &str| -> i64 {
+        match one(db, sql) {
+            Value::Int(i) => i,
+            v => panic!("{sql}: {v:?}"),
+        }
+    };
+    // 索引だけで数える（消した行・変えた行は数えない）
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 7"), 97);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 99"), 10);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = '7'"), 97);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat >= 3 AND cat < 5"), 194);
+    assert_eq!(n(&mut db, "SELECT SUM(cat) FROM p WHERE cat = 7"), 679);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE price = 7.5"), 19);
+    // 索引で決まらない条件・文字の列は本体を読む（結果は同じ）
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 7 AND id > 500"), 50);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE name = 'APPLE'"), 490);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE name = 'リンゴ'"), 490);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 7 OR cat = 8"), 194);
+    assert_eq!(one(&mut db, "SELECT MAX(id) FROM p WHERE cat = 7"), int(997));
+    // IN（値ごとに索引を引く）
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat IN (1, 2, NULL, 2)"), 194);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat IN ('1', 2.0)"), 194);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE id IN (5, 25, 500, 5000)"), 2);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat NOT IN (1, 2)"), 786);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat IN (1, 2) AND id < 100"), 14);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE name IN ('apple', 'x')"), 490);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat IN (SELECT cat FROM p WHERE id IN (100, 201))"), 194);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat IN (SELECT cat FROM p WHERE id = -1)"), 0);
+    assert!(table(&mut db, "EXPLAIN SELECT * FROM p WHERE cat IN (1, 2)").1.iter().any(|r| r.iter().any(|v| v.to_string().contains("2 個の値"))));
+    // 書き換えにも使える
+    db.execute("UPDATE p SET price = 0 WHERE cat IN (3, 4)").unwrap();
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE price = 0"), 194);
+    db.execute("DELETE FROM p WHERE id IN (30, 31, 32)").unwrap();
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p"), 977);
+    // 自分のトランザクションの中の変更も数える
+    db.execute("BEGIN; INSERT INTO p VALUES (5000, 7, 'x', 1); DELETE FROM p WHERE id = 997").unwrap();
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 7"), 97);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat IN (7)"), 97);
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 7"), 97);
+    assert_eq!(one(&mut db, "SELECT MAX(id) FROM p WHERE cat = 7"), int(997));
+}
