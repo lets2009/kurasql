@@ -1152,6 +1152,20 @@ impl Database {
             Statement::Revoke { privs, level, users } => self.revoke(privs, level, users),
             Statement::ShowGrants(u) => self.show_grants(u),
             Statement::UpdateMulti { from, assignments, where_ } => self.update_multi(from, assignments, where_),
+            // WITH の表を作ってから UPDATE・DELETE を実行し、終わったら捨てる
+            Statement::WithDml { with, recursive, stmt } => {
+                let base = self.ctes.len();
+                let mut res = Ok(());
+                for c in &with {
+                    res = self.materialize_cte(c, recursive);
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                let r = res.and_then(|_| self.run(*stmt));
+                self.ctes.truncate(base);
+                r
+            }
             Statement::DeleteMulti { targets, from, where_ } => self.delete_multi(targets, from, where_),
             Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),

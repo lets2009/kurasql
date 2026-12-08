@@ -94,7 +94,7 @@ impl Scope {
                     None => name.to_string(),
                 };
                 if self.cols.is_empty() {
-                    exec_err(format!("列 {shown} を使うには FROM でテーブルを指定してください"))
+                    exec_err(format!("列 {shown} がありません（使うには FROM でテーブルを指定してください）"))
                 } else {
                     exec_err(format!("列 {shown} がありません"))
                 }

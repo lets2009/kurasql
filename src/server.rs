@@ -409,6 +409,10 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1452, "23000")
             } else if (has("主キー") || has("一意インデックス")) && has("既にあります") {
                 (1062, "23000")
+            } else if has("Recursive query aborted") {
+                (3636, "HY000")
+            } else if has("Not unique table/alias") {
+                (1066, "42000")
             } else if has("has run out") {
                 (4084, "HY000")
             } else if has("has out of range value for options") {

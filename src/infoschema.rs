@@ -108,6 +108,7 @@ fn static_variables() -> &'static HashMap<String, Value> {
         put("gtid_purged", t(""));
         put("gtid_executed", t(""));
         put("max_execution_time", Value::Int(0));
+        put("cte_max_recursion_depth", Value::Int(1000));
         put("big_tables", Value::Int(0));
         put("sql_safe_updates", Value::Int(0));
         m

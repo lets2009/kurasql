@@ -1162,7 +1162,7 @@ impl Database {
         }
     }
 
-    fn materialize_cte(&mut self, c: &Cte, recursive: bool) -> Result<()> {
+    pub(crate) fn materialize_cte(&mut self, c: &Cte, recursive: bool) -> Result<()> {
         let q = (*c.query).clone();
         let rename = |h: Vec<String>| -> Result<Vec<String>> {
             match &c.columns {
@@ -1216,9 +1216,14 @@ impl Database {
         });
         let idx = self.ctes.len() - 1;
         let mut working = result.clone();
-        for round in 0.. {
-            if round >= 10000 {
-                return exec_err(format!("WITH RECURSIVE {} の繰り返しが 10000 回を超えました", c.name));
+        // 繰り返しの上限（MySQL と同じ cte_max_recursion_depth。既定 1000）
+        let depth = crate::infoschema::sys_var("cte_max_recursion_depth").and_then(|v| v.to_string().parse::<u64>().ok()).unwrap_or(1000);
+        for round in 0u64.. {
+            if round > depth {
+                return exec_err(format!(
+                    "Recursive query aborted after {round} iterations. Try increasing @@cte_max_recursion_depth to a larger value.（WITH RECURSIVE {} の繰り返しが上限 {depth} を超えました）",
+                    c.name
+                ));
             }
             self.ctes[idx].rows = working;
             let mut new = Vec::new();

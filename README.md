@@ -136,7 +136,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | ビュー | `CREATE [OR REPLACE] VIEW 名前 [(列)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、`SHOW CREATE VIEW`、`SHOW FULL TABLES`、`information_schema.views`、`RENAME TABLE`、1 つの表から選ぶだけのビューへの `INSERT`・`UPDATE`・`DELETE`（`WITH CHECK OPTION` も） |
 | サブクエリ | `(SELECT ...)`、`IN (SELECT ...)`、`EXISTS`、`FROM (SELECT ...) AS x`、外側の列を参照するもの（相関サブクエリ） |
 | 集合 | `UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（`MINUS`） |
-| WITH | `WITH`、`WITH RECURSIVE` |
+| WITH | `WITH`、`WITH RECURSIVE`（再帰の上限は MySQL と同じ `cte_max_recursion_depth`・既定 1000）、`WITH ... UPDATE`・`WITH ... DELETE`（複数の表も）、サブクエリ・派生表・`INSERT ... SELECT`・ビューの中の `WITH`。同じ名前を 2 つ書くとエラー（MySQL と同じ） |
 | 型 | 整数 `TINYINT SMALLINT MEDIUMINT INT BIGINT`（`UNSIGNED`・MySQL と同じ範囲の検査）、`DECIMAL(p,s)`（正確な小数・38 桁まで）、`FLOAT DOUBLE`、`CHAR(n) VARCHAR(n)`（長さの検査）`TEXT`、`ENUM`、`SET`（選択肢の順に並べ直す）、`BOOL`、`DATE DATETIME(fsp) TIMESTAMP TIME`、`BINARY VARBINARY BLOB`、`JSON` |
 | 値の書き方 | `1.5`（DECIMAL）、`1e3`（DOUBLE）、`X'CAFE'`・`0xCAFE`、`DATE '2026-12-07'`・`TIMESTAMP '...'`、`INTERVAL 1 DAY` |
 | 式 | `AND OR XOR NOT`、比較、`<=>`、`IS [NOT] NULL/TRUE/FALSE/UNKNOWN`、`[NOT] LIKE ... [ESCAPE]`、`[NOT] REGEXP`・`RLIKE`、`[NOT] IN`、`比較 ANY`・`SOME`・`ALL (SELECT ...)`、`[NOT] BETWEEN`、`CASE`、`+ - * / DIV % MOD`、`& \| ^ << >> ~`、`\|\|`（つなぐ）、`->`・`->>`（JSON）、`BINARY x`、数字の文字列と数の比較（`id = '5'`） |

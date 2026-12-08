@@ -527,6 +527,21 @@ impl Parser {
         if self.eat_kw("USE") {
             return Ok(Statement::Use(self.ident()?));
         }
+        // WITH ... UPDATE・DELETE
+        if self.is_kw("WITH") {
+            let at = self.pos;
+            self.advance();
+            let (with, recursive) = self.cte_list()?;
+            if self.eat_kw("UPDATE") {
+                let stmt = Box::new(self.update()?);
+                return Ok(Statement::WithDml { with, recursive, stmt });
+            }
+            if self.eat_kw("DELETE") {
+                let stmt = Box::new(self.delete()?);
+                return Ok(Statement::WithDml { with, recursive, stmt });
+            }
+            self.pos = at;
+        }
         if self.at_query() || (self.peek() == &Token::LParen && matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("SELECT") || s.eq_ignore_ascii_case("WITH"))) {
             return Ok(Statement::Select(Box::new(self.select()?)));
         }
@@ -534,70 +549,7 @@ impl Parser {
             return self.update();
         }
         if self.eat_kw("DELETE") {
-            self.eat_kw("LOW_PRIORITY");
-            self.eat_kw("QUICK");
-            let ignore = self.eat_kw("IGNORE");
-            if !self.is_kw("FROM") {
-                // DELETE a, b FROM a JOIN b ...
-                let mut targets = Vec::new();
-                loop {
-                    targets.push(self.table_name()?);
-                    if self.peek() == &Token::Dot && self.peek_at(1) == &Token::Star {
-                        self.advance();
-                        self.advance();
-                    }
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
-                self.expect_kw("FROM")?;
-                let from = self.parse_from_list()?;
-                let where_ = self.opt_where()?;
-                if ignore {
-                    return syntax_err("複数の表をまたぐ DELETE IGNORE はまだ使えません");
-                }
-                return Ok(Statement::DeleteMulti { targets, from, where_ });
-            }
-            self.expect_kw("FROM")?;
-            let start = self.pos;
-            let table = self.table_name()?;
-            let multi = self.is_kw("USING") || self.peek() == &Token::Comma || self.peek() == &Token::Dot;
-            if multi {
-                // DELETE FROM a, b USING a JOIN b ...
-                self.pos = start;
-                let mut targets = Vec::new();
-                loop {
-                    targets.push(self.table_name()?);
-                    if self.peek() == &Token::Dot && self.peek_at(1) == &Token::Star {
-                        self.advance();
-                        self.advance();
-                    }
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
-                self.expect_kw("USING")?;
-                let from = self.parse_from_list()?;
-                let where_ = self.opt_where()?;
-                if ignore {
-                    return syntax_err("複数の表をまたぐ DELETE IGNORE はまだ使えません");
-                }
-                return Ok(Statement::DeleteMulti { targets, from, where_ });
-            }
-            if self.is_kw("AS") || self.at_plain_name() {
-                // DELETE FROM t AS x WHERE ...（別名付き）
-                self.pos = start;
-                let from = vec![self.parse_from_source(JoinKind::Cross)?];
-                let target = from[0].alias.clone().unwrap_or_else(|| table.clone());
-                let where_ = self.opt_where()?;
-                if ignore {
-                    return syntax_err("別名を付けた DELETE IGNORE はまだ使えません");
-                }
-                return Ok(Statement::DeleteMulti { targets: vec![target], from, where_ });
-            }
-            let where_ = self.opt_where()?;
-            let (order_by, limit) = self.order_limit()?;
-            return Ok(Statement::Delete { table, where_, order_by, limit, ignore });
+            return self.delete();
         }
         if self.eat_kw("EXPLAIN") {
             return Ok(Statement::Explain(Box::new(self.statement()?)));
@@ -1701,35 +1653,37 @@ impl Parser {
         self.is_kw("SELECT") || self.is_kw("WITH")
     }
 
-    /// SELECT 文全体（WITH・UNION・ORDER BY・LIMIT を含む）
-    fn select(&mut self) -> Result<Select> {
-        let mut with = Vec::new();
-        let mut recursive = false;
-        if self.eat_kw("WITH") {
-            recursive = self.eat_kw("RECURSIVE");
-            loop {
-                let name = self.ident()?;
-                let columns = if self.eat(&Token::LParen) {
-                    let cs = self.ident_list()?;
-                    self.expect(&Token::RParen)?;
-                    Some(cs)
-                } else {
-                    None
-                };
-                self.expect_kw("AS")?;
-                self.expect(&Token::LParen)?;
-                let query = Box::new(self.select()?);
+    /// WITH の後の [RECURSIVE] 名前 [(列)] AS (SELECT ...), ...（同じ名前は MySQL と同じくエラー）
+    fn cte_list(&mut self) -> Result<(Vec<Cte>, bool)> {
+        let recursive = self.eat_kw("RECURSIVE");
+        let mut with: Vec<Cte> = Vec::new();
+        loop {
+            let name = self.ident()?;
+            if with.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                return Err(crate::error::DbError::Exec(format!("Not unique table/alias: '{name}'（WITH の名前 {name} が重なっています）")));
+            }
+            let columns = if self.eat(&Token::LParen) {
+                let cs = self.ident_list()?;
                 self.expect(&Token::RParen)?;
-                with.push(Cte {
-                    name,
-                    columns,
-                    query,
-                });
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
+                Some(cs)
+            } else {
+                None
+            };
+            self.expect_kw("AS")?;
+            self.expect(&Token::LParen)?;
+            let query = Box::new(self.select()?);
+            self.expect(&Token::RParen)?;
+            with.push(Cte { name, columns, query });
+            if !self.eat(&Token::Comma) {
+                break;
             }
         }
+        Ok((with, recursive))
+    }
+
+    /// SELECT 文全体（WITH・UNION・ORDER BY・LIMIT を含む）
+    fn select(&mut self) -> Result<Select> {
+        let (with, recursive) = if self.eat_kw("WITH") { self.cte_list()? } else { (Vec::new(), false) };
         let mut first = self.select_core()?;
         loop {
             let op = if self.eat_kw("UNION") {
@@ -2254,6 +2208,74 @@ impl Parser {
             }
             _ => self.err("0 以上の整数"),
         }
+    }
+
+    /// DELETE の後（単一の表・複数の表）
+    fn delete(&mut self) -> Result<Statement> {
+        self.eat_kw("LOW_PRIORITY");
+        self.eat_kw("QUICK");
+        let ignore = self.eat_kw("IGNORE");
+        if !self.is_kw("FROM") {
+            // DELETE a, b FROM a JOIN b ...
+            let mut targets = Vec::new();
+            loop {
+                targets.push(self.table_name()?);
+                if self.peek() == &Token::Dot && self.peek_at(1) == &Token::Star {
+                    self.advance();
+                    self.advance();
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect_kw("FROM")?;
+            let from = self.parse_from_list()?;
+            let where_ = self.opt_where()?;
+            if ignore {
+                return syntax_err("複数の表をまたぐ DELETE IGNORE はまだ使えません");
+            }
+            return Ok(Statement::DeleteMulti { targets, from, where_ });
+        }
+        self.expect_kw("FROM")?;
+        let start = self.pos;
+        let table = self.table_name()?;
+        let multi = self.is_kw("USING") || self.peek() == &Token::Comma || self.peek() == &Token::Dot;
+        if multi {
+            // DELETE FROM a, b USING a JOIN b ...
+            self.pos = start;
+            let mut targets = Vec::new();
+            loop {
+                targets.push(self.table_name()?);
+                if self.peek() == &Token::Dot && self.peek_at(1) == &Token::Star {
+                    self.advance();
+                    self.advance();
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect_kw("USING")?;
+            let from = self.parse_from_list()?;
+            let where_ = self.opt_where()?;
+            if ignore {
+                return syntax_err("複数の表をまたぐ DELETE IGNORE はまだ使えません");
+            }
+            return Ok(Statement::DeleteMulti { targets, from, where_ });
+        }
+        if self.is_kw("AS") || self.at_plain_name() {
+            // DELETE FROM t AS x WHERE ...（別名付き）
+            self.pos = start;
+            let from = vec![self.parse_from_source(JoinKind::Cross)?];
+            let target = from[0].alias.clone().unwrap_or_else(|| table.clone());
+            let where_ = self.opt_where()?;
+            if ignore {
+                return syntax_err("別名を付けた DELETE IGNORE はまだ使えません");
+            }
+            return Ok(Statement::DeleteMulti { targets: vec![target], from, where_ });
+        }
+        let where_ = self.opt_where()?;
+        let (order_by, limit) = self.order_limit()?;
+        Ok(Statement::Delete { table, where_, order_by, limit, ignore })
     }
 
     fn update(&mut self) -> Result<Statement> {

@@ -119,6 +119,18 @@ impl Database {
         let global = |p: &str| (p.to_string(), None);
         match st {
             Statement::Select(s) => reads(s),
+            // 中の文に要る権限（WITH の名前は表ではないので除く）＋ WITH の中で読む表
+            Statement::WithDml { with, stmt, .. } => {
+                let mut v: Vec<_> = self
+                    .required(stmt)
+                    .into_iter()
+                    .filter(|(p, t)| !(p == "SELECT" && t.as_deref().is_some_and(|t| with.iter().any(|c| c.name.eq_ignore_ascii_case(t)))))
+                    .collect();
+                for c in with {
+                    v.extend(reads(&c.query).into_iter().filter(|(_, t)| !t.as_deref().is_some_and(|t| with.iter().any(|c| c.name.eq_ignore_ascii_case(t)))));
+                }
+                v
+            }
             Statement::Insert(i) => {
                 let mut v = vec![need("INSERT", &i.table)];
                 if i.replace {

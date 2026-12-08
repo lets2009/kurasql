@@ -818,3 +818,29 @@ fn streaming_aggregation_matches() {
     let e = db.execute("SELECT h, n FROM s GROUP BY h").unwrap_err();
     assert!(e.to_string().contains("GROUP BY"), "{e}");
 }
+
+#[test]
+fn with_before_update_delete_and_recursion_limit() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE emp (id INT PRIMARY KEY, boss INT, sal INT)").unwrap();
+    db.execute("INSERT INTO emp VALUES (1, NULL, 100), (2, 1, 80), (3, 1, 70), (4, 2, 50), (5, 4, 30)").unwrap();
+    // WITH ... UPDATE・DELETE（MySQL と同じ書き方）
+    db.execute("WITH x AS (SELECT id FROM emp WHERE boss = 1) UPDATE emp SET sal = sal + 1 WHERE id IN (SELECT id FROM x)").unwrap();
+    assert_eq!(one(&mut db, "SELECT SUM(sal) FROM emp WHERE boss = 1"), int(152));
+    db.execute("WITH RECURSIVE sub AS (SELECT id FROM emp WHERE id = 4 UNION ALL SELECT e.id FROM emp e JOIN sub ON e.boss = sub.id) DELETE FROM emp WHERE id IN (SELECT id FROM sub)").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM emp"), int(3));
+    db.execute("WITH x AS (SELECT id, sal FROM emp) UPDATE emp, x SET emp.sal = x.sal * 2 WHERE emp.id = x.id AND x.id = 1").unwrap();
+    assert_eq!(one(&mut db, "SELECT sal FROM emp WHERE id = 1"), int(200));
+    db.execute("WITH x AS (SELECT 3 AS id) DELETE emp FROM emp JOIN x ON emp.id = x.id").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM emp"), int(2));
+    // WITH の表は文の間だけ
+    assert!(db.execute("SELECT * FROM x").is_err());
+    // 同じ名前は MySQL と同じくエラー
+    assert!(err(&mut db, "WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x").contains("Not unique table/alias"));
+    // 再帰の上限（cte_max_recursion_depth、既定 1000）
+    let deep = "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000) SELECT COUNT(*) FROM s";
+    assert!(err(&mut db, deep).contains("Recursive query aborted after 1001 iterations"));
+    db.execute("SET cte_max_recursion_depth = 5000").unwrap();
+    assert_eq!(one(&mut db, deep), int(2000));
+}

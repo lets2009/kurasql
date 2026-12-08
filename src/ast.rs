@@ -59,6 +59,8 @@ pub enum Statement {
     /// ALTER SEQUENCE [IF EXISTS] 名前 ...
     AlterSequence { name: String, opts: crate::sequence::SeqOptions, if_exists: bool },
     DropSequence { names: Vec<String>, if_exists: bool },
+    /// WITH ... UPDATE / DELETE（stmt は UPDATE・DELETE。WITH の表は文の間だけある）
+    WithDml { with: Vec<Cte>, recursive: bool, stmt: Box<Statement> },
     ShowCreateSequence(String),
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
     Maintain { op: String, tables: Vec<String> },
