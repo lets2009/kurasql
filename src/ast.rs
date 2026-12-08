@@ -425,10 +425,35 @@ pub enum JtOn {
     Default(Value),
 }
 
+/// 索引の指定（USE INDEX・IGNORE INDEX・FORCE INDEX）
+#[derive(Debug, Clone, Default)]
+pub struct IndexHint {
+    /// USE・FORCE：この索引だけを使う（空なら索引を使わない）
+    pub only: Option<Vec<String>>,
+    /// IGNORE：この索引を使わない
+    pub ignore: Vec<String>,
+    /// FORCE：索引を使えるなら、全件読みより索引を選ぶ
+    pub force: bool,
+}
+
+impl IndexHint {
+    /// この名前の索引を使ってよいか
+    pub fn allows(&self, name: &str) -> bool {
+        !self.ignore.iter().any(|n| n.eq_ignore_ascii_case(name)) && self.only.as_ref().is_none_or(|o| o.iter().any(|n| n.eq_ignore_ascii_case(name)))
+    }
+
+    /// 指定に書いた索引の名前
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.only.iter().flatten().chain(&self.ignore)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FromItem {
     pub source: Source,
     pub alias: Option<String>,
+    /// 索引の指定
+    pub hint: IndexHint,
     pub join: JoinKind,
     pub on: Option<Expr>,
     /// JOIN ... USING (列, ...)

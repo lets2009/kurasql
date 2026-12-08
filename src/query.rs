@@ -9,7 +9,7 @@
 use crate::ast::*;
 use crate::error::{exec_err, DbError, Result};
 use crate::eval::{eval, first_column, is_true, scalar, Ctx, Scope, ScopeCol, Sub, SubRunner};
-use crate::executor::{ext_values, plan, describe_plan, scan_versions, Plan, Version, ROWID, SINCE, UNTIL};
+use crate::executor::{ext_values, plan, plan_hinted, describe_plan, scan_versions, Plan, Version, ROWID, SINCE, UNTIL};
 use crate::value::{sort_cmp, DataType, Value};
 use crate::Database;
 use std::cell::RefCell;
@@ -459,6 +459,8 @@ struct Src {
     data: SrcData,
     join: JoinKind,
     on: Option<Expr>,
+    /// 索引の指定（USE・IGNORE・FORCE INDEX）
+    hint: crate::ast::IndexHint,
 }
 
 enum SrcData {
@@ -1435,7 +1437,7 @@ impl Database {
                     let (h, rows) = self.info_schema_table(tb, sizes.as_ref())?;
                     let alias = f.alias.unwrap_or_else(|| tb.to_string());
                     let scope = Scope::named(Some(&alias), h);
-                    return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on });
+                    return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on, hint: Default::default() });
                 }
                 if !self.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
                     && let Some(vi) = self.catalog.find_view(&name)
@@ -1463,7 +1465,7 @@ impl Database {
                     }
                     let alias = f.alias.unwrap_or(v.name);
                     let scope = Scope::named(Some(&alias), h);
-                    return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on });
+                    return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on, hint: Default::default() });
                 }
                 if let Some(c) = self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(&name)) {
                     if !matches!(version, VersionSpec::Current) {
@@ -1482,6 +1484,9 @@ impl Database {
                     }
                     let ver = self.version_of(&version)?;
                     let t = &self.catalog.tables[ti];
+                    if let Some(n) = f.hint.names().find(|n| !t.indexes.iter().any(|ix| ix.name.eq_ignore_ascii_case(n))) {
+                        return exec_err(format!("Key '{n}' doesn't exist in table '{}'", t.name));
+                    }
                     let alias = f.alias.unwrap_or_else(|| t.name.clone());
                     let mut scope = Scope::named(Some(&alias), t.columns.iter().map(|c| c.name.clone()));
                     if history {
@@ -1526,6 +1531,7 @@ impl Database {
             data,
             join: f.join,
             on: f.on,
+            hint: f.hint,
         })
     }
 
@@ -1712,7 +1718,8 @@ impl Database {
                 let snap = crate::executor::SNAPSHOT.with(|v| v.get());
                 let plain = snap == 0 && t.fulltext.is_empty() && cond.as_ref().is_none_or(|c| !c.has_subquery());
                 if plain && let Some(mut agg) = StreamAgg::new(&s, &srcs[0].scope, None)? {
-                    let mut p = plan(t, cond.as_ref());
+                    let hint = &srcs[0].hint;
+                    let mut p = plan_hinted(t, cond.as_ref(), hint);
                     let scope = &srcs[0].scope;
                     let c = cond.as_ref().map(|c| crate::eval::bind(c, scope));
                     let need = needs[0].as_deref();
@@ -1752,7 +1759,7 @@ impl Database {
                         }
                         _ => None,
                     };
-                    if fill.is_none() {
+                    if fill.is_none() && !hint.force {
                         p = crate::executor::prefer_scan(&mut self.pager, t, p);
                     }
                     notes.push(format!("{}（読みながら集計する。行を溜めない）", describe_plan(t, &p)));
@@ -1842,7 +1849,7 @@ impl Database {
                             }
                         }
                         Version::Current => {
-                            let mut p = plan(t, cond.as_ref());
+                            let mut p = plan_hinted(t, cond.as_ref(), &src.hint);
                             // 確定していない版が無ければ、索引の中身 = 見える今の版
                             let clean = if self.pager.is_readonly() { !self.pager.pending() } else { self.txns.active.is_empty() };
                             // 索引だけで答えられるか：使う列が、索引の = で決まる文字以外の列だけ
@@ -1866,7 +1873,7 @@ impl Database {
                                 _ => None,
                             };
                             let covered = fill.is_some() && cond.as_ref().is_some_and(|c| crate::executor::plan_covers(t, &p, c));
-                            if !covered {
+                            if !covered && !src.hint.force {
                                 p = crate::executor::prefer_scan(&mut self.pager, t, p);
                             }
                             notes.push(describe_plan(t, &p));

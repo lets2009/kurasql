@@ -2142,6 +2142,7 @@ impl Parser {
                 version: VersionSpec::Current,
             },
             alias: None,
+            hint: Default::default(),
             join,
             on: None,
             using: Vec::new(),
@@ -2211,8 +2212,59 @@ impl Parser {
             }
         }
         item.source = Source::Table { name, version };
-        item.alias = self.opt_alias()?;
+        item.alias = if self.at_index_hint() { None } else { self.opt_alias()? };
+        item.hint = self.index_hints()?;
         Ok(item)
+    }
+
+    /// USE・IGNORE・FORCE INDEX（KEY）が続くか
+    fn at_index_hint(&self) -> bool {
+        (self.is_kw("USE") || self.is_kw("IGNORE") || self.is_kw("FORCE")) && (self.is_kw_at(1, "INDEX") || self.is_kw_at(1, "KEY"))
+    }
+
+    /// 表の後の索引の指定（いくつでも）。FOR ORDER BY・FOR GROUP BY の指定は、行の探し方には使わない
+    fn index_hints(&mut self) -> Result<IndexHint> {
+        let mut h = IndexHint::default();
+        while self.at_index_hint() {
+            let kind = self.ident()?.to_ascii_uppercase();
+            self.advance();
+            let mut for_rows = true;
+            if self.eat_kw("FOR") && !self.eat_kw("JOIN") {
+                if !self.eat_kw("ORDER") {
+                    self.expect_kw("GROUP")?;
+                }
+                self.expect_kw("BY")?;
+                for_rows = false;
+            }
+            self.expect(&Token::LParen)?;
+            let mut names = Vec::new();
+            while self.peek() != &Token::RParen {
+                if self.eat_kw("PRIMARY") {
+                    names.push("PRIMARY".to_string());
+                } else {
+                    names.push(self.ident()?);
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            if !for_rows {
+                continue;
+            }
+            match kind.as_str() {
+                "IGNORE" => h.ignore.extend(names),
+                k => {
+                    // USE INDEX () は索引を使わない（FORCE は空にできない）
+                    if k == "FORCE" && names.is_empty() {
+                        return self.err("索引の名前");
+                    }
+                    h.force |= k == "FORCE";
+                    h.only.get_or_insert_with(Vec::new).extend(names);
+                }
+            }
+        }
+        Ok(h)
     }
 
     /// JSON_TABLE の COLUMNS (...)

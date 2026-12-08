@@ -435,7 +435,9 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Interrupted { timeout: false } => (1317, "70100"),
         DbError::Interrupted { timeout: true } => (3024, "HY000"),
         DbError::Exec(_) => {
-            if has("Unknown thread id") {
+            if has("doesn't exist in table") {
+                (1176, "42000")
+            } else if has("Unknown thread id") {
                 (1094, "HY000")
             } else if has("You are not owner of thread") {
                 (1095, "HY000")

@@ -956,3 +956,41 @@ fn wide_ranges_read_the_whole_table() {
         one(&mut db, "SELECT SUM(v) FROM ev WHERE d + 0 >= 100 AND d + 0 < 50000")
     );
 }
+
+/// USE INDEX・IGNORE INDEX・FORCE INDEX（MySQL と同じ書き方。無い索引の名前はエラー）
+#[test]
+fn index_hints() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, INDEX ix_a (a), INDEX ix_b (b))").unwrap();
+    let vals: Vec<String> = (0..200).map(|i| format!("({i}, {}, {})", i % 10, i % 7)).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    let plan = |db: &mut Database, q: &str| one(db, &format!("EXPLAIN {q}")).to_string();
+    assert!(plan(&mut db, "SELECT * FROM t WHERE a = 3 AND b = 2").contains("ix_"));
+    assert!(plan(&mut db, "SELECT * FROM t IGNORE INDEX (ix_a, ix_b) WHERE a = 3 AND b = 2").contains("全件"));
+    assert!(plan(&mut db, "SELECT * FROM t USE INDEX (ix_b) WHERE a = 3 AND b = 2").contains("ix_b"));
+    assert!(plan(&mut db, "SELECT * FROM t AS x FORCE KEY (ix_a) WHERE x.a = 3 AND x.b = 2").contains("ix_a"));
+    assert!(plan(&mut db, "SELECT * FROM t x USE INDEX () WHERE a = 3").contains("全件"));
+    assert!(plan(&mut db, "SELECT * FROM t IGNORE INDEX FOR ORDER BY (ix_a) WHERE a = 3").contains("ix_a"));
+    assert!(plan(&mut db, "SELECT * FROM t IGNORE INDEX (PRIMARY) WHERE id = 3").contains("全件"));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t IGNORE INDEX (ix_a) WHERE a = 3"), one(&mut db, "SELECT COUNT(*) FROM t WHERE a = 3"));
+    assert!(db.execute("SELECT * FROM t USE INDEX (nope) WHERE a = 1").unwrap_err().to_string().contains("Key 'nope' doesn't exist in table 't'"));
+    // 別名としての use・ignore はそのまま使える
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t ignore WHERE ignore.a = 3"), Value::Int(20));
+}
+
+/// 日付・時刻を数として使う（MySQL と同じく数字を並べた数）
+#[test]
+fn temporal_values_in_numeric_context() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    let q = |db: &mut Database, e: &str| one(db, &format!("SELECT {e}")).to_string();
+    assert_eq!(q(&mut db, "DATE '2026-06-21' + 0"), "20260621");
+    assert_eq!(q(&mut db, "TIMESTAMP '2026-06-21 04:41:00' + 0"), "20260621044100");
+    assert_eq!(q(&mut db, "TIME '04:41:05' + 0"), "44105");
+    assert_eq!(q(&mut db, "TIME '-01:02:03' + 0"), "-10203");
+    assert_eq!(q(&mut db, "CAST('2026-06-21 04:41:00.5' AS DATETIME(1)) + 0"), "20260621044100.5");
+    db.execute("CREATE TABLE d (x DATETIME)").unwrap();
+    db.execute("INSERT INTO d VALUES ('2026-01-02 03:04:05'), ('2026-03-01 00:00:00')").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM d WHERE x + 0 >= 20260201000000"), Value::Int(1));
+}

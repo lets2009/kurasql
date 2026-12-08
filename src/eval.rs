@@ -539,14 +539,23 @@ fn to_num(v: Value) -> Result<Value> {
             Some(n @ (Value::Int(_) | Value::Real(_) | Value::Null)) => n,
             _ => return exec_err(format!("{} は数ではありません", v.to_sql())),
         },
-        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
-            return exec_err(format!(
-                "日付 {} は計算に使えません（DATE_ADD・INTERVAL・DATEDIFF を使ってください）",
-                v.to_sql()
-            ))
-        }
+        // MySQL と同じく、数字を並べた数にする（DATE は YYYYMMDD、DATETIME は YYYYMMDDHHMMSS、TIME は HHMMSS）
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => temporal_number(&v)?,
         Value::Blob(_) => return exec_err("BLOB は計算に使えません"),
     })
+}
+
+/// 日付・時刻を数字の並びの数にする（秒の端数があれば小数。TIME の負は負の数）
+fn temporal_number(v: &Value) -> Result<Value> {
+    let text = v.to_string();
+    let neg = matches!(v, Value::Time(_)) && text.starts_with('-');
+    let mut body: String = text.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    // 値は秒の端数の桁数を持たないので、端数の終わりの 0 は落とす
+    if body.contains('.') {
+        body = body.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    let s = if neg { format!("-{body}") } else { body };
+    parse_number(&s).ok_or_else(|| DbError::Exec(format!("{} は数ではありません", v.to_sql())))
 }
 
 /// ビット演算の値（MySQL と同じく 64 ビットの符号なしとして扱う）

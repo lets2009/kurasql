@@ -618,11 +618,16 @@ fn tighten(cur: Bound, new: (Value, bool), lower: bool) -> Bound {
 }
 
 pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
+    plan_hinted(t, where_, &Default::default())
+}
+
+/// 索引の指定（USE・IGNORE・FORCE INDEX）に従って計画を立てる（指定に無い索引は使わない）
+pub(crate) fn plan_hinted(t: &TableMeta, where_: Option<&Expr>, hint: &crate::ast::IndexHint) -> Plan {
     let Some(w) = where_ else { return Plan::Full };
     let mut conj = Vec::new();
     split_and(w, &mut conj);
     let mut best: Option<(u32, Plan)> = None;
-    for (i, ix) in t.indexes.iter().enumerate() {
+    for (i, ix) in t.indexes.iter().enumerate().filter(|(_, ix)| hint.allows(&ix.name)) {
         let mut eq = Vec::new();
         let (mut lo, mut hi): (Bound, Bound) = (None, None);
         for &col in &ix.columns {
@@ -663,7 +668,7 @@ pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
         }
     }
     // 列 IN (値, ...)：インデックスの最初の列なら、値ごとに引く（IN (SELECT ...) も先に値の並びになる）
-    for (i, ix) in t.indexes.iter().enumerate() {
+    for (i, ix) in t.indexes.iter().enumerate().filter(|(_, ix)| hint.allows(&ix.name)) {
         let c = &t.columns[ix.columns[0]];
         for x in &conj {
             let Some(vals) = match_in(x, c) else { continue };
