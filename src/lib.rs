@@ -285,7 +285,7 @@ impl Database {
         eval::ROW_COUNT.with(|c| c.set(self.session.row_count));
         let vars = std::mem::take(&mut self.session.user_vars);
         eval::USER_VARS.with(|v| *v.borrow_mut() = vars);
-        eval::SYS_VARS.with(|v| *v.borrow_mut() = self.system_variables());
+        eval::SYS_VARS.with(|v| *v.borrow_mut() = self.dynamic_variables());
         if matches!(stmt, Statement::ShowWarnings) {
             self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
             let rows = self

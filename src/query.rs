@@ -8,7 +8,7 @@
 //!   5. 残りの WHERE → GROUP BY → HAVING → ORDER BY → 列を作る → DISTINCT → LIMIT
 use crate::ast::*;
 use crate::error::{exec_err, DbError, Result};
-use crate::eval::{eval, first_column, is_true, scalar, value_key, Ctx, Scope, ScopeCol, Sub, SubRunner};
+use crate::eval::{eval, first_column, is_true, scalar, Ctx, Scope, ScopeCol, Sub, SubRunner};
 use crate::executor::{ext_values, plan, describe_plan, scan_versions, Plan, Version, ROWID, SINCE, UNTIL};
 use crate::value::{sort_cmp, DataType, Value};
 use crate::Database;
@@ -98,11 +98,35 @@ fn wrap_sub(e: DbError) -> DbError {
 }
 
 pub(crate) fn key_of(vals: &[Value]) -> Vec<u8> {
-    let mut k = Vec::new();
+    let mut k = Vec::with_capacity(32);
     for v in vals {
-        k.extend(value_key(v));
+        crate::eval::value_key_into(v, &mut k);
     }
     k
+}
+
+/// 結合用のキーを buf に作る（NULL があれば false = 一致しない）。列そのものは値をコピーしない
+fn join_key_into(keys: &[Expr], scope: &Scope, row: &[Value], buf: &mut Vec<u8>) -> Result<bool> {
+    buf.clear();
+    for e in keys {
+        match e {
+            Expr::ColumnAt { idx, .. } => {
+                let v = &row[*idx];
+                if v.is_null() {
+                    return Ok(false);
+                }
+                crate::eval::value_key_into(v, buf);
+            }
+            e => {
+                let v = eval(e, &Ctx::row(scope, row, None))?;
+                if v.is_null() {
+                    return Ok(false);
+                }
+                crate::eval::value_key_into(&v, buf);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// 結合用のキー（NULL があれば一致しない）
@@ -402,6 +426,10 @@ fn join(
         }
         rest.push(c);
     }
+    // 列の位置を先に決めておく
+    let lkeys: Vec<Expr> = lkeys.iter().map(|e| crate::eval::bind(e, lscope)).collect();
+    let rkeys: Vec<Expr> = rkeys.iter().map(|e| crate::eval::bind(e, rscope)).collect();
+    let rest: Vec<Expr> = rest.iter().map(|e| crate::eval::bind(e, &combined)).collect();
     let check_rest = |row: &[Value]| -> Result<bool> {
         for c in &rest {
             if !is_true(&eval(c, &Ctx::row(&combined, row, None))?) {
@@ -422,18 +450,22 @@ fn join(
     if !lkeys.is_empty() {
         *note = format!("ハッシュ結合（{}）", lkeys.iter().zip(&rkeys).map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join(" AND "));
         let mut map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut buf = Vec::with_capacity(32);
         for (i, r) in right.iter().enumerate() {
-            let vals = rkeys.iter().map(|e| eval(e, &Ctx::row(rscope, r, None))).collect::<Result<Vec<_>>>()?;
-            if let Some(k) = join_key(&vals) {
-                map.entry(k).or_default().push(i);
+            if join_key_into(&rkeys, rscope, r, &mut buf)? {
+                match map.get_mut(buf.as_slice()) {
+                    Some(v) => v.push(i),
+                    None => {
+                        map.insert(buf.clone(), vec![i]);
+                    }
+                }
             }
         }
         for l in &left {
             crate::executor::check_interrupt()?;
             let mut matched = false;
-            let vals = lkeys.iter().map(|e| eval(e, &Ctx::row(lscope, l, None))).collect::<Result<Vec<_>>>()?;
-            if let Some(k) = join_key(&vals)
-                && let Some(is) = map.get(&k)
+            if join_key_into(&lkeys, lscope, l, &mut buf)?
+                && let Some(is) = map.get(buf.as_slice())
             {
                 for &i in is {
                     let row = concat(l, &right[i]);
@@ -485,6 +517,7 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
         return exec_err("窓関数（OVER）は WHERE・GROUP BY・HAVING では使えません（サブクエリにしてください）");
     }
     if let Some(w) = &rest {
+        let w = &crate::eval::bind(w, scope);
         let mut kept = Vec::new();
         for r in rows {
             if is_true(&eval(w, &Ctx::row(scope, &r, sub))?) {
@@ -573,9 +606,7 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             .collect();
         let gstr: Vec<String> = gexprs.iter().map(|g| g.to_string()).collect();
         // sql_mode に ONLY_FULL_GROUP_BY が無ければ（mysqldump は '' にする）、MySQL と同じく確かめない
-        let strict = crate::eval::SYS_VARS.with(|m| {
-            m.borrow().get("sql_mode").is_none_or(|v| v.to_string().to_uppercase().contains("ONLY_FULL_GROUP_BY"))
-        });
+        let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_uppercase().contains("ONLY_FULL_GROUP_BY"));
         if strict {
             for (_, e) in &outs {
                 check_grouped(e, scope, &gidx, &gstr)?;
@@ -593,13 +624,21 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             groups.push(rows);
         } else {
             let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+            let gexprs: Vec<Expr> = gexprs.iter().map(|g| crate::eval::bind(g, scope)).collect();
+            let mut k = Vec::with_capacity(32);
             for r in rows {
-                let vals = gexprs.iter().map(|g| eval(g, &Ctx::row(scope, &r, sub))).collect::<Result<Vec<_>>>()?;
-                let k = key_of(&vals);
-                match index.get(&k) {
+                // 列そのものなら値をコピーせずにキーにする
+                k.clear();
+                for g in &gexprs {
+                    match g {
+                        Expr::ColumnAt { idx, .. } => crate::eval::value_key_into(&r[*idx], &mut k),
+                        g => crate::eval::value_key_into(&eval(g, &Ctx::row(scope, &r, sub))?, &mut k),
+                    }
+                }
+                match index.get(k.as_slice()) {
                     Some(&i) => groups[i].push(r),
                     None => {
-                        index.insert(k, groups.len());
+                        index.insert(k.clone(), groups.len());
                         groups.push(vec![r]);
                     }
                 }
@@ -623,6 +662,8 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             }
         }
         let scope = &wscope;
+        let order_w: Vec<Expr> = order_w.iter().map(|e| crate::eval::bind(e, scope)).collect();
+        let outs_w: Vec<(String, Expr)> = outs_w.iter().map(|(h, e)| (h.clone(), crate::eval::bind(e, scope))).collect();
         if !order_w.is_empty() {
             let keys = groups
                 .iter()
@@ -643,6 +684,8 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             }
         }
         let scope = &wscope;
+        let order_w: Vec<Expr> = order_w.iter().map(|e| crate::eval::bind(e, scope)).collect();
+        let outs_w: Vec<(String, Expr)> = outs_w.iter().map(|(h, e)| (h.clone(), crate::eval::bind(e, scope))).collect();
         if !order_w.is_empty() {
             let keys = rows
                 .iter()
@@ -991,7 +1034,47 @@ impl Database {
         Ok(())
     }
 
+    /// SELECT COUNT(*) FROM 表（条件・グループ・並べ替えなし）なら、行の中身を読まずに数える
+    fn count_star_fast(&mut self, s: &Select) -> Result<Option<(Vec<String>, Rows)>> {
+        let [f] = s.from.as_slice() else { return Ok(None) };
+        let [SelectItem::Expr { expr, alias }] = s.items.as_slice() else { return Ok(None) };
+        let is_count_star = matches!(expr, Expr::Function { name, args, star: true, distinct: false } if name == "COUNT" && args.is_empty());
+        let Source::Table { name, version: VersionSpec::Current } = &f.source else { return Ok(None) };
+        if !is_count_star
+            || f.on.is_some()
+            || !f.using.is_empty()
+            || f.natural
+            || s.where_.is_some()
+            || !s.group_by.is_empty()
+            || s.having.is_some()
+            || !s.windows.is_empty()
+            || !s.compound.is_empty()
+            || !s.order_by.is_empty()
+            || s.distinct
+            || s.locking
+            || s.offset > 0
+            || s.limit == Some(0)
+            || self.rowid_mode
+            || name.contains('.')
+            || crate::executor::SNAPSHOT.with(|v| v.get()) != 0
+            || self.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+            || self.catalog.find_view(name).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(ti) = self.catalog.find(name) else { return Ok(None) };
+        let t = &self.catalog.tables[ti];
+        if let Some(n) = self.notes.as_mut() {
+            n.push(format!("テーブル {} の行を数える（中身は読まない）", t.name));
+        }
+        let n = crate::executor::count_visible(&mut self.pager, t)?;
+        Ok(Some((vec![alias.clone().unwrap_or_else(|| header_of(expr))], vec![vec![Value::Int(n)]])))
+    }
+
     fn select_core(&mut self, mut s: Select) -> Result<(Vec<String>, Rows)> {
+        if let Some(r) = self.count_star_fast(&s)? {
+            return Ok(r);
+        }
         let history = s.exprs().iter().any(|e| mentions_history(e))
             || s.from.iter().any(|f| matches!(f.source, Source::Table { version: VersionSpec::All, .. }));
 
@@ -1076,6 +1159,25 @@ impl Database {
         let mut loaded: Vec<Rows> = Vec::with_capacity(n);
         for (j, src) in srcs.iter_mut().enumerate() {
             let cond = and_all(std::mem::take(&mut pushed[j]));
+            // ORDER BY ... LIMIT：1 つの表で、並べ方が表の列だけで決まるなら、
+            // 並べる列と条件の列だけを読んで先頭の件数を決め、その行だけを全部読む
+            let topk = if n == 1
+                && fast
+                && rest.is_empty()
+                && (crate::executor::SNAPSHOT.with(|v| v.get()) == 0 || self.session.txn.rows.is_empty())
+                && s.group_by.is_empty()
+                && s.having.is_none()
+                && s.windows.is_empty()
+                && !s.distinct
+                && s.compound.is_empty()
+                && !s.order_by.is_empty()
+                && !s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr.has_aggregate() || expr.has_window()))
+                && s.order_by.iter().all(|(e, _)| !e.has_aggregate() && !e.has_subquery() && !e.has_window() && refs_only(e, &src.scope))
+            {
+                s.limit.map(|l| l.saturating_add(s.offset)).filter(|&k| k <= 10_000)
+            } else {
+                None
+            };
             let mut cond_applied = false;
             let rows: Rows = match &mut src.data {
                 SrcData::Table { ti, ver } => {
@@ -1152,10 +1254,77 @@ impl Database {
                                     notes.push("（索引の中身だけで答える）".into());
                                     crate::executor::index_only_rows(&mut self.pager, t, &p, fill.as_deref().unwrap_or(&[]))?
                                 }
+                                (Plan::Full, _) if topk.is_some() => {
+                                    cond_applied = true;
+                                    let scope = &src.scope;
+                                    let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| crate::eval::bind(e, scope)).collect();
+                                    let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
+                                    let c = cond.as_ref().map(|c| crate::eval::bind(c, scope));
+                                    let mut refs = Vec::new();
+                                    for e in s.order_by.iter().map(|(e, _)| e).chain(cond.iter()) {
+                                        col_refs(e, scope, &mut refs)?;
+                                    }
+                                    let mut sel = vec![false; t.columns.len()];
+                                    for r in refs {
+                                        if let Some(x) = sel.get_mut(r) {
+                                            *x = true;
+                                        }
+                                    }
+                                    // 候補：(並べるキー, 比べる形の文字, 読んだ順, 行の位置)。2k 件たまったら k 件に絞る
+                                    let k = topk.unwrap_or(0) as usize;
+                                    type Cand = (Vec<Value>, Vec<Option<String>>, usize, crate::heap::RowId);
+                                    let cmp = |a: &Cand, b: &Cand| -> Ordering {
+                                        for (i, d) in desc.iter().enumerate() {
+                                            let o = match (&a.1[i], &b.1[i]) {
+                                                (Some(x), Some(y)) => x.cmp(y),
+                                                _ => sort_cmp(&a.0[i], &b.0[i]),
+                                            };
+                                            let o = if *d { o.reverse() } else { o };
+                                            if o != Ordering::Equal {
+                                                return o;
+                                            }
+                                        }
+                                        a.2.cmp(&b.2)
+                                    };
+                                    let mut cands: Vec<Cand> = Vec::new();
+                                    let mut seq = 0usize;
+                                    if k > 0 {
+                                        crate::executor::scan_visit(&mut self.pager, t, Some(&sel), &mut |rid, vals| {
+                                            if let Some(c) = &c
+                                                && !is_true(&eval(c, &Ctx::row(scope, &vals, None))?)
+                                            {
+                                                return Ok(());
+                                            }
+                                            let keys = order.iter().map(|e| eval(e, &Ctx::row(scope, &vals, None))).collect::<Result<Vec<_>>>()?;
+                                            let folded = keys.iter().map(|v| if let Value::Text(s) = v { Some(crate::value::fold(s)) } else { None }).collect();
+                                            cands.push((keys, folded, seq, rid));
+                                            seq += 1;
+                                            if cands.len() >= 2 * k.max(16) {
+                                                cands.select_nth_unstable_by(k - 1, cmp);
+                                                cands.truncate(k);
+                                            }
+                                            Ok(())
+                                        })?;
+                                    }
+                                    cands.sort_unstable_by(cmp);
+                                    cands.truncate(k);
+                                    // 元の順に戻す（同じ値どうしの順を、普通に読んだときと同じにする）
+                                    cands.sort_unstable_by_key(|c| c.2);
+                                    notes.push(format!("（並べる列だけ読んで先頭 {k} 件を選ぶ）"));
+                                    let mut out = Vec::with_capacity(cands.len());
+                                    for (_, _, _, rid) in cands {
+                                        if let Some(b) = crate::heap::get(&mut self.pager, rid)? {
+                                            let (since, until) = (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()));
+                                            out.push(crate::executor::VRow { rid, since, until, vals: crate::value::decode_row_some(&b[16..], t.columns.len(), need)? });
+                                        }
+                                    }
+                                    out
+                                }
                                 // 全件を読むとき：読みながら条件で絞る（合わない行を並べない）
                                 (Plan::Full, Some(c)) if fast => {
                                     cond_applied = true;
                                     let scope = &src.scope;
+                                    let c = &crate::eval::bind(c, scope);
                                     crate::executor::scan_select(&mut self.pager, t, &Version::Current, need, &mut |vals| {
                                         Ok(is_true(&eval(c, &Ctx::row(scope, vals, None))?))
                                     })?
@@ -1222,6 +1391,7 @@ impl Database {
                 None => rows,
                 Some(_) if cond_applied => rows,
                 Some(c) => {
+                    let c = &crate::eval::bind(c, &src.scope);
                     let mut kept = Vec::new();
                     for r in rows {
                         if is_true(&eval(c, &Ctx::row(&src.scope, &r, None))?) {

@@ -152,6 +152,33 @@ fn times_of(b: &[u8]) -> Result<(i64, i64)> {
     Ok((i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap())))
 }
 
+/// 全件を読み、見える今の版の need の列を、行の位置と一緒に f に渡す（行を並べて残さない）
+pub(crate) fn scan_visit(pager: &mut Pager, t: &TableMeta, need: Option<&[bool]>, f: &mut dyn FnMut(RowId, Vec<Value>) -> Result<()>) -> Result<()> {
+    let ncols = t.columns.len();
+    heap::scan_each(pager, t.first_page, &mut |rid, bytes| {
+        check_interrupt()?;
+        let (since, until) = times_of(bytes)?;
+        if !visible_now(since, until) {
+            return Ok(());
+        }
+        f(rid, crate::value::decode_row_some(&bytes[16..], ncols, need)?)
+    })
+}
+
+/// 見える今の版の数（行の中身は読まない。SELECT COUNT(*) FROM 表）
+pub(crate) fn count_visible(pager: &mut Pager, t: &TableMeta) -> Result<i64> {
+    let mut n = 0;
+    heap::scan_each(pager, t.first_page, &mut |_, bytes| {
+        check_interrupt()?;
+        let (since, until) = times_of(bytes)?;
+        if visible_now(since, until) {
+            n += 1;
+        }
+        Ok(())
+    })?;
+    Ok(n)
+}
+
 /// 全件を読む：見える版の、need の列だけを読み、keep が true の行を返す
 pub(crate) fn scan_select(
     pager: &mut Pager,
@@ -162,15 +189,17 @@ pub(crate) fn scan_select(
 ) -> Result<Vec<VRow>> {
     let mut out = Vec::new();
     let ncols = t.columns.len();
+    // 置き場を使い回す（合わない行のためにメモリを取り直さない）
+    let mut vals = Vec::with_capacity(ncols);
     heap::scan_each(pager, t.first_page, &mut |rid, bytes| {
         check_interrupt()?;
         let (since, until) = times_of(bytes)?;
         if !ver.sees_times(since, until) {
             return Ok(());
         }
-        let vals = crate::value::decode_row_some(&bytes[16..], ncols, need)?;
+        crate::value::decode_row_into(&bytes[16..], ncols, need, &mut vals)?;
         if keep(&vals)? {
-            out.push(VRow { rid, since, until, vals });
+            out.push(VRow { rid, since, until, vals: std::mem::replace(&mut vals, Vec::with_capacity(ncols)) });
         }
         Ok(())
     })?;

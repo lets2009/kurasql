@@ -702,3 +702,49 @@ fn index_only_counts_and_in_lists() {
     assert_eq!(n(&mut db, "SELECT COUNT(*) FROM p WHERE cat = 7"), 97);
     assert_eq!(one(&mut db, "SELECT MAX(id) FROM p WHERE cat = 7"), int(997));
 }
+
+#[test]
+fn fast_paths_give_the_same_results() {
+    // 近道（並べる列だけで先頭を選ぶ・行を数えるだけ）と、普通の読み方で結果が同じ
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE r (id INT PRIMARY KEY, a INT, b VARCHAR(10), c DECIMAL(6,2), d DATE, note TEXT)").unwrap();
+    let names = ["あい", "アイ", "abc", "ABD", "ｱｲ", "b", "", "かき"];
+    let vals: Vec<String> = (0..3000)
+        .map(|i| {
+            let c = if i % 13 == 0 { "NULL".to_string() } else { format!("{}.{}", i % 37, i % 10) };
+            format!("({i}, {}, '{}', {c}, '2026-01-{:02}', 'n{i}')", (i * 7919) % 50, names[i % names.len()], 1 + i % 28)
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO r VALUES {}", vals.join(","))).unwrap();
+    db.execute("DELETE FROM r WHERE id % 11 = 0; UPDATE r SET a = a + 100 WHERE id % 17 = 0").unwrap();
+    for (order, cond) in [
+        ("a", ""),
+        ("a DESC", ""),
+        ("b, a DESC", ""),
+        ("b DESC, id", "WHERE a < 30"),
+        ("c", ""),
+        ("c DESC, d", "WHERE b LIKE 'a%'"),
+        ("d DESC", "WHERE note <> 'n5'"),
+        ("a + c", ""),
+        ("r.a, r.id DESC", ""),
+    ] {
+        for (limit, offset) in [(1, 0), (10, 0), (7, 5), (40, 100), (0, 0)] {
+            let fast = rows(&mut db, &format!("SELECT * FROM r {cond} ORDER BY {order} LIMIT {limit} OFFSET {offset}"));
+            // LIMIT が大きいときは近道を使わない
+            let all = rows(&mut db, &format!("SELECT * FROM r {cond} ORDER BY {order} LIMIT 1000000"));
+            let expect: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+            assert_eq!(fast, expect, "ORDER BY {order} {cond} LIMIT {limit} OFFSET {offset}");
+        }
+    }
+    // 数えるだけ
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM r"), int(2727));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) AS n FROM r"), int(2727));
+    db.execute("BEGIN; DELETE FROM r WHERE id < 100; INSERT INTO r (id) VALUES (5000)").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM r"), int(2727 - 90 + 1));
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM r"), int(2727));
+    db.execute("CREATE VIEW vr AS SELECT * FROM r WHERE a < 10").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM vr"), one(&mut db, "SELECT COUNT(*) FROM r WHERE a < 10"));
+    assert_eq!(one(&mut db, "WITH r AS (SELECT 1 AS x) SELECT COUNT(*) FROM r"), int(1));
+}

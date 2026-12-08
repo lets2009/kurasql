@@ -72,7 +72,19 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
         // 文字列は大文字・小文字をそろえた形で入れる（比べ方と同じ順にするため）
         Value::Text(s) => {
             out.push(4);
-            put_escaped(out, crate::value::fold(s).as_bytes());
+            out.reserve(s.len() + 2);
+            // 比べる形の文字を、間に文字列を作らずにそのまま書く
+            let mut buf = [0u8; 4];
+            for c in crate::value::fold_chars(s) {
+                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                    if b == 0 {
+                        out.extend_from_slice(&[0, 0xFF]);
+                    } else {
+                        out.push(b);
+                    }
+                }
+            }
+            out.extend_from_slice(&[0, 0]);
         }
         Value::Json(s) => {
             out.push(10);

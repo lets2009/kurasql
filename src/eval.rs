@@ -295,9 +295,38 @@ pub(crate) fn as_interval(e: &Expr) -> Option<(&Expr, String)> {
     }
 }
 
+/// 行の繰り返しの前に、列の位置を決めた写しを作る（行ごとに名前で探さない）。
+/// 見つからない・あいまいな列はそのまま（評価のときに同じエラーになる）。サブクエリの中には入らない
+pub fn bind(e: &Expr, scope: &Scope) -> Expr {
+    let mut e = e.clone();
+    bind_in(&mut e, scope);
+    e
+}
+
+fn bind_in(e: &mut Expr, scope: &Scope) {
+    if let Expr::Column { table, name } = e {
+        if let Ok(idx) = scope.find(table.as_deref(), name) {
+            *e = Expr::ColumnAt { idx, table: table.take(), name: std::mem::take(name) };
+        }
+        return;
+    }
+    // 窓関数の中は別の仕組みで計算するので触らない
+    if matches!(e, Expr::Window { .. }) {
+        return;
+    }
+    for c in e.children_mut() {
+        bind_in(c, scope);
+    }
+}
+
 pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
+        Expr::ColumnAt { idx, .. } => Ok(match ctx.data {
+            Data::Row(r) => r[*idx].clone(),
+            Data::Group(g) => g.first().map(|r| r[*idx].clone()).unwrap_or(Value::Null),
+            Data::None => Value::Null,
+        }),
         Expr::Column { table, name } => {
             let i = ctx.scope.find(table.as_deref(), name)?;
             Ok(match ctx.data {
@@ -439,9 +468,7 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
         }
         Expr::SysVar(n) => {
             let key = sysvar_name(n);
-            SYS_VARS
-                .with(|m| m.borrow().get(&key).cloned())
-                .ok_or_else(|| DbError::Exec(format!("システム変数 {n} はありません")))
+            crate::infoschema::sys_var(&key).ok_or_else(|| DbError::Exec(format!("システム変数 {n} はありません")))
         }
         Expr::Param(i) => exec_err(format!("{} 番目の ? に値が渡されていません", i + 1)),
         Expr::Window { .. } => exec_err("窓関数（OVER）は SELECT の列か ORDER BY で使ってください"),
@@ -750,6 +777,11 @@ fn like_tokens(p: Vec<char>, esc: Option<char>) -> Vec<LikeTok> {
     toks
 }
 
+thread_local! {
+    /// LIKE で比べる形の文字を入れる置き場（行ごとに取り直さない）
+    static LIKE_BUF: RefCell<Vec<char>> = const { RefCell::new(Vec::new()) };
+}
+
 /// LIKE の照らし合わせ（s は比べる形にした文字の並び）
 fn like_toks(mut s_it: impl Iterator<Item = char>, toks: &[LikeTok]) -> bool {
     use LikeTok as T;
@@ -766,7 +798,25 @@ fn like_toks(mut s_it: impl Iterator<Item = char>, toks: &[LikeTok]) -> bool {
         }
         return true;
     }
-    let s: Vec<char> = s_it.collect();
+    LIKE_BUF.with(|b| {
+        let mut s = b.borrow_mut();
+        s.clear();
+        s.extend(s_it);
+        like_match(&s, toks)
+    })
+}
+
+fn like_match(s: &[char], toks: &[LikeTok]) -> bool {
+    use LikeTok as T;
+    // よくある形「途中一致」（'%abc%'）：部分の並びを探す
+    if toks.len() >= 3
+        && toks[0] == T::Many
+        && toks[toks.len() - 1] == T::Many
+        && toks[1..toks.len() - 1].iter().all(|t| matches!(t, T::Lit(_)))
+    {
+        let lit: Vec<char> = toks[1..toks.len() - 1].iter().map(|t| if let T::Lit(c) = t { *c } else { '\0' }).collect();
+        return s.windows(lit.len()).any(|w| w == lit.as_slice());
+    }
     let (mut i, mut j) = (0, 0);
     let mut star: Option<usize> = None;
     let mut mark = 0;
@@ -804,19 +854,25 @@ fn arg_count(name: &str, args: &[Value], min: usize, max: usize) -> Result<()> {
 
 /// 集計の重複を除く・GROUP BY・結合のためのキー（1 と 1.0 は同じにする）
 pub fn value_key(v: &Value) -> Vec<u8> {
+    let mut k = Vec::new();
+    value_key_into(v, &mut k);
+    k
+}
+
+/// value_key を out の終わりに足す
+pub fn value_key_into(v: &Value, out: &mut Vec<u8>) {
     match v {
-        Value::Real(r) if r.fract() == 0.0 && r.abs() < 9.0e15 => crate::btree::value_prefix(&Value::Int(*r as i64)),
+        Value::Real(r) if r.fract() == 0.0 && r.abs() < 9.0e15 => crate::btree::encode_value(&Value::Int(*r as i64), out),
         Value::Decimal(d) => {
             let n = d.normalize();
             if n.s == 0 && n.m.abs() <= i64::MAX as i128 {
-                crate::btree::value_prefix(&Value::Int(n.m as i64))
+                crate::btree::encode_value(&Value::Int(n.m as i64), out)
             } else {
-                let mut k = vec![5u8];
-                k.extend(n.to_string().into_bytes());
-                k
+                out.push(5);
+                out.extend(n.to_string().into_bytes());
             }
         }
-        v => crate::btree::value_prefix(v),
+        v => crate::btree::encode_value(v, out),
     }
 }
 
@@ -888,6 +944,25 @@ pub fn avg_of(sum: Value, n: i64) -> Result<Value> {
 }
 
 fn sum_values(vals: Vec<Value>) -> Result<Value> {
+    // 全部が整数で、途中であふれなければ整数のまま足す（よくある場合）
+    if vals.iter().all(|v| matches!(v, Value::Int(_))) {
+        let mut acc: i64 = 0;
+        let mut ok = true;
+        for v in &vals {
+            if let Value::Int(i) = v {
+                match acc.checked_add(*i) {
+                    Some(x) => acc = x,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            return Ok(Value::Int(acc));
+        }
+    }
     let mut acc = Value::Int(0);
     for v in vals {
         acc = add_values(acc, v)?;
@@ -2032,10 +2107,10 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             }
             Ok(best)
         }
-        "DATABASE" | "SCHEMA" => Ok(SYS_VARS.with(|m| m.borrow().get("database").cloned()).unwrap_or(Value::Null)),
+        "DATABASE" | "SCHEMA" => Ok(crate::infoschema::sys_var("database").unwrap_or(Value::Null)),
         "ROW_COUNT" => Ok(Value::Int(ROW_COUNT.with(|c| c.get()))),
         "FOUND_ROWS" => Ok(Value::Int(0)),
-        "VERSION" => Ok(SYS_VARS.with(|m| m.borrow().get("version").cloned()).unwrap_or(Value::Null)),
+        "VERSION" => Ok(crate::infoschema::sys_var("version").unwrap_or(Value::Null)),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
             Ok(SYS_VARS.with(|m| m.borrow().get("current_user").cloned()).unwrap_or(Value::Text("root@localhost".into())))
         }

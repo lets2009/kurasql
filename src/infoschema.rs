@@ -33,9 +33,10 @@ fn data_type(info_display: &str) -> String {
     info_display.split(['(', ' ']).next().unwrap_or("").to_ascii_lowercase()
 }
 
-impl Database {
-    /// @@ で読めるシステム変数
-    pub(crate) fn system_variables(&self) -> HashMap<String, Value> {
+/// 接続によらない既定のシステム変数（1 回だけ作る）
+fn static_variables() -> &'static HashMap<String, Value> {
+    static VARS: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
+    VARS.get_or_init(|| {
         let mut m: HashMap<String, Value> = HashMap::new();
         let mut put = |k: &str, v: Value| {
             m.insert(k.to_string(), v);
@@ -109,6 +110,20 @@ impl Database {
         put("max_execution_time", Value::Int(0));
         put("big_tables", Value::Int(0));
         put("sql_safe_updates", Value::Int(0));
+        m
+    })
+}
+
+/// システム変数を読む（文ごとに用意した接続ごとの値 → 既定の値の順）
+pub(crate) fn sys_var(key: &str) -> Option<Value> {
+    crate::eval::SYS_VARS.with(|m| m.borrow().get(key).cloned()).or_else(|| static_variables().get(key).cloned())
+}
+
+impl Database {
+    /// @@ で読めるシステム変数
+    /// 接続ごとに変わるシステム変数（文ごとに用意する。既定の値は static_variables）
+    pub(crate) fn dynamic_variables(&self) -> HashMap<String, Value> {
+        let mut m: HashMap<String, Value> = HashMap::new();
         for (k, v) in crate::process::server_vars() {
             m.insert(k.into(), v);
         }
@@ -128,6 +143,13 @@ impl Database {
         let iso = crate::txn::isolation_name(self.session.isolation);
         m.insert("transaction_isolation".into(), t(iso));
         m.insert("tx_isolation".into(), t(iso));
+        m
+    }
+
+    /// すべてのシステム変数（SHOW VARIABLES）
+    pub(crate) fn system_variables(&self) -> HashMap<String, Value> {
+        let mut m = static_variables().clone();
+        m.extend(self.dynamic_variables());
         m
     }
 

@@ -552,6 +552,12 @@ pub enum Expr {
         table: Option<String>,
         name: String,
     },
+    /// 行の中の位置が決まった列（行の繰り返しの直前に Column から作る。表示は Column と同じ）
+    ColumnAt {
+        idx: usize,
+        table: Option<String>,
+        name: String,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -683,6 +689,7 @@ impl Expr {
         match self {
             Expr::Literal(_)
             | Expr::Column { .. }
+            | Expr::ColumnAt { .. }
             | Expr::Subquery(_)
             | Expr::Exists(_)
             | Expr::UserVar(_)
@@ -732,6 +739,7 @@ impl Expr {
         match self {
             Expr::Literal(_)
             | Expr::Column { .. }
+            | Expr::ColumnAt { .. }
             | Expr::Subquery(_)
             | Expr::Exists(_)
             | Expr::UserVar(_)
@@ -868,8 +876,8 @@ impl fmt::Display for Expr {
         let not = |n: &bool| if *n { "NOT " } else { "" };
         match self {
             Expr::Literal(v) => f.write_str(&v.to_sql()),
-            Expr::Column { table: Some(t), name } => write!(f, "{t}.{name}"),
-            Expr::Column { table: None, name } => f.write_str(name),
+            Expr::Column { table: Some(t), name } | Expr::ColumnAt { table: Some(t), name, .. } => write!(f, "{t}.{name}"),
+            Expr::Column { table: None, name } | Expr::ColumnAt { table: None, name, .. } => f.write_str(name),
             Expr::Unary { op: UnaryOp::Neg, expr } => write!(f, "-{}", sub(expr)),
             Expr::Unary { op: UnaryOp::Not, expr } => write!(f, "NOT {}", sub(expr)),
             Expr::Unary { op: UnaryOp::BitNot, expr } => write!(f, "~{}", sub(expr)),

@@ -733,9 +733,16 @@ pub fn decode_row(buf: &[u8], ncols: usize) -> Result<Vec<Value>> {
 
 /// need が false の列は読み飛ばして NULL にする（使わない列の文字列を作らない）
 pub fn decode_row_some(buf: &[u8], ncols: usize, need: Option<&[bool]>) -> Result<Vec<Value>> {
+    let mut vals = Vec::with_capacity(ncols);
+    decode_row_into(buf, ncols, need, &mut vals)?;
+    Ok(vals)
+}
+
+/// decode_row_some の、置き場を使い回す形（vals は空にしてから入れる）
+pub fn decode_row_into(buf: &[u8], ncols: usize, need: Option<&[bool]>, vals: &mut Vec<Value>) -> Result<()> {
+    vals.clear();
     let corrupt = || DbError::Corrupt("行データを読めません".into());
     let mut p = 0usize;
-    let mut vals = Vec::with_capacity(ncols);
     let take = |n: usize, p: &mut usize| -> Result<&[u8]> {
         let s = buf.get(*p..*p + n).ok_or_else(corrupt)?;
         *p += n;
@@ -791,5 +798,5 @@ pub fn decode_row_some(buf: &[u8], ncols: usize, need: Option<&[bool]>) -> Resul
         };
         vals.push(v);
     }
-    Ok(vals)
+    Ok(())
 }
