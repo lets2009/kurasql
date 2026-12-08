@@ -205,7 +205,7 @@ fn set_op(op: SetOp, all: bool, a: Rows, b: Rows) -> Rows {
             if all { v } else { dedupe(v) }
         }
         SetOp::Intersect | SetOp::Except => {
-            let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut counts: crate::fxhash::FxHashMap<Vec<u8>, usize> = Default::default();
             for r in &b {
                 *counts.entry(key_of(r)).or_default() += 1;
             }
@@ -449,7 +449,7 @@ fn join(
     let outer_left = matches!(kind, JoinKind::Left | JoinKind::Full);
     if !lkeys.is_empty() {
         *note = format!("ハッシュ結合（{}）", lkeys.iter().zip(&rkeys).map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join(" AND "));
-        let mut map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut map: crate::fxhash::FxHashMap<Vec<u8>, Vec<usize>> = Default::default();
         let mut buf = Vec::with_capacity(32);
         for (i, r) in right.iter().enumerate() {
             if join_key_into(&rkeys, rscope, r, &mut buf)? {
@@ -623,7 +623,7 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
         if gexprs.is_empty() {
             groups.push(rows);
         } else {
-            let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut index: crate::fxhash::FxHashMap<Vec<u8>, usize> = Default::default();
             let gexprs: Vec<Expr> = gexprs.iter().map(|g| crate::eval::bind(g, scope)).collect();
             let mut k = Vec::with_capacity(32);
             for r in rows {
@@ -698,8 +698,22 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             rows = apply_limit(rows, s.offset, s.limit);
         }
         out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            out.push(outs_w.iter().map(|(_, e)| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>()?);
+        // 出力が列そのものだけ（同じ列を 2 度使わない）なら、値をコピーせずに行から移す
+        let idxs: Option<Vec<usize>> = outs_w.iter().map(|(_, e)| if let Expr::ColumnAt { idx, .. } = e { Some(*idx) } else { None }).collect();
+        let movable = idxs.as_ref().is_some_and(|v| {
+            let mut s = v.clone();
+            s.sort_unstable();
+            s.dedup();
+            s.len() == v.len()
+        });
+        if let (true, Some(idxs)) = (movable, idxs) {
+            for mut r in rows {
+                out.push(idxs.iter().map(|&i| std::mem::replace(&mut r[i], Value::Null)).collect());
+            }
+        } else {
+            for r in &rows {
+                out.push(outs_w.iter().map(|(_, e)| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>()?);
+            }
         }
         if !s.distinct {
             return Ok((headers, out));
@@ -1328,6 +1342,11 @@ impl Database {
                                     crate::executor::scan_select(&mut self.pager, t, &Version::Current, need, &mut |vals| {
                                         Ok(is_true(&eval(c, &Ctx::row(scope, vals, None))?))
                                     })?
+                                }
+                                // 条件が索引で探す条件そのものなら、読んだ行で確かめ直さない
+                                (Plan::Index { .. } | Plan::In { .. }, Some(c)) if crate::executor::plan_covers(t, &p, c) => {
+                                    cond_applied = true;
+                                    crate::executor::fetch_need(&mut self.pager, t, &p, need)?
                                 }
                                 _ => crate::executor::fetch_need(&mut self.pager, t, &p, need)?,
                             }

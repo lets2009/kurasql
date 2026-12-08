@@ -749,3 +749,22 @@ fn fast_paths_give_the_same_results() {
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM vr"), one(&mut db, "SELECT COUNT(*) FROM r WHERE a < 10"));
     assert_eq!(one(&mut db, "WITH r AS (SELECT 1 AS x) SELECT COUNT(*) FROM r"), int(1));
 }
+
+#[test]
+fn like_simple_shapes_do_not_mix() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE w (s TEXT); INSERT INTO w VALUES ('abc'), ('ab'), ('abcd'), ('xabc'), ('漢字かな'), ('ABC')").unwrap();
+    let c = |db: &mut Database, p: &str| -> Value { one(db, &format!("SELECT COUNT(*) FROM w WHERE s LIKE '{p}'")) };
+    // 同じ長さ・同じ先頭の文字のパターンを続けて使っても、形を取り違えない
+    assert_eq!(c(&mut db, "ab%"), int(4));
+    assert_eq!(c(&mut db, "ab_"), int(2));
+    assert_eq!(c(&mut db, "abc"), int(2));
+    assert_eq!(c(&mut db, "%bc%"), int(4));
+    assert_eq!(c(&mut db, "%bc_"), int(1));
+    assert_eq!(c(&mut db, "_bc%"), int(3));
+    assert_eq!(c(&mut db, "%字か%"), int(1));
+    assert_eq!(c(&mut db, "漢字%"), int(1));
+    assert_eq!(c(&mut db, "漢字かな"), int(1));
+    assert_eq!(c(&mut db, "ABC%"), int(3));
+}

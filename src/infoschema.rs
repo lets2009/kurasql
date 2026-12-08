@@ -116,34 +116,91 @@ fn static_variables() -> &'static HashMap<String, Value> {
 
 /// システム変数を読む（文ごとに用意した接続ごとの値 → 既定の値の順）
 pub(crate) fn sys_var(key: &str) -> Option<Value> {
-    crate::eval::SYS_VARS.with(|m| m.borrow().get(key).cloned()).or_else(|| static_variables().get(key).cloned())
+    crate::eval::SYS_VARS
+        .with(|d| d.borrow().get(key))
+        .or_else(|| crate::process::server_vars().into_iter().find(|(k, _)| *k == key).map(|(_, v)| v))
+        .or_else(|| static_variables().get(key).cloned())
+}
+
+/// 接続ごとに変わるシステム変数の名前（SHOW VARIABLES 用）
+const DYN_KEYS: &[&str] = &[
+    "autocommit", "foreign_key_checks", "hakodb_exact_compare", "last_insert_id", "identity", "database", "pseudo_thread_id",
+    "innodb_flush_log_at_trx_commit", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
+];
+
+/// 文ごとに控える、接続ごとのシステム変数の元
+#[derive(Default)]
+pub(crate) struct DynVars {
+    /// SET で変えた変数（無ければ None）
+    user: Option<HashMap<String, Value>>,
+    autocommit: bool,
+    fk_checks: bool,
+    exact: bool,
+    last_insert_id: i64,
+    database: String,
+    conn_id: u32,
+    sync_mode: u8,
+    login: String,
+    in_txn: bool,
+    isolation: &'static str,
+}
+
+impl DynVars {
+    pub(crate) fn get(&self, key: &str) -> Option<Value> {
+        if let Some(v) = self.user.as_ref().and_then(|m| m.get(key)) {
+            return Some(v.clone());
+        }
+        Some(match key {
+            "autocommit" => Value::Int(self.autocommit as i64),
+            "foreign_key_checks" => Value::Int(self.fk_checks as i64),
+            "hakodb_exact_compare" => Value::Int(self.exact as i64),
+            "last_insert_id" | "identity" => Value::Int(self.last_insert_id),
+            "database" => t(&self.database),
+            "pseudo_thread_id" => Value::Int(self.conn_id as i64),
+            "innodb_flush_log_at_trx_commit" => Value::Int(self.sync_mode as i64),
+            "current_user" => t(&self.login),
+            "in_transaction" => Value::Int(self.in_txn as i64),
+            "transaction_isolation" | "tx_isolation" => t(self.isolation),
+            _ => return None,
+        })
+    }
 }
 
 impl Database {
     /// @@ で読めるシステム変数
     /// 接続ごとに変わるシステム変数（文ごとに用意する。既定の値は static_variables）
     pub(crate) fn dynamic_variables(&self) -> HashMap<String, Value> {
+        let d = self.dyn_vars();
         let mut m: HashMap<String, Value> = HashMap::new();
+        for k in DYN_KEYS {
+            if let Some(v) = d.get(k) {
+                m.insert(k.to_string(), v);
+            }
+        }
         for (k, v) in crate::process::server_vars() {
             m.insert(k.into(), v);
         }
         for (k, v) in &self.session.sys_vars {
             m.insert(k.clone(), v.clone());
         }
-        m.insert("autocommit".into(), Value::Int(self.session.autocommit as i64));
-        m.insert("foreign_key_checks".into(), Value::Int(self.session.fk_checks as i64));
-        m.insert("hakodb_exact_compare".into(), Value::Int(self.session.exact_compare as i64));
-        m.insert("last_insert_id".into(), Value::Int(self.session.last_insert_id));
-        m.insert("identity".into(), Value::Int(self.session.last_insert_id));
-        m.insert("database".into(), t(&self.db_name));
-        m.insert("pseudo_thread_id".into(), Value::Int(self.session.conn_id as i64));
-        m.insert("innodb_flush_log_at_trx_commit".into(), Value::Int(self.pager.sync_mode() as i64));
-        m.insert("current_user".into(), t(&self.session.login));
-        m.insert("in_transaction".into(), Value::Int(self.session.txn.in_txn as i64));
-        let iso = crate::txn::isolation_name(self.session.isolation);
-        m.insert("transaction_isolation".into(), t(iso));
-        m.insert("tx_isolation".into(), t(iso));
         m
+    }
+
+    /// 文ごとに控える接続ごとの値（表は作らない。読むときに dyn_value で答える）
+    pub(crate) fn dyn_vars(&self) -> DynVars {
+        DynVars {
+            user: if self.session.sys_vars.is_empty() { None } else { Some(self.session.sys_vars.clone()) },
+            autocommit: self.session.autocommit,
+            fk_checks: self.session.fk_checks,
+            exact: self.session.exact_compare,
+            last_insert_id: self.session.last_insert_id,
+            database: self.db_name.clone(),
+            conn_id: self.session.conn_id,
+            sync_mode: self.pager.sync_mode(),
+            login: self.session.login.clone(),
+            in_txn: self.session.txn.in_txn,
+            isolation: crate::txn::isolation_name(self.session.isolation),
+        }
     }
 
     /// すべてのシステム変数（SHOW VARIABLES）

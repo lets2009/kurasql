@@ -170,7 +170,7 @@ thread_local! {
     /// SET hakodb_exact_compare = 1：文字の比較を完全に一致で行う（= も == と同じ）
     pub static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// @@システム変数
-    pub static SYS_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
+    pub(crate) static SYS_VARS: RefCell<crate::infoschema::DynVars> = RefCell::new(Default::default());
 }
 
 /// @@session.x・@@global.x の「x」だけにする
@@ -319,6 +319,16 @@ fn bind_in(e: &mut Expr, scope: &Scope) {
     }
 }
 
+/// 列（位置つき）と定数は値をコピーせずに参照で、それ以外は計算して返す
+pub fn eval_ref<'a>(e: &'a Expr, ctx: &'a Ctx) -> Result<std::borrow::Cow<'a, Value>> {
+    use std::borrow::Cow;
+    Ok(match (e, &ctx.data) {
+        (Expr::Literal(v), _) => Cow::Borrowed(v),
+        (Expr::ColumnAt { idx, .. }, Data::Row(r)) => Cow::Borrowed(&r[*idx]),
+        _ => Cow::Owned(eval(e, ctx)?),
+    })
+}
+
 pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
@@ -399,6 +409,25 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
                 let sign = if *op == BinaryOp::Sub { -1 } else { 1 };
                 crate::datefn::add_interval(&date, &n, &unit, sign)
             }
+            // 比べるだけなら、列・定数の値をコピーせずに比べる
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if !exact_mode() => {
+                let (a, b) = (eval_ref(left, ctx)?, eval_ref(right, ctx)?);
+                if a.is_null() || b.is_null() {
+                    return Ok(Value::Null);
+                }
+                match a.compare(&b) {
+                    Some(o) => Ok(Value::Bool(match op {
+                        BinaryOp::Eq => o == Ordering::Equal,
+                        BinaryOp::Ne => o != Ordering::Equal,
+                        BinaryOp::Lt => o == Ordering::Less,
+                        BinaryOp::Le => o != Ordering::Greater,
+                        BinaryOp::Gt => o == Ordering::Greater,
+                        _ => o != Ordering::Less,
+                    })),
+                    // 比べられない組み合わせは、いつもの処理でエラーにする
+                    None => binary(*op, a.into_owned(), b.into_owned()),
+                }
+            }
             _ => binary(*op, eval(left, ctx)?, eval(right, ctx)?),
         },
         Expr::IsNull { expr, negated } => Ok(Value::Bool(eval(expr, ctx)?.is_null() != *negated)),
@@ -407,13 +436,13 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
             pattern,
             negated,
         } => {
-            let v = eval(expr, ctx)?;
+            let v = eval_ref(expr, ctx)?;
             let (p, esc) = match &**pattern {
                 Expr::Function { name, args, .. } if name == "LIKE_ESCAPE" && args.len() == 2 => {
                     let e = eval(&args[1], ctx)?.to_string();
-                    (eval(&args[0], ctx)?, e.chars().next())
+                    (eval_ref(&args[0], ctx)?, e.chars().next())
                 }
-                p => (eval(p, ctx)?, Some('\\')),
+                p => (eval_ref(p, ctx)?, Some('\\')),
             };
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
@@ -718,7 +747,104 @@ fn like_exact(s: &str, p: &str, esc: Option<char>) -> bool {
 
 /// LIKE（% は 0 文字以上、_ は 1 文字。英字の大小は区別しない。esc の次の文字はそのまま）
 fn like(s: &str, p: &str, esc: Option<char>) -> bool {
-    with_pattern(p, esc, false, |toks| like_toks(crate::value::fold_chars(s), toks))
+    with_pattern(p, esc, false, |toks| {
+        // 値が比べる形にしても変わらない文字列なら、そのまま比べる（よくある形は標準の速い探し方で）
+        if crate::value::fold_is_identity(s) {
+            if let Some(hit) = with_simple_pattern(toks, |kind, lit| match kind {
+                SimpleLike::Prefix => s.starts_with(lit),
+                SimpleLike::Contains => contains_short(s.as_bytes(), lit.as_bytes()),
+                SimpleLike::Exact => s == lit,
+            }) {
+                return hit;
+            }
+            return like_toks(s.chars(), toks);
+        }
+        like_toks(crate::value::fold_chars(s), toks)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum SimpleLike {
+    Prefix,
+    Contains,
+    Exact,
+}
+
+/// 直前のパターンの単純な形：(パターンの長さ, 先頭の文字, 形, 文字列)
+type SimpleCache = Option<(usize, Option<char>, SimpleLike, String)>;
+
+thread_local! {
+    /// 行ごとに作らない
+    static SIMPLE_CACHE: RefCell<SimpleCache> = const { RefCell::new(None) };
+}
+
+/// 短い文字列の部分一致（行ごとに探す仕組みを作らない）
+fn contains_short(h: &[u8], n: &[u8]) -> bool {
+    let Some((&first, rest)) = n.split_first() else { return true };
+    if h.len() < n.len() {
+        return false;
+    }
+    let last = h.len() - n.len();
+    let mut i = 0;
+    while i <= last {
+        match h[i..=last].iter().position(|&b| b == first) {
+            Some(k) => {
+                let at = i + k;
+                if &h[at + 1..at + n.len()] == rest {
+                    return true;
+                }
+                i = at + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// パターンが単純な形なら、その形と文字列で f を呼ぶ（文字列はコピーしない）
+fn with_simple_pattern<R>(toks: &[LikeTok], f: impl FnOnce(SimpleLike, &str) -> R) -> Option<R> {
+    let first = toks.first().map(|t| if let LikeTok::Lit(c) = t { Some(*c) } else { None }).unwrap_or(None);
+    let cached = SIMPLE_CACHE.with(|c| matches!(&*c.borrow(), Some((n, fc, k, s)) if *n == toks.len() && *fc == first && lit_matches(toks, *k, s)));
+    if !cached {
+        simple_pattern(toks)?;
+    }
+    SIMPLE_CACHE.with(|c| c.borrow().as_ref().map(|(_, _, k, s)| f(*k, s)))
+}
+
+/// 'abc%'・'%abc%'・'abc'（% と _ がその形だけ）なら、その形と文字列
+fn simple_pattern(toks: &[LikeTok]) -> Option<(SimpleLike, String)> {
+    let first = toks.first().map(|t| if let LikeTok::Lit(c) = t { Some(*c) } else { None }).unwrap_or(None);
+    if let Some(hit) = SIMPLE_CACHE.with(|c| match &*c.borrow() {
+        Some((n, f, k, s)) if *n == toks.len() && *f == first && lit_matches(toks, *k, s) => Some((*k, s.clone())),
+        _ => None,
+    }) {
+        return Some(hit);
+    }
+    let lits = |t: &[LikeTok]| -> Option<String> { t.iter().map(|x| if let LikeTok::Lit(c) = x { Some(*c) } else { None }).collect() };
+    let n = toks.len();
+    let r = if n >= 2 && toks[n - 1] == LikeTok::Many && toks[0] != LikeTok::Many {
+        lits(&toks[..n - 1]).map(|s| (SimpleLike::Prefix, s))
+    } else if n >= 3 && toks[0] == LikeTok::Many && toks[n - 1] == LikeTok::Many {
+        lits(&toks[1..n - 1]).map(|s| (SimpleLike::Contains, s))
+    } else {
+        lits(toks).map(|s| (SimpleLike::Exact, s))
+    };
+    if let Some((k, s)) = &r {
+        SIMPLE_CACHE.with(|c| *c.borrow_mut() = Some((n, first, *k, s.clone())));
+    }
+    r
+}
+
+/// 覚えている単純な形が、このパターンと同じか
+fn lit_matches(toks: &[LikeTok], kind: SimpleLike, s: &str) -> bool {
+    let n = toks.len();
+    let body: &[LikeTok] = match kind {
+        SimpleLike::Prefix if n >= 2 && toks[n - 1] == LikeTok::Many => &toks[..n - 1],
+        SimpleLike::Contains if n >= 3 && toks[0] == LikeTok::Many && toks[n - 1] == LikeTok::Many => &toks[1..n - 1],
+        SimpleLike::Exact => toks,
+        _ => return false,
+    };
+    body.len() == s.chars().count() && body.iter().zip(s.chars()).all(|(t, c)| *t == LikeTok::Lit(c))
 }
 
 /// 文字の値はコピーせずに、それ以外は文字にして
@@ -2112,9 +2238,9 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "FOUND_ROWS" => Ok(Value::Int(0)),
         "VERSION" => Ok(crate::infoschema::sys_var("version").unwrap_or(Value::Null)),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
-            Ok(SYS_VARS.with(|m| m.borrow().get("current_user").cloned()).unwrap_or(Value::Text("root@localhost".into())))
+            Ok(crate::infoschema::sys_var("current_user").unwrap_or(Value::Text("root@localhost".into())))
         }
-        "CONNECTION_ID" => Ok(SYS_VARS.with(|m| m.borrow().get("pseudo_thread_id").cloned()).unwrap_or(Value::Int(0))),
+        "CONNECTION_ID" => Ok(crate::infoschema::sys_var("pseudo_thread_id").unwrap_or(Value::Int(0))),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),
         _ if crate::ast::WINDOW_ONLY.contains(&name) => exec_err(format!("{name} は窓関数です。{name}() OVER (...) の形で使ってください")),
         _ => exec_err(format!("関数 {name} はありません")),

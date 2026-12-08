@@ -328,7 +328,23 @@ pub fn fold_with_map(s: &str) -> (Vec<char>, Vec<usize>) {
 }
 
 pub fn fold(s: &str) -> String {
+    if fold_is_identity(s) {
+        return s.to_string();
+    }
     fold_chars(s).collect()
+}
+
+/// 比べる形にしても変わらない文字列か（大文字・全角英数・カタカナ・半角カナなどを含まない）。
+/// 漢字・ひらがな・小文字の英数字だけの文字列は、変換を通さずにそのまま使える
+pub fn fold_is_identity(s: &str) -> bool {
+    s.chars().all(|c| {
+        let u = c as u32;
+        if u < 0x80 {
+            return !c.is_ascii_uppercase();
+        }
+        // ひらがな・CJK 記号（全角の空白を除く）・漢字・ハングル
+        (0x3001..=0x309F).contains(&u) || (0x3400..=0x4DBF).contains(&u) || (0x4E00..=0x9FFF).contains(&u) || (0xAC00..=0xD7A3).contains(&u)
+    })
 }
 
 pub fn text_cmp(a: &str, b: &str) -> Ordering {

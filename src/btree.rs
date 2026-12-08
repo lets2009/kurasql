@@ -75,6 +75,11 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
         Value::Text(s) => {
             out.push(4);
             out.reserve(s.len() + 2);
+            // 変換の要らない文字列はそのまま（よくある場合）
+            if crate::value::fold_is_identity(s) {
+                put_escaped(out, s.as_bytes());
+                return;
+            }
             // 比べる形の文字を、間に文字列を作らずにそのまま書く
             let mut buf = [0u8; 4];
             for c in crate::value::fold_chars(s) {
