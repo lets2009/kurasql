@@ -180,6 +180,10 @@ impl Database {
                     }
                 }
                 e.counts = (e.inserted.len() as i64, e.updated.len() as i64, e.deleted.len() as i64);
+                // 見せるのは種類ごとに KEYS 個まで。覚えておく分も切る（大きな変更でメモリが増え続けないように）
+                for v in [&mut e.inserted, &mut e.updated, &mut e.deleted] {
+                    v.truncate(KEYS);
+                }
             } else {
                 // 主キーが無いと行を見分けられない：入れた数・消した数（更新は両方に数える）
                 e.counts = (ins, 0, out);

@@ -843,6 +843,53 @@ pub(crate) fn fetch_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Optio
     Ok(out)
 }
 
+/// index_only_rows と同じ行を、溜めずに 1 行ずつ f に渡す（索引の中身だけで答える集計）
+pub(crate) fn visit_index_only(pager: &mut Pager, t: &TableMeta, p: &Plan, fill: &[usize], f: &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()> {
+    let mut each = |pager: &mut Pager, ix: usize, eq: &[Value], lo: &Bound, hi: &Bound| -> Result<()> {
+        let ixm = &t.indexes[ix];
+        let mut base = vec![Value::Null; t.columns.len()];
+        for &c in fill {
+            if let Some(k) = ixm.columns.iter().position(|&x| x == c) {
+                base[c] = eq[k].clone();
+            }
+        }
+        for _ in index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)? {
+            f(base.clone())?;
+        }
+        Ok(())
+    };
+    match p {
+        Plan::Index { ix, eq, lo, hi } => each(pager, *ix, eq, lo, hi)?,
+        Plan::In { ix, vals } => {
+            for v in vals {
+                each(pager, *ix, std::slice::from_ref(v), &None, &None)?;
+            }
+        }
+        Plan::Full => {}
+    }
+    Ok(())
+}
+
+/// fetch_need と同じ行を、溜めずに 1 行ずつ f に渡す（大きな結果を集計するとき）
+pub(crate) fn visit_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Option<&[bool]>, f: &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()> {
+    let Some(rids) = plan_rids(pager, t, p, |ixm| ixm.root)? else {
+        return scan_visit(pager, t, need, &mut |_, vals| f(vals));
+    };
+    for rid in rids {
+        check_interrupt()?;
+        let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
+        let (since, until) = times_of(&bytes)?;
+        if visible_now(since, until) {
+            f(crate::value::decode_row_some(&bytes[16..], t.columns.len(), need)?)?;
+        } else if until < 0
+            && let Some((_, b)) = redirect(pager, t, rid, until)?
+        {
+            f(crate::value::decode_row_some(&b[16..], t.columns.len(), need)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// 主キーの条件で、今の版と終わった版の両方から探す（履歴・REPEATABLE READ の古い時点用）。
 /// 主キーの計画でないか、履歴のインデックスが無ければ None
 pub(crate) fn fetch_versions(pager: &mut Pager, t: &TableMeta, p: &Plan, ver: &Version) -> Result<Option<Vec<VRow>>> {

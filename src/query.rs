@@ -1697,6 +1697,64 @@ impl Database {
 
         // 4. 各表を読んで、先に当てる条件で絞る
         let mut notes = Vec::new();
+        // 1 つの表を全件読んで集計するだけなら、読みながらそのまま集計する（行を溜めない。大きな表でメモリを使い切らない）
+        if n == 1
+            && fast
+            && rest.is_empty()
+            && (!s.group_by.is_empty() || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr.has_aggregate())))
+            && !s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr.has_subquery()))
+            && let SrcData::Table { ti, ver: Version::Current } = &srcs[0].data
+        {
+            {
+                let ti = *ti;
+                let t = &self.catalog.tables[ti];
+                let cond = and_all(pushed[0].clone());
+                let snap = crate::executor::SNAPSHOT.with(|v| v.get());
+                let plain = snap == 0 && t.fulltext.is_empty() && cond.as_ref().is_none_or(|c| !c.has_subquery());
+                if plain && let Some(mut agg) = StreamAgg::new(&s, &srcs[0].scope, None)? {
+                    let p = plan(t, cond.as_ref());
+                    notes.push(format!("{}（読みながら集計する。行を溜めない）", describe_plan(t, &p)));
+                    let scope = &srcs[0].scope;
+                    let c = cond.as_ref().map(|c| crate::eval::bind(c, scope));
+                    let need = needs[0].as_deref();
+                    // 索引の中身だけで答えられるか（確定していない版が無く、使う列が索引の = で決まる文字以外の列だけ）
+                    let clean = if self.pager.is_readonly() { !self.pager.pending() } else { self.txns.active.is_empty() };
+                    let fill: Option<Vec<usize>> = match (&p, need, &cond) {
+                        (Plan::Index { ix, .. } | Plan::In { ix, .. }, Some(nd), Some(cc)) if clean && crate::executor::plan_covers(t, &p, cc) => {
+                            let fixed = match &p {
+                                Plan::Index { eq, .. } => eq.len(),
+                                _ => 1,
+                            };
+                            let ixc = &t.indexes[*ix].columns;
+                            nd.iter()
+                                .enumerate()
+                                .filter(|(_, n)| **n)
+                                .map(|(col, _)| {
+                                    ixc.iter().position(|&c| c == col).filter(|&k| k < fixed)?;
+                                    (!matches!(t.columns[col].ty, DataType::Text | DataType::Json | DataType::Blob)).then_some(col)
+                                })
+                                .collect()
+                        }
+                        _ => None,
+                    };
+                    match fill {
+                        Some(fill) => crate::executor::visit_index_only(&mut self.pager, t, &p, &fill, &mut |vals| agg.push(vals, None))?,
+                        None => crate::executor::visit_need(&mut self.pager, t, &p, need, &mut |vals| {
+                            if let Some(c) = &c
+                                && !is_true(&eval(c, &Ctx::row(scope, &vals, None))?)
+                            {
+                                return Ok(());
+                            }
+                            agg.push(vals, None)
+                        })?,
+                    }
+                    if let Some(ns) = self.notes.as_mut() {
+                        ns.extend(notes);
+                    }
+                    return agg.finish(None);
+                }
+            }
+        }
         let mut loaded: Vec<Rows> = Vec::with_capacity(n);
         for (j, src) in srcs.iter_mut().enumerate() {
             let cond = and_all(std::mem::take(&mut pushed[j]));

@@ -38,9 +38,17 @@ fn main() {
         done += 1000;
         if done % 100_000 == 0 {
             let (w, f) = (hakodb::pager::LOG_WRITTEN.load(Relaxed), hakodb::pager::PAGES_FLUSHED.load(Relaxed));
-            println!("{:>8} 行：実行 {:.2} 秒・確定 {:.2} 秒／WAL {} MB・書き出し {} ページ", done, te, tc, (w - w0) >> 20, f - f0);
+            let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024)).unwrap_or(0);
+            println!("{:>8} 行：実行 {:.2} 秒・確定 {:.2} 秒／WAL {} MB・書き出し {} ページ・メモリ {rss} MB", done, te, tc, (w - w0) >> 20, f - f0);
             (te, tc, w0, f0) = (0.0, 0.0, w, f);
         }
+    }
+    // 大きな表への問い合わせでのメモリ
+    let rss = || std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024)).unwrap_or(0);
+    for q in ["SELECT COUNT(*) FROM ev", "SELECT MAX(id) FROM ev", "SELECT COUNT(*) FROM ev WHERE user_id >= 0", "SELECT kind, COUNT(*), SUM(amount) FROM ev GROUP BY kind", "SELECT COUNT(*) FROM ev WHERE created >= '2026-03-01' AND created < '2026-03-03'"] {
+        let t = Instant::now();
+        let r = db.execute(q).unwrap();
+        println!("{q}：{:.2} 秒・最大メモリ {} MB（{:?}）", t.elapsed().as_secs_f64(), rss(), match r.last() { Some(hakodb::Output::Rows { rows, .. }) => rows.first().map(|r| r[0].to_string()), _ => None });
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

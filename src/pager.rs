@@ -75,8 +75,8 @@ const DBLWR_MAGIC: &[u8; 8] = b"HAKODBLW";
 /// WAL がこれを超えたらチェックポイント
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
-/// 書き手の手元に置くページの上限（16MB）。超えたら変更していないページを捨てる（バッファプールから読み直せる）
-const CACHE_MAX: usize = 4096;
+/// 書き手の手元に置くページの上限（64MB）。超えたら変更していないページを捨てる（バッファプールから読み直せる）
+const CACHE_MAX: usize = 16384;
 /// 本体にまだ書いていないページがこれを超えたら書く（256MB。バッファプールと中身を共有するので、メモリは二重にならない）。
 /// 大きい索引にばらばらにキーを入れるとき、同じ葉を何度も書き出さないように大きめにする
 const UNFLUSHED_MAX: usize = 65536;
@@ -747,15 +747,20 @@ impl Pager {
         self.header_dirty = true;
     }
 
+    /// 手元のページが多すぎたら、変更していないページを捨てる（バッファプールから読み直せる）
+    fn trim_cache(&mut self) {
+        if self.cache.len() >= CACHE_MAX {
+            let dirty = &self.dirty;
+            self.cache.retain(|k, _| dirty.contains(k));
+        }
+    }
+
     fn load(&mut self, id: PageId) -> Result<()> {
         if id == 0 || id >= self.h.page_count {
             return Err(DbError::Corrupt(format!("ページ番号 {id} は範囲外です")));
         }
         if !self.cache.contains_key(&id) {
-            if self.cache.len() >= CACHE_MAX {
-                let dirty = &self.dirty;
-                self.cache.retain(|k, _| dirty.contains(k));
-            }
+            self.trim_cache();
             // 書き手も読み手も、確定済みの中身はバッファプールから（無ければファイルから読んで入れる）
             let mut b = Box::new([0u8; PAGE_SIZE]);
             self.read_shared(id, &mut b[..])?;
@@ -926,6 +931,7 @@ impl Pager {
         self.h.page_count += 1;
         self.header_dirty = true;
         self.note(id);
+        self.trim_cache();
         self.cache.insert(id, Box::new([0u8; PAGE_SIZE]));
         self.dirty.insert(id);
         Ok(id)
@@ -1153,6 +1159,8 @@ impl Pager {
         // 本体の同期は待たない（WAL に残っているので、落ちてもやり直せる）
         self.dirty.clear();
         self.header_dirty = false;
+        // 確定した中身はバッファプールにあるので、手元が多すぎれば捨てる
+        self.trim_cache();
         if self.wal_len >= self.ckpt_bytes {
             self.rotate_wal()?;
         }
