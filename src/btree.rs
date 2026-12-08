@@ -19,6 +19,8 @@ use crate::value::{DataType, Value};
 /// 1 つのキーの最大バイト数
 pub const MAX_KEY: usize = 1000;
 const HDR: usize = 7;
+/// 1 ページのキーの数の上限（キーは少なくとも 値の印 1 + 行の場所 6 バイト、長さ 2 バイト）
+const MAX_ENTRIES: usize = PAGE_SIZE / 9 + 1;
 
 // ---------- キーの作り方 ----------
 
@@ -221,24 +223,45 @@ fn child_pos(n: &Node, key: &[u8]) -> usize {
 
 // ---------- ページの上で直接（キーを写さずに）----------
 
-/// 枝のページで、key を探すときに降りる子（key 以下の最後のキーの右の子。無ければいちばん左の子）
-fn branch_child(b: &[u8], key: &[u8]) -> Result<PageId> {
+/// ページの中のキーの位置（長さの 2 バイトの位置）を並べる。終わりの位置を返す
+fn entry_offsets(b: &[u8], leaf: bool, offs: &mut [u16; MAX_ENTRIES]) -> Result<(usize, usize)> {
     let n = get_u16(b, 1) as usize;
-    let mut child = get_u32(b, 3);
+    if n > offs.len() {
+        return Err(corrupt());
+    }
+    let extra = if leaf { 0 } else { 4 };
     let mut p = HDR;
-    for _ in 0..n {
-        let len = get_u16(b, p) as usize;
-        p += 2;
-        if p + len + 4 > PAGE_SIZE {
+    for o in offs.iter_mut().take(n) {
+        if p + 2 > PAGE_SIZE {
             return Err(corrupt());
         }
-        if &b[p..p + len] > key {
-            break;
+        *o = p as u16;
+        let len = get_u16(b, p) as usize;
+        p += 2 + len + extra;
+        if p > PAGE_SIZE {
+            return Err(corrupt());
         }
-        child = get_u32(b, p + len);
-        p += len + 4;
     }
-    Ok(child)
+    Ok((n, p))
+}
+
+fn key_at(b: &[u8], off: u16) -> &[u8] {
+    let p = off as usize;
+    &b[p + 2..p + 2 + get_u16(b, p) as usize]
+}
+
+/// 枝のページで、key を探すときに降りる子（key 以下の最後のキーの右の子。無ければいちばん左の子）
+fn branch_child(b: &[u8], key: &[u8]) -> Result<PageId> {
+    let mut offs = [0u16; MAX_ENTRIES];
+    let (n, _) = entry_offsets(b, false, &mut offs)?;
+    // key 以下のキーの数（二分探索）
+    let k = offs[..n].partition_point(|&o| key_at(b, o) <= key);
+    if k == 0 {
+        return Ok(get_u32(b, 3));
+    }
+    let o = offs[k - 1] as usize;
+    let len = get_u16(b, o) as usize;
+    Ok(get_u32(b, o + 2 + len))
 }
 
 /// key が入る（入っている）葉
@@ -256,24 +279,15 @@ fn find_leaf(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<PageId> {
 
 /// 葉で、key 以上の最初のキーのバイト位置・それが key と同じか・使っているバイトの終わり
 fn leaf_seek(b: &[u8], key: &[u8]) -> Result<(usize, bool, usize)> {
-    let n = get_u16(b, 1) as usize;
-    let mut p = HDR;
-    let mut at: Option<(usize, bool)> = None;
-    for _ in 0..n {
-        let len = get_u16(b, p) as usize;
-        if p + 2 + len > PAGE_SIZE {
-            return Err(corrupt());
-        }
-        if at.is_none() {
-            let k = &b[p + 2..p + 2 + len];
-            if k >= key {
-                at = Some((p, k == key));
-            }
-        }
-        p += 2 + len;
+    let mut offs = [0u16; MAX_ENTRIES];
+    let (n, end) = entry_offsets(b, true, &mut offs)?;
+    // key 以上の最初のキー（二分探索）
+    let k = offs[..n].partition_point(|&o| key_at(b, o) < key);
+    if k == n {
+        return Ok((end, false, end));
     }
-    let (off, found) = at.unwrap_or((p, false));
-    Ok((off, found, p))
+    let o = offs[k];
+    Ok((o as usize, key_at(b, o) == key, end))
 }
 
 // ---------- 操作 ----------

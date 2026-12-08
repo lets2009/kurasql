@@ -26,7 +26,27 @@
 //!   0・2 … WAL には書くが、同期は 1 秒に 1 回まとめる（プログラムが落ちても失われない。
 //!          OS ごと・電源ごと落ちたときは、最後の約 1 秒の確定が失われることがある）
 use crate::error::{DbError, Result};
-use std::collections::{HashMap, HashSet};
+/// ページ番号（整数）用の軽いハッシュ（標準の SipHash は、ここでは重すぎる）
+#[derive(Default, Clone, Copy)]
+pub struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.0 = (self.0 ^ x as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    }
+}
+
+type IdBuild = std::hash::BuildHasherDefault<IdHasher>;
+type HashMap<K, V> = std::collections::HashMap<K, V, IdBuild>;
+type HashSet<K> = std::collections::HashSet<K, IdBuild>;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
@@ -57,6 +77,8 @@ const WAL_END: &[u8; 8] = b"COMMIT!!";
 const CACHE_MAX: usize = 8192;
 /// 読み取りの窓口どうしで共有するページの数の上限（64MB）
 const SHARED_MAX: usize = 16384;
+/// 本体にまだ書いていないページがこれを超えたら書く（32MB）
+const UNFLUSHED_MAX: usize = 8192;
 
 /// まとめて確定（グループコミット。サーバーで使う）：確定では WAL に書くだけにして、
 /// 返事を返す前に wait で同期を待つ。待っている接続のうち 1 つが、それまでに書かれた分をまとめて 1 回同期する
@@ -209,6 +231,11 @@ pub struct Pager {
     crashed: bool,
     /// 読み取りの窓口どうしで共有するページ
     shared: SharedPages,
+    /// 確定したが本体のファイルにまだ書いていないページ（読み手も書き手も、ファイルより先に見る）。
+    /// 中身の変更は io_lock の書き込みの鍵を持っている間だけ（読み手は文の間ずっと同じ中身を見る）
+    unflushed: SharedPages,
+    /// unflushed がこれを超えたら本体に書く
+    unflushed_max: usize,
     /// まとめて確定（None なら確定のたびに自分で同期する）
     group: Option<Arc<GroupSync>>,
     /// この確定の前の中身（変えたページの、最初に変える前。差分を作るため）
@@ -254,8 +281,8 @@ impl Pager {
             readonly: false,
             io_lock: None,
             wal_path: PathBuf::from(wal),
-            cache: HashMap::new(),
-            dirty: HashSet::new(),
+            cache: HashMap::default(),
+            dirty: HashSet::default(),
             h: Header {
                 page_count: 1,
                 catalog_page: 0,
@@ -276,9 +303,11 @@ impl Pager {
             wal_unsynced: Default::default(),
             crashed: false,
             shared: Default::default(),
+            unflushed: Default::default(),
+            unflushed_max: UNFLUSHED_MAX,
             group: None,
-            before: HashMap::new(),
-            logged: HashSet::new(),
+            before: HashMap::default(),
+            logged: HashSet::default(),
             last_hdr: None,
         };
         p.recover()?;
@@ -344,7 +373,7 @@ impl Pager {
         }
         if !records.is_empty() {
             // 通し番号の順に組み立てる（丸ごとの上に差分を当てる）
-            let mut pages: HashMap<PageId, Box<PageBuf>> = HashMap::new();
+            let mut pages: HashMap<PageId, Box<PageBuf>> = HashMap::default();
             for (_, entries) in &records {
                 for (id, e) in entries {
                     match e {
@@ -402,6 +431,8 @@ impl Pager {
             return Ok(());
         }
         self.join_checkpoint()?;
+        // 古い WAL の分は、本体に書いてから同期する
+        self.flush_unflushed()?;
         let old = self.wal[self.wal_active].clone();
         // まとめて確定：古い WAL のまだ同期していない記録を、切り替える前に届けておく
         if let Some(g) = &self.group {
@@ -437,6 +468,11 @@ impl Pager {
     }
 
     #[doc(hidden)]
+    pub fn set_unflushed_max(&mut self, n: usize) {
+        self.unflushed_max = n;
+    }
+
+    #[doc(hidden)]
     pub fn set_checkpoint_bytes(&mut self, n: u64) {
         self.ckpt_bytes = n;
     }
@@ -450,6 +486,7 @@ impl Pager {
         if self.wal_len == 0 {
             return Ok(());
         }
+        self.flush_unflushed()?;
         self.file.sync_all()?;
         for w in &self.wal {
             w.set_len(0)?;
@@ -510,6 +547,9 @@ impl Pager {
 
     /// 読み取りの窓口：共有のページから読む（無ければファイルから読んで共有に入れる）
     fn read_shared(&self, id: PageId, b: &mut [u8]) -> Result<()> {
+        if self.read_unflushed(id, b) {
+            return Ok(());
+        }
         if let Some(p) = self.shared.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
             b.copy_from_slice(&p[..]);
             return Ok(());
@@ -529,11 +569,58 @@ impl Pager {
         self.shared.clone()
     }
 
+    pub fn unflushed_pages(&self) -> SharedPages {
+        self.unflushed.clone()
+    }
+
+    /// 本体にまだ書いていないページがあれば写す
+    fn read_unflushed(&self, id: PageId, b: &mut [u8]) -> bool {
+        match self.unflushed.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            Some(p) => {
+                b.copy_from_slice(&p[..]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 本体にまだ書いていないページを、番号の順に書く（続いた番号はまとめて 1 回で）。
+    /// 書いてから置き場から外す（その間に読んでも、どちらかに同じ中身がある）
+    pub fn flush_unflushed(&mut self) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let lock = self.io_lock.clone();
+        let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
+        let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
+        if m.is_empty() {
+            return Ok(());
+        }
+        let mut ids: Vec<PageId> = m.keys().copied().collect();
+        ids.sort_unstable();
+        let mut i = 0;
+        let mut buf = Vec::new();
+        while i < ids.len() {
+            let mut j = i + 1;
+            while j < ids.len() && ids[j] == ids[j - 1] + 1 && j - i < 256 {
+                j += 1;
+            }
+            buf.clear();
+            for id in &ids[i..j] {
+                buf.extend_from_slice(&m[id][..]);
+            }
+            self.file.write_all_at(&buf, ids[i] as u64 * PAGE_SIZE as u64)?;
+            i = j;
+        }
+        m.clear();
+        Ok(())
+    }
+
     fn read_header(&mut self) -> Result<()> {
         let mut b = [0u8; PAGE_SIZE];
         if self.readonly {
             self.read_shared(0, &mut b)?;
-        } else {
+        } else if !self.read_unflushed(0, &mut b) {
             self.file.read_exact_at(&mut b, 0)?;
         }
         if &b[0..8] != MAGIC {
@@ -598,7 +685,7 @@ impl Pager {
             let mut b = Box::new([0u8; PAGE_SIZE]);
             if self.readonly {
                 self.read_shared(id, &mut b[..])?;
-            } else {
+            } else if !self.read_unflushed(id, &mut b[..]) {
                 self.file.read_exact_at(&mut b[..], id as u64 * PAGE_SIZE as u64)?;
             }
             self.cache.insert(id, b);
@@ -607,14 +694,14 @@ impl Pager {
     }
 
     /// ほかの接続の読み取り用に、同じファイルを読む窓口を作る（確定済みの内容だけが見える）
-    pub fn open_reader(file: Arc<File>, sync_mode: Arc<std::sync::atomic::AtomicU8>, shared: SharedPages) -> Result<Pager> {
+    pub fn open_reader(file: Arc<File>, sync_mode: Arc<std::sync::atomic::AtomicU8>, shared: SharedPages, unflushed: SharedPages) -> Result<Pager> {
         let mut p = Pager {
             file,
             readonly: true,
             io_lock: None,
             wal_path: PathBuf::new(),
-            cache: HashMap::new(),
-            dirty: HashSet::new(),
+            cache: HashMap::default(),
+            dirty: HashSet::default(),
             h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0, pending: 0 },
             header_dirty: false,
             undo: None,
@@ -629,9 +716,11 @@ impl Pager {
             wal_unsynced: Default::default(),
             crashed: false,
             shared,
+            unflushed,
+            unflushed_max: UNFLUSHED_MAX,
             group: None,
-            before: HashMap::new(),
-            logged: HashSet::new(),
+            before: HashMap::default(),
+            logged: HashSet::default(),
             last_hdr: None,
         };
         p.read_header()?;
@@ -703,7 +792,7 @@ impl Pager {
 
     /// ひとり占めの始まり：ここからのページの変更を控える
     pub fn begin_capture(&mut self) {
-        self.capture = Some(Undo { pages: HashMap::new(), header: self.h, header_dirty: self.header_dirty });
+        self.capture = Some(Undo { pages: HashMap::default(), header: self.h, header_dirty: self.header_dirty });
     }
 
     pub fn end_capture(&mut self) {
@@ -779,7 +868,7 @@ impl Pager {
 
     pub fn begin_statement(&mut self) {
         self.undo = Some(Undo {
-            pages: HashMap::new(),
+            pages: HashMap::default(),
             header: self.h,
             header_dirty: self.header_dirty,
         });
@@ -931,10 +1020,17 @@ impl Pager {
             // 反映している間は、ほかの接続の読み取りを待たせる
             let lock = self.io_lock.clone();
             let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
-            for id in &ids {
-                self.file.write_all_at(&self.cache[id][..], *id as u64 * PAGE_SIZE as u64)?;
-            }
-            self.file.write_all_at(&hdr[..], 0)?;
+            // 本体には後でまとめて書く（同じページを何度も変えても 1 回で済む）
+            let flush_now = {
+                let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
+                for id in &ids {
+                    m.insert(*id, self.cache[id].clone());
+                }
+                m.insert(0, hdr.clone());
+                let count = self.h.page_count;
+                m.retain(|&k, _| k < count);
+                m.len() >= self.unflushed_max
+            };
             // 読み取りの窓口が共有しているページも書き換える
             {
                 let mut m = self.shared.write().unwrap_or_else(|e| e.into_inner());
@@ -956,6 +1052,10 @@ impl Pager {
             if self.file.metadata()?.len() > want {
                 self.file.set_len(want)?;
             }
+            drop(_g);
+            if flush_now {
+                self.flush_unflushed()?;
+            }
         }
         // 本体の同期は待たない（WAL に残っているので、落ちてもやり直せる）
         self.dirty.clear();
@@ -976,9 +1076,15 @@ impl Pager {
         }
         // ファイルには、いつも最後に確定した内容が入っている（確定していない変更はメモリの中だけ）。
         // ページ数もメモリの中ではなく、ファイルのヘッダーから読む
-        let mut h = [0u8; 12];
-        self.file.read_exact_at(&mut h, 0)?;
+        // 本体にまだ書いていないページは、写しに重ねる（ヘッダーもそちらが新しい）
+        let pending = self.unflushed.read().unwrap_or_else(|e| e.into_inner());
+        let mut h = [0u8; PAGE_SIZE];
+        match pending.get(&0) {
+            Some(p) => h.copy_from_slice(&p[..]),
+            None => self.file.read_exact_at(&mut h[..12], 0)?,
+        }
         let total = get_u32(&h, 8) as u64 * PAGE_SIZE as u64;
+        let on_disk = self.file.metadata()?.len().min(total);
         let mut tmp = dest.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -987,11 +1093,17 @@ impl Pager {
             // 1MB ずつ写す
             let mut buf = vec![0u8; 256 * PAGE_SIZE];
             let mut pos = 0u64;
-            while pos < total {
-                let n = (total - pos).min(buf.len() as u64) as usize;
+            while pos < on_disk {
+                let n = (on_disk - pos).min(buf.len() as u64) as usize;
                 self.file.read_exact_at(&mut buf[..n], pos)?;
                 out.write_all(&buf[..n])?;
                 pos += n as u64;
+            }
+            out.set_len(total)?;
+            for (id, p) in pending.iter() {
+                if (*id as u64) * (PAGE_SIZE as u64) < total {
+                    out.write_all_at(&p[..], *id as u64 * PAGE_SIZE as u64)?;
+                }
             }
             out.sync_all()?;
             std::fs::rename(&tmp, dest)?;

@@ -339,6 +339,7 @@ fn optimize_table_shrinks_the_file() {
     }
     db.execute("COMMIT; INSERT INTO u VALUES (1)").unwrap();
     db.execute("UPDATE t SET name = 'keep' WHERE id % 100 = 0").unwrap();
+    db.checkpoint().unwrap();
     let before = std::fs::metadata(&f.0).unwrap().len();
     db.execute("DELETE FROM t WHERE id % 100 <> 0").unwrap();
     // 履歴を残したままなら、詰めても版は全部残る
@@ -349,6 +350,7 @@ fn optimize_table_shrinks_the_file() {
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t ALL VERSIONS"), int(20200));
     // 履歴を消してから詰めると、ファイルが小さくなる
     db.execute("PURGE HISTORY FROM t; VACUUM").unwrap();
+    db.checkpoint().unwrap();
     let after = std::fs::metadata(&f.0).unwrap().len();
     eprintln!("ファイル：{before} → {after} バイト");
     assert!(after * 5 < before, "{before} → {after}");
@@ -506,8 +508,10 @@ fn large_values_use_overflow_pages() {
     assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 2"), int(3_150_009));
     assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(img) FROM doc WHERE id = 2"), int(200_000));
     // 消して、履歴も消して詰めると、ファイルが小さくなる（あふれページも空きに戻る）
+    db.checkpoint().unwrap();
     let before = std::fs::metadata(&f.0).unwrap().len();
     db.execute("DELETE FROM doc WHERE id = 2; PURGE HISTORY FROM doc; VACUUM").unwrap();
+    db.checkpoint().unwrap();
     let after = std::fs::metadata(&f.0).unwrap().len();
     assert!(after * 10 < before, "{before} → {after}");
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc"), int(2));
@@ -678,6 +682,8 @@ fn torn_pages_come_back_from_full_images_and_diffs() {
     }
     let expect_sum = one(&mut db, "SELECT SUM(LENGTH(v)) FROM t");
     let expect_k = one(&mut db, "SELECT COUNT(*) FROM t WHERE v = 'k19'");
+    // 本体に書いた（同期はしていない）ところで落ちたことにする
+    db.flush_pages().unwrap();
     db.simulate_crash();
     let after = std::fs::read(&f.0).unwrap();
     let wal_len = std::fs::metadata(f.wal()).unwrap().len();
@@ -700,4 +706,30 @@ fn torn_pages_come_back_from_full_images_and_diffs() {
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE v = 'k19'"), expect_k);
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE cat = 1"), int(300 + 20 - 2));
     assert!(matches!(db.execute("CHECK TABLE t").unwrap().pop().unwrap(), Output::Rows { .. }));
+}
+
+#[test]
+fn deferred_page_writes_survive_crashes() {
+    // 本体へ書くのを後回しにしたページ・書きかけのページがあっても、落ちた後に戻る
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.set_unflushed_max(8);
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, cat INT, v VARCHAR(40), INDEX (cat))").unwrap();
+    let vals: Vec<String> = (0..2000).map(|i| format!("({i}, {}, 'v{i}')", i % 20)).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    for k in 0..20 {
+        db.execute(&format!("UPDATE t SET v = 'k{k}' WHERE cat = {k}")).unwrap();
+    }
+    db.execute("DELETE FROM t WHERE id < 100").unwrap();
+    db.simulate_crash();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(1900));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE v = 'k7'"), int(95));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE cat = 7"), int(95));
+    // 閉じると全部本体に書かれ、WAL は空
+    db.execute("UPDATE t SET v = 'z' WHERE id = 500").unwrap();
+    drop(db);
+    assert_eq!(std::fs::metadata(f.wal()).unwrap().len(), 0);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT v FROM t WHERE id = 500"), text("z"));
 }

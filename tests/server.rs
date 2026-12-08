@@ -1005,3 +1005,42 @@ fn index_only_respects_other_transactions() {
     assert_eq!(b.value("SELECT COUNT(*) FROM q WHERE cat IN (1, 9)").as_deref(), Some("21"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn deferred_page_writes_are_seen_by_readers_and_backups() {
+    // 本体への書き込みを後回しにしている間・書いている間も、読み手とバックアップは確定した内容を見る
+    let dir = std::env::temp_dir().join(format!("hakodb-defer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut db = Database::open(dir.join("app.hdb")).unwrap();
+    db.set_unflushed_max(16);
+    db.set_checkpoint_bytes(256 * 1024);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || serve(listener, db, ServerConfig { user: "root".into(), quiet: true, ..Default::default() }));
+    let mut w = Client::connect(port, "root", "", "app").unwrap();
+    let mut r = Client::connect(port, "root", "", "app").unwrap();
+    w.one("CREATE TABLE d (id INT PRIMARY KEY, cat INT, v VARCHAR(100), INDEX (cat))");
+    let vals: Vec<String> = (0..3000).map(|i| format!("({i}, {}, '{}')", i % 30, "x".repeat(40))).collect();
+    w.one(&format!("INSERT INTO d VALUES {}", vals.join(",")));
+    for k in 0..30 {
+        w.one(&format!("UPDATE d SET v = 'r{k}' WHERE cat = {k}"));
+        assert_eq!(r.value(&format!("SELECT COUNT(*) FROM d WHERE v = 'r{k}'")).as_deref(), Some("100"));
+        assert_eq!(r.value("SELECT COUNT(*) FROM d").as_deref(), Some("3000"));
+        if k % 10 == 9 {
+            let p = dir.join(format!("b{k}.hdb"));
+            assert!(matches!(r.one(&format!("BACKUP TO '{}'", p.display())), Reply::Rows { .. }));
+            let mut b = Database::open(&p).unwrap();
+            match b.execute("SELECT COUNT(*), SUM(LENGTH(v)) FROM d").unwrap().pop().unwrap() {
+                hakodb::Output::Rows { rows, .. } => {
+                    assert_eq!(rows[0][0].to_string(), "3000");
+                    // r0〜r(k) は 2 文字、ほかは 40 文字（k が 2 桁なら 3 文字）
+                    let short: i64 = (0..=k).map(|j| if j < 10 { 2 } else { 3 }).sum::<i64>() * 100;
+                    assert_eq!(rows[0][1].to_string(), (short + (29 - k) as i64 * 100 * 40).to_string(), "k = {k}");
+                }
+                o => panic!("{o:?}"),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
