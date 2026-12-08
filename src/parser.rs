@@ -432,6 +432,12 @@ impl Parser {
             };
             return Ok(Statement::WaitChanges { since, timeout: t });
         }
+        if self.eat_kw("KILL") {
+            let connection = !self.eat_kw("QUERY");
+            self.eat_kw("CONNECTION");
+            let id = self.uint()?;
+            return Ok(Statement::Kill { connection, id });
+        }
         if self.is_kw("BACKUP") && self.is_kw_at(1, "TO") {
             self.advance();
             self.advance();
@@ -667,6 +673,9 @@ impl Parser {
         if self.eat_kw("WARNINGS") {
             return Ok(Statement::ShowWarnings);
         }
+        if self.eat_kw("PROCESSLIST") {
+            return Ok(Statement::ShowProcesslist(full));
+        }
         // SHOW TABLE STATUS：information_schema.TABLES から MySQL と同じ列名で返す
         if self.is_kw("TABLE") && self.is_kw_at(1, "STATUS") {
             self.advance();
@@ -691,7 +700,7 @@ impl Parser {
             return Ok(Statement::Select(Box::new(Parser::empty_select())));
         }
         if self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
-            || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
+            || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
         {
             // 中身の無い結果を返すだけ
             from_db(self)?;
@@ -1776,6 +1785,19 @@ impl Parser {
             return Ok(s);
         }
         self.expect_kw("SELECT")?;
+        // ヒント：MAX_EXECUTION_TIME(ミリ秒) だけ使う（ほかは受け付けて無視）
+        let mut max_time = None;
+        if let Token::Hint(h) = self.peek().clone() {
+            self.advance();
+            let up = h.to_ascii_uppercase();
+            if let Some(p) = up.find("MAX_EXECUTION_TIME") {
+                let rest = up[p + "MAX_EXECUTION_TIME".len()..].trim_start();
+                if let Some(r) = rest.strip_prefix('(') {
+                    let digits: String = r.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+                    max_time = digits.parse::<u64>().ok();
+                }
+            }
+        }
         // DISTINCT・ALL と、結果に関係しない修飾語（SQL_NO_CACHE など。mysqldump が使う）
         let mut distinct = false;
         loop {
@@ -1859,6 +1881,7 @@ impl Parser {
             offset: 0,
             locking: false,
             share: false,
+            max_time,
         })
     }
 

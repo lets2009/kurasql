@@ -140,9 +140,44 @@ impl Version {
     }
 }
 
+/// 実行中の文を止めるための印と期限（文を始めるときに execute_statement が置く）
+pub(crate) struct Interrupt {
+    pub flag: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    pub deadline: Option<std::time::Instant>,
+}
+
+thread_local! {
+    pub(crate) static INTERRUPT: std::cell::RefCell<Option<Interrupt>> = const { std::cell::RefCell::new(None) };
+    static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// KILL で止められたか、max_execution_time を超えたかを確かめる。行を読む繰り返しの中で呼ぶ
+/// （毎回は重いので 256 回に 1 回だけ見る）
+pub(crate) fn check_interrupt() -> Result<()> {
+    let n = TICK.with(|t| {
+        let n = t.get().wrapping_add(1);
+        t.set(n);
+        n
+    });
+    if !n.is_multiple_of(256) {
+        return Ok(());
+    }
+    check_interrupt_now()
+}
+
+/// 数えずにすぐ確かめる（待っている間など）
+pub(crate) fn check_interrupt_now() -> Result<()> {
+    INTERRUPT.with(|i| match &*i.borrow() {
+        Some(x) if x.flag.load(std::sync::atomic::Ordering::Relaxed) != 0 => Err(DbError::Interrupted { timeout: false }),
+        Some(Interrupt { deadline: Some(d), .. }) if std::time::Instant::now() >= *d => Err(DbError::Interrupted { timeout: true }),
+        _ => Ok(()),
+    })
+}
+
 pub(crate) fn scan_versions(pager: &mut Pager, t: &TableMeta, ver: &Version) -> Result<Vec<VRow>> {
     let mut out = Vec::new();
     for (rid, bytes) in heap::scan(pager, t.first_page)? {
+        check_interrupt()?;
         let r = decode_version(rid, &bytes, t.columns.len())?;
         if ver.sees(&r) {
             out.push(r);
@@ -785,6 +820,8 @@ impl Database {
             Statement::Set(items) => self.set_vars(items),
             Statement::Use(db) => self.use_database(&db),
             Statement::ShowDatabases => Ok(self.show_databases()),
+            Statement::ShowProcesslist(full) => Ok(self.show_processlist(full)),
+            Statement::Kill { connection, id } => self.kill(connection, id),
             Statement::LoadData(ld) => self.load_data(*ld),
             Statement::Maintain { op, tables } => self.maintain(&op, tables),
             // execute_statement で答える
@@ -917,6 +954,7 @@ impl Database {
             offset: 0,
             locking: false,
             share: false,
+            max_time: None,
         };
         self.rowid_mode = true;
         let r = self.query(sel);

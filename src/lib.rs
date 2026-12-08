@@ -31,6 +31,7 @@ pub mod value;
 mod viewdml;
 mod http;
 mod notify;
+mod process;
 pub mod txn;
 mod jsontable;
 mod fulltext;
@@ -90,6 +91,8 @@ pub struct Session {
     pub conn_id: u32,
     /// SET hakodb_exact_compare = 1：文字の = なども完全に一致で比べる
     pub exact_compare: bool,
+    /// 実行中の文を止める印（0 = なし、1 = KILL QUERY、2 = KILL CONNECTION）。ほかの接続から立てる
+    pub interrupt: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Default for Session {
@@ -111,6 +114,7 @@ impl Default for Session {
             seen: 0,
             conn_id: 0,
             exact_compare: false,
+            interrupt: Default::default(),
         }
     }
 }
@@ -294,7 +298,22 @@ impl Database {
             return Ok(Output::Rows { columns: vec!["Level".into(), "Code".into(), "Message".into()], rows });
         }
         eval::WARNINGS.with(|w| w.borrow_mut().clear());
+        // KILL・max_execution_time で止められるようにする。KILL QUERY は実行中の文だけに効く
+        let _ = self.session.interrupt.compare_exchange(1, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+        let deadline = match &stmt {
+            Statement::Select(s) if !s.locking => {
+                let ms = s.max_time.unwrap_or_else(|| {
+                    self.session.sys_vars.get("max_execution_time").and_then(|v| v.to_string().parse::<u64>().ok()).unwrap_or(0)
+                });
+                (ms > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(ms))
+            }
+            _ => None,
+        };
+        let prev = executor::INTERRUPT.with(|i| {
+            i.replace(Some(executor::Interrupt { flag: self.session.interrupt.clone(), deadline }))
+        });
         let res = self.execute_inner(stmt);
+        executor::INTERRUPT.with(|i| *i.borrow_mut() = prev);
         self.session.warnings = eval::WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()));
         self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         self.session.row_count = match &res {

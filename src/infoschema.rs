@@ -109,6 +109,9 @@ impl Database {
         put("max_execution_time", Value::Int(0));
         put("big_tables", Value::Int(0));
         put("sql_safe_updates", Value::Int(0));
+        for (k, v) in crate::process::server_vars() {
+            m.insert(k.into(), v);
+        }
         for (k, v) in &self.session.sys_vars {
             m.insert(k.clone(), v.clone());
         }
@@ -118,6 +121,7 @@ impl Database {
         m.insert("last_insert_id".into(), Value::Int(self.session.last_insert_id));
         m.insert("identity".into(), Value::Int(self.session.last_insert_id));
         m.insert("database".into(), t(&self.db_name));
+        m.insert("pseudo_thread_id".into(), Value::Int(self.session.conn_id as i64));
         m.insert("current_user".into(), t(&self.session.login));
         m.insert("in_transaction".into(), Value::Int(self.session.txn.in_txn as i64));
         let iso = crate::txn::isolation_name(self.session.isolation);
@@ -525,7 +529,10 @@ impl Database {
             "triggers" => cols(&["TRIGGER_SCHEMA", "TRIGGER_NAME", "EVENT_MANIPULATION", "EVENT_OBJECT_TABLE", "ACTION_STATEMENT"]),
             "partitions" => cols(&["TABLE_SCHEMA", "TABLE_NAME", "PARTITION_NAME", "TABLE_ROWS"]),
             "events" => cols(&["EVENT_SCHEMA", "EVENT_NAME"]),
-            "processlist" => cols(&["ID", "USER", "HOST", "DB", "COMMAND", "TIME", "STATE", "INFO"]),
+            "processlist" => {
+                rows = self.processlist_table();
+                cols(&["ID", "USER", "HOST", "DB", "COMMAND", "TIME", "STATE", "INFO"])
+            }
             "character_sets" => {
                 rows.push(vec![t("utf8mb4"), t("utf8mb4_0900_ai_ci"), t("UTF-8 Unicode"), Value::Int(4)]);
                 cols(&["CHARACTER_SET_NAME", "DEFAULT_COLLATE_NAME", "DESCRIPTION", "MAXLEN"])

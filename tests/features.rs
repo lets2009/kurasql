@@ -559,3 +559,29 @@ fn backup_to_file() {
     // 文の誤り
     assert!(db.execute("BACKUP TO t").is_err());
 }
+
+#[test]
+fn processlist_and_time_limit_without_server() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (x INT)").unwrap();
+    let vals: Vec<String> = (0..3000).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    // サーバーでなければ、一覧は自分だけ。KILL できる相手はいない
+    match db.execute("SHOW PROCESSLIST").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+        o => panic!("{o:?}"),
+    }
+    assert!(db.execute("KILL 5").is_err());
+    // max_execution_time は SELECT にだけ効く
+    let t0 = std::time::Instant::now();
+    let e = db.execute("SELECT /*+ MAX_EXECUTION_TIME(100) */ COUNT(*) FROM t a, t b WHERE a.x + b.x = -1").unwrap_err();
+    assert!(e.to_string().contains("max_execution_time"), "{e}");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    db.execute("SET max_execution_time = 100").unwrap();
+    assert!(db.execute("SELECT COUNT(*) FROM t a, t b WHERE a.x + b.x = -1").is_err());
+    // 書き込みには効かない。ほかの /*+ */ はコメント
+    db.execute("UPDATE t SET x = x + 0").unwrap();
+    assert_eq!(one(&mut db, "SELECT /*+ BKA(t) */ COUNT(*) FROM t"), int(3000));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) /*+ x */ FROM t"), int(3000));
+}

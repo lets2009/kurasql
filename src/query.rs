@@ -371,6 +371,7 @@ fn join(
             }
         }
         for l in &left {
+            crate::executor::check_interrupt()?;
             let mut matched = false;
             let vals = lkeys.iter().map(|e| eval(e, &Ctx::row(lscope, l, None))).collect::<Result<Vec<_>>>()?;
             if let Some(k) = join_key(&vals)
@@ -394,6 +395,7 @@ fn join(
         for l in &left {
             let mut matched = false;
             for (i, r) in right.iter().enumerate() {
+                crate::executor::check_interrupt()?;
                 let row = concat(l, r);
                 if check_rest(&row)? {
                     matched = true;
@@ -1259,6 +1261,7 @@ impl Database {
         let mut cache: HashMap<Vec<u8>, Rows> = HashMap::new();
         let mut out = Vec::new();
         for l in left {
+            crate::executor::check_interrupt()?;
             let right: Rows = match src {
                 Source::JsonTable(jt) => {
                     let doc = eval(&jt.expr, &Ctx::row(lscope, &l, None))?;

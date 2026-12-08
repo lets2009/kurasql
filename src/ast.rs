@@ -48,6 +48,10 @@ pub enum Statement {
     WaitChanges { since: Option<u64>, timeout: Option<f64> },
     /// BACKUP TO 'ファイル'（動かしたまま、確定済みの内容を写す）
     Backup(String),
+    /// SHOW [FULL] PROCESSLIST
+    ShowProcesslist(bool),
+    /// KILL [CONNECTION | QUERY] 番号（connection = false なら実行中の文だけ止める）
+    Kill { connection: bool, id: u64 },
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
     Maintain { op: String, tables: Vec<String> },
     ShowVariables,
@@ -435,6 +439,8 @@ pub struct Select {
     pub locking: bool,
     /// FOR SHARE・LOCK IN SHARE MODE（ほかの共有ロックとは並べる）
     pub share: bool,
+    /// /*+ MAX_EXECUTION_TIME(ミリ秒) */
+    pub max_time: Option<u64>,
 }
 
 impl Statement {
@@ -451,7 +457,9 @@ impl Statement {
             | Statement::ShowColumns(_)
             | Statement::ShowIndex(_)
             | Statement::Describe(_)
-            | Statement::Backup(_) => true,
+            | Statement::Backup(_)
+            | Statement::ShowProcesslist(_)
+            | Statement::Kill { .. } => true,
             Statement::ShowFiltered(inner, _) | Statement::Explain(inner) => inner.is_read_only(),
             Statement::Maintain { op, .. } => op != "OPTIMIZE",
             _ => false,

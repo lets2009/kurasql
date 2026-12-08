@@ -17,6 +17,8 @@ const HELP: &str = "使い方:
     --no-tls           暗号化を使わない
     --require-tls      暗号化していない接続を断る
     --quiet            接続・切断を表示しない
+    --slow-log ファイル  遅い問い合わせを書き出す（MySQL の slow query log と同じ形）
+    --long-query-time 秒 遅いとみなす時間（既定 10。0 なら全部）
   データファイルを省略すると hakodb.hdb（無ければ作ります）";
 
 fn serve(args: Vec<String>) {
@@ -65,6 +67,15 @@ fn serve(args: Vec<String>) {
                 http_port = Some(p);
             }
             "--http-bind" => http_bind = need(it.next(), "--http-bind"),
+            "--slow-log" => cfg.slow_log = Some(need(it.next(), "--slow-log").into()),
+            "--long-query-time" => {
+                let s: f64 = need(it.next(), "--long-query-time").parse().unwrap_or(-1.0);
+                if !(0.0..=31_536_000.0).contains(&s) {
+                    eprintln!("--long-query-time は 0 以上の秒数で書いてください");
+                    std::process::exit(2);
+                }
+                cfg.long_query_time = std::time::Duration::from_secs_f64(s);
+            }
             _ => path = a,
         }
     }

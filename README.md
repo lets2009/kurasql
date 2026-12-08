@@ -65,6 +65,23 @@ BACKUP TO '/var/backups/app-20261208.hdb';   -- 動かしたまま、確定済�
   - `--all-databases` は空になる（mysqldump は `mysql` データベースが見つかるまで書き出さない作りで、hakodb は 1 ファイル 1 データベースのため）。データベース名を指定して使う
   - Docker の中の `mysql`・`mysqldump` は、文字コードを決められずに日本語の最後のバイトを削ることがある（本物の MySQL でも同じ）。`--default-character-set=utf8mb4` を付ける
 
+### 運用（接続の一覧・止める・遅い問い合わせ）
+
+```sql
+SHOW FULL PROCESSLIST;                  -- 接続の一覧（Id・User・Host・db・Command・Time・State・Info）
+KILL QUERY 12;                          -- 接続 12 の実行中の文だけ止める（エラー 1317）
+KILL 12;                                -- 接続 12 を切る（確定していない変更は捨てる）
+SET max_execution_time = 5000;          -- この接続の SELECT を 5 秒で打ち切る（エラー 3024）
+SELECT /*+ MAX_EXECUTION_TIME(1000) */ ...;   -- この SELECT だけ 1 秒で打ち切る
+```
+
+- `information_schema.PROCESSLIST` も同じ中身。`mysqladmin processlist`・`mysqladmin kill` も使える
+- `PROCESS` 権限が無いユーザーには自分の接続だけ見せる。ほかのユーザーの接続を止めるには `CONNECTION_ADMIN`（か `SUPER`）が要る
+- 止まるのは、行を読む・表をつなぐ繰り返しの中と、行のロック待ち（State が `Waiting for row lock`）・`WAIT FOR CHANGES`・`SLEEP()` の間（`SLEEP` は MySQL と同じく 1 を返す）。並べ替えなどの途中では、終わってから止まる
+- `max_execution_time` は MySQL と同じく `SELECT`（`FOR UPDATE` でないもの）にだけ効く
+- 遅い問い合わせの記録：`hakodb serve ... --slow-log slow.log --long-query-time 1`（既定 10 秒。0 なら全部）。MySQL の slow query log と同じ形なので `mysqldumpslow`・`pt-query-digest` で読める。`@@slow_query_log`・`@@long_query_time` で設定を見られる
+- `CONNECTION_ID()` は接続の番号（一覧の Id と同じ）を返す
+
 ### 日本語で問い合わせる（別のツール）
 
 「商品から値段が100円以下のものを先頭10件出して」のような日本語のお願いを SQL に直すツールは、
@@ -133,6 +150,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
 | 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
+| 運用 | `SHOW [FULL] PROCESSLIST`・`information_schema.PROCESSLIST`、`KILL [CONNECTION \| QUERY]`、`max_execution_time`（変数とヒント `/*+ MAX_EXECUTION_TIME(ミリ秒) */`）、`SLEEP()`、遅い問い合わせの記録（`--slow-log`） |
 | 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ）、`BACKUP TO 'ファイル'`（動かしたままのバックアップ） |
 | mysqldump の形 | 版つきコメント `/*!40101 ... */`（8.0.36 以下の版の中身を実行）、`_binary '...'`・`_utf8mb4 '...'`（SQL の文の中のバイナリのバイトもそのまま受け取る）、`SHOW TABLE STATUS`、ビューへの `SHOW CREATE TABLE`・`SHOW FIELDS`、`SELECT SQL_NO_CACHE` などの修飾語、`LOCK TABLES`・`UNLOCK TABLES`・`ALTER TABLE ... DISABLE KEYS`（受け付けるだけ）、`information_schema.FILES`・`COLUMN_STATISTICS`（空）、`SET 変数 = 名前`（`SET character_set_client = utf8mb4`） |
 | hakodb 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES [SINCE 番号]`・`WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]`、ファイルにも残す）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
@@ -143,7 +161,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 |---|---|
 | 表の定義 | `SPATIAL` インデックス、列ごとの `COLLATE`（今は受け付けて無視） |
 | 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
-| その他 | `LOAD XML`、`EXPLAIN` の MySQL 形式、`SHOW PROCESSLIST` の中身 |
+| その他 | `LOAD XML`、`EXPLAIN` の MySQL 形式、`SET GLOBAL` で遅い問い合わせの記録を切り替える |
 | 接続 | 列ごとの権限、ロール（`CREATE ROLE`） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 

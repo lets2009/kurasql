@@ -1273,6 +1273,29 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             return Ok(Value::Null);
         }
         "INTERVAL" => return exec_err("INTERVAL は日付と + か - で使います（例：d + INTERVAL 1 DAY）"),
+        // SLEEP(秒)：0 を返す。KILL・max_execution_time で途中で止まったら 1（MySQL と同じ）
+        "SLEEP" => {
+            if args.len() != 1 {
+                return exec_err("SLEEP には引数が 1 つ必要です");
+            }
+            let v = eval(&args[0], ctx)?;
+            let secs = match v.clone().coerce(crate::value::DataType::Real) {
+                Some(Value::Real(s)) if s >= 0.0 => s,
+                _ if v.is_null() => return exec_err("SLEEP の秒数が NULL です"),
+                _ => return exec_err(format!("SLEEP の秒数が正しくありません（{}）", v.to_sql())),
+            };
+            let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.min(31_536_000.0));
+            loop {
+                if crate::executor::check_interrupt_now().is_err() {
+                    return Ok(Value::Int(1));
+                }
+                let now = std::time::Instant::now();
+                if now >= end {
+                    return Ok(Value::Int(0));
+                }
+                std::thread::sleep((end - now).min(std::time::Duration::from_millis(20)));
+            }
+        }
         "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" if args.len() == 2 => {
             if let Some((n, unit)) = as_interval(&args[1]) {
                 let d = eval(&args[0], ctx)?;
@@ -1954,7 +1977,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
             Ok(SYS_VARS.with(|m| m.borrow().get("current_user").cloned()).unwrap_or(Value::Text("root@localhost".into())))
         }
-        "CONNECTION_ID" => Ok(Value::Int(1)),
+        "CONNECTION_ID" => Ok(SYS_VARS.with(|m| m.borrow().get("pseudo_thread_id").cloned()).unwrap_or(Value::Int(0))),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),
         _ if crate::ast::WINDOW_ONLY.contains(&name) => exec_err(format!("{name} は窓関数です。{name}() OVER (...) の形で使ってください")),
         _ => exec_err(format!("関数 {name} はありません")),

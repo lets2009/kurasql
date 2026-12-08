@@ -15,6 +15,8 @@ pub enum DbError {
     LockWait(i64),
     /// お互いに待ち合っている（デッドロック）。このトランザクションは取り消した
     Deadlock,
+    /// 実行中の文を止めた（KILL。timeout なら max_execution_time を超えた）
+    Interrupted { timeout: bool },
 }
 
 impl fmt::Display for DbError {
@@ -26,6 +28,10 @@ impl fmt::Display for DbError {
             DbError::Corrupt(m) => write!(f, "データファイルが壊れています: {m}"),
             DbError::LockWait(t) => write!(f, "ほかのトランザクション（{t}）が行を使っています。終わるのを待ってやり直してください"),
             DbError::Deadlock => write!(f, "デッドロックになったので、このトランザクションを取り消しました（やり直してください）"),
+            DbError::Interrupted { timeout: false } => write!(f, "Query execution was interrupted（KILL で止められました）"),
+            DbError::Interrupted { timeout: true } => {
+                write!(f, "Query execution was interrupted, maximum statement execution time exceeded（max_execution_time を超えたので止めました）")
+            }
         }
     }
 }

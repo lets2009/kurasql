@@ -29,6 +29,10 @@ pub struct ServerConfig {
     pub require_tls: bool,
     /// 管理画面（ブラウザ）の待ち受け（アドレス, ポート）。127.0.0.1 以外は HTTPS
     pub http: Option<(String, u16)>,
+    /// 遅い問い合わせを書き出すファイル（MySQL の slow query log と同じ形）
+    pub slow_log: Option<std::path::PathBuf>,
+    /// これ以上かかった問い合わせを遅いとみなす（MySQL の long_query_time。既定 10 秒）
+    pub long_query_time: Duration,
 }
 
 impl Default for ServerConfig {
@@ -41,6 +45,8 @@ impl Default for ServerConfig {
             tls: None,
             require_tls: false,
             http: None,
+            slow_log: None,
+            long_query_time: Duration::from_secs(10),
         }
     }
 }
@@ -190,6 +196,10 @@ pub(crate) struct Shared {
     pub(crate) released: Condvar,
     pub(crate) cfg: ServerConfig,
     pub(crate) next_id: AtomicU32,
+    /// 接続の一覧（SHOW PROCESSLIST・KILL）
+    pub(crate) procs: Mutex<HashMap<u32, crate::process::ProcInfo>>,
+    /// 遅い問い合わせの記録先
+    pub(crate) slow: Option<Mutex<std::fs::File>>,
 }
 
 /// 待ち受けを始める（戻らない）
@@ -197,6 +207,10 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
     db.set_admin_name(&cfg.user);
     let io_lock = Arc::new(RwLock::new(()));
     let reader = db.reader_handle(io_lock.clone());
+    let slow = match &cfg.slow_log {
+        Some(p) => Some(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p)?)),
+        None => None,
+    };
     let shared = Arc::new(Shared {
         db: Mutex::new(db),
         reader,
@@ -205,6 +219,8 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         released: Condvar::new(),
         cfg,
         next_id: AtomicU32::new(1),
+        procs: Mutex::new(HashMap::new()),
+        slow,
     });
     // 管理画面
     if let Some((bind, port)) = shared.cfg.http.clone() {
@@ -230,6 +246,7 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         };
         let sh = shared.clone();
         std::thread::spawn(move || {
+            crate::process::SERVER.with(|s| *s.borrow_mut() = Some(sh.clone()));
             let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             let quiet = sh.cfg.quiet;
@@ -358,8 +375,14 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Io(_) | DbError::Corrupt(_) => (1105, "HY000"),
         DbError::LockWait(_) => (1205, "HY000"),
         DbError::Deadlock => (1213, "40001"),
+        DbError::Interrupted { timeout: false } => (1317, "70100"),
+        DbError::Interrupted { timeout: true } => (3024, "HY000"),
         DbError::Exec(_) => {
-            if has("権限がありません") && has("for table") {
+            if has("Unknown thread id") {
+                (1094, "HY000")
+            } else if has("You are not owner of thread") {
+                (1095, "HY000")
+            } else if has("権限がありません") && has("for table") {
                 (1142, "42000")
             } else if has("生成列") && has("値を指定できません") {
                 (3105, "HY000")
@@ -555,12 +578,18 @@ struct Conn {
     in_txn: bool,
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
+    /// KILL CONNECTION で閉じるための写し
+    sock: Option<TcpStream>,
+    /// 接続元（IP:ポート）
+    peer_addr: String,
 }
 
 impl Conn {
     fn new(stream: TcpStream, shared: Arc<Shared>, id: u32) -> io::Result<Conn> {
         stream.set_nodelay(true)?;
         Ok(Conn {
+            sock: stream.try_clone().ok(),
+            peer_addr: stream.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
             peer: stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default(),
             io: Stream::Plain(stream),
             wbuf: Vec::new(),
@@ -841,12 +870,77 @@ impl Conn {
             // 速い照合で通った
             self.write_packet(&[0x01, 0x03])?;
         }
+        // 接続の一覧に載せる
+        let info = crate::process::ProcInfo {
+            user: user.clone(),
+            host: self.peer_addr.clone(),
+            db: self.shared.reader.db_name.clone(),
+            command: "Sleep",
+            since: Instant::now(),
+            state: "",
+            info: None,
+            interrupt: self.session.interrupt.clone(),
+            sock: self.sock.as_ref().and_then(|s| s.try_clone().ok()),
+        };
+        self.shared.procs.lock().unwrap_or_else(|e| e.into_inner()).insert(self.id, info);
         self.send_ok(0, 0, false)?;
         self.flush()?;
         Ok(true)
     }
 
     // ---------- 実行 ----------
+
+    /// 接続の一覧の、この接続の様子を書き換える
+    fn set_proc(&self, command: &'static str, state: &'static str, info: Option<&str>) {
+        if let Some(p) = self.shared.procs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.id) {
+            if p.command != command {
+                p.since = Instant::now();
+            }
+            p.command = command;
+            p.state = state;
+            p.info = info.map(|s| s.to_string());
+        }
+    }
+
+    fn set_state(&self, state: &'static str) {
+        if let Some(p) = self.shared.procs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.id) {
+            p.state = state;
+        }
+    }
+
+    /// KILL で止められたか（ロック待ち・通知待ちの間に見る）
+    fn killed(&self) -> Result<(), DbError> {
+        if self.session.interrupt.load(Ordering::SeqCst) != 0 {
+            return Err(DbError::Interrupted { timeout: false });
+        }
+        Ok(())
+    }
+
+    /// 遅い問い合わせを書き出す（MySQL の slow query log と同じ形。mysqldumpslow・pt-query-digest で読める）
+    fn log_slow(&self, sql: &str, took: Duration, rows_sent: usize) {
+        let Some(f) = &self.shared.slow else { return };
+        if took < self.shared.cfg.long_query_time {
+            return;
+        }
+        let now = crate::time::now_micros();
+        let ts = crate::time::format_datetime(now);
+        let ts = if ts.contains('.') { ts } else { format!("{ts}.000000") };
+        let user = self.session.login.split('@').next().unwrap_or("").to_string();
+        let mut sql = sql.trim().to_string();
+        if !sql.ends_with(';') {
+            sql.push(';');
+        }
+        let entry = format!(
+            "# Time: {}Z\n# User@Host: {user}[{user}] @  [{}]  Id: {:>5}\n# Query_time: {:.6}  Lock_time: 0.000000 Rows_sent: {rows_sent}  Rows_examined: 0\nSET timestamp={};\n{sql}\n",
+            ts.replace(' ', "T"),
+            self.peer,
+            self.id,
+            took.as_secs_f64(),
+            now / 1_000_000,
+        );
+        let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = f.write_all(entry.as_bytes());
+    }
 
     fn with_db<R>(&mut self, f: impl FnOnce(&mut Database) -> R) -> Result<R, DbError> {
         let shared = self.shared.clone();
@@ -882,7 +976,11 @@ impl Conn {
             }
             w.insert(me, other);
         }
+        self.set_state("Waiting for row lock");
         let res = loop {
+            if let Err(e) = self.killed() {
+                break Err(e);
+            }
             if !self.with_db(|db| db.transaction_active(other))? {
                 break Ok(());
             }
@@ -904,7 +1002,7 @@ impl Conn {
 
     fn exec(&mut self, st: Statement) -> Result<Output, DbError> {
         // トランザクションの外の読み取りは、順番待ちをせずに確定済みの内容を読む
-        if st.is_read_only() && !self.in_txn {
+        if (st.is_read_only() && !self.in_txn) || matches!(st, Statement::Kill { .. } | Statement::ShowProcesslist(_)) {
             let shared = self.shared.clone();
             let _g = shared.io_lock.read().unwrap_or_else(|e| e.into_inner());
             let mut rdb = Database::open_reader(&shared.reader)?;
@@ -921,6 +1019,7 @@ impl Conn {
             }
             let deadline = Instant::now() + Duration::from_secs_f64(t.unwrap_or(60.0).min(86_400.0));
             loop {
+                self.killed()?;
                 let (ready, listening) = self.with_db(|db| (db.has_changes(), !db.session.listen.is_empty()))?;
                 let now = Instant::now();
                 if ready || !listening || now >= deadline {
@@ -998,6 +1097,16 @@ impl Conn {
             return self.send_err_code(1065, "42000", "Query was empty（SQL がありません）");
         }
         let n = stmts.len();
+        self.set_proc("Query", "executing", Some(sql));
+        let t0 = Instant::now();
+        let mut rows_sent = 0;
+        let r = self.run_statements(stmts, n, &mut rows_sent);
+        self.set_proc("Sleep", "", None);
+        self.log_slow(sql, t0.elapsed(), rows_sent);
+        r
+    }
+
+    fn run_statements(&mut self, stmts: Vec<Statement>, n: usize, rows_sent: &mut usize) -> io::Result<()> {
         for (i, mut st) in stmts.into_iter().enumerate() {
             let insert = matches!(st, Statement::Insert(_));
             if let Statement::LoadData(ld) = &mut st
@@ -1026,7 +1135,12 @@ impl Conn {
                 ld.data = Some(data);
             }
             match self.exec(st) {
-                Ok(out) => self.send_output(out, i + 1 < n, insert, false)?,
+                Ok(out) => {
+                    if let Output::Rows { rows, .. } = &out {
+                        *rows_sent += rows.len();
+                    }
+                    self.send_output(out, i + 1 < n, insert, false)?
+                }
                 Err(e) => {
                     self.send_err(&e)?;
                     break;
@@ -1179,7 +1293,16 @@ impl Conn {
             return self.send_err_code(1065, "42000", "Query was empty");
         };
         let insert = matches!(st, Statement::Insert(_));
-        match self.exec(st) {
+        self.set_proc("Execute", "executing", Some(&sql));
+        let t0 = Instant::now();
+        let r = self.exec(st);
+        self.set_proc("Sleep", "", None);
+        let rows = match &r {
+            Ok(Output::Rows { rows, .. }) => rows.len(),
+            _ => 0,
+        };
+        self.log_slow(&sql, t0.elapsed(), rows);
+        match r {
             Ok(out) => self.send_output(out, false, insert, true),
             Err(e) => self.send_err(&e),
         }
@@ -1270,7 +1393,7 @@ impl Conn {
                 0x1f => {
                     // COM_RESET_CONNECTION
                     self.cleanup();
-                    self.session = Session { conn_id: self.id, ..Session::default() };
+                    self.session = Session { conn_id: self.id, interrupt: self.session.interrupt.clone(), ..Session::default() };
                     self.stmts.clear();
                     self.send_ok(0, 0, false)?;
                 }
@@ -1282,6 +1405,7 @@ impl Conn {
 
     /// 切断時：確定していない変更を捨て、順番を返す
     fn cleanup(&mut self) {
+        self.shared.procs.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         if self.in_txn {
             let _ = self.with_db(|db| db.abandon_transaction());
             self.in_txn = false;

@@ -196,6 +196,8 @@ impl Database {
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
             Statement::Maintain { op, tables } if tables.is_empty() => vec![global(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" })],
             Statement::Maintain { op, tables } => tables.iter().map(|t| need(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" }, t)).collect(),
+            // 見せる範囲・止めてよい接続は、中で権限を見て決める
+            Statement::ShowProcesslist(_) | Statement::Kill { .. } => Vec::new(),
             // サーバーの上にファイルを書くので FILE 権限も
             Statement::Backup(_) => vec![global("SELECT"), global("FILE")],
             Statement::LoadData(ld) => {

@@ -789,3 +789,137 @@ fn binary_bytes_in_sql_text() {
     assert_eq!(c.value("SELECT HEX(data) FROM b WHERE id = 2").unwrap(), "FFFE");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 別のスレッドで問い合わせを流し、(返事, かかった時間) を受け取る
+fn run_bg(mut c: Client, sql: &'static str) -> std::thread::JoinHandle<(Client, Reply, Duration)> {
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let r = c.one(sql);
+        (c, r, t0.elapsed())
+    })
+}
+
+#[test]
+fn processlist_and_kill() {
+    let (port, dir) = start("root-pw", Duration::from_secs(10));
+    let mut root = Client::connect(port, "root", "root-pw", "app").unwrap();
+    root.one("CREATE TABLE t (x INT)");
+    let vals: Vec<String> = (0..5000).map(|i| format!("({i})")).collect();
+    root.one(&format!("INSERT INTO t VALUES {}", vals.join(",")));
+    let mut a = Client::connect(port, "root", "root-pw", "app").unwrap();
+    let a_id: u64 = a.value("SELECT CONNECTION_ID()").unwrap().parse().unwrap();
+    let root_id: u64 = root.value("SELECT CONNECTION_ID()").unwrap().parse().unwrap();
+    assert_ne!(a_id, root_id);
+    // 重い問い合わせ（5000 × 5000 の総当たり）を流している間に、一覧に出る
+    let h = run_bg(a, "SELECT COUNT(*) FROM t p, t q WHERE p.x + q.x = -1");
+    std::thread::sleep(Duration::from_millis(300));
+    match root.one("SHOW FULL PROCESSLIST") {
+        Reply::Rows { columns, rows } => {
+            assert_eq!(columns, vec!["Id", "User", "Host", "db", "Command", "Time", "State", "Info"]);
+            let me = rows.iter().find(|r| r[0].as_deref() == Some(&*a_id.to_string())).expect("一覧に無い");
+            assert_eq!(me[4].as_deref(), Some("Query"));
+            assert_eq!(me[7].as_deref(), Some("SELECT COUNT(*) FROM t p, t q WHERE p.x + q.x = -1"));
+            let mine = rows.iter().find(|r| r[0].as_deref() == Some(&*root_id.to_string())).unwrap();
+            assert_eq!(mine[7].as_deref(), Some("SHOW FULL PROCESSLIST"));
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(root.value(&format!("SELECT COMMAND FROM information_schema.PROCESSLIST WHERE ID = {a_id}")).as_deref(), Some("Query"));
+    // KILL QUERY：実行中の文だけ止まる（接続は残る）
+    assert!(matches!(root.one(&format!("KILL QUERY {a_id}")), Reply::Ok { .. }));
+    let (mut a, r, took) = h.join().unwrap();
+    assert_eq!(err_code(r), 1317);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(a.value("SELECT 1").as_deref(), Some("1"));
+    // SLEEP も止まる（MySQL と同じく 1 を返す）
+    let h = run_bg(a, "SELECT SLEEP(20)");
+    std::thread::sleep(Duration::from_millis(200));
+    root.one(&format!("KILL QUERY {a_id}"));
+    let (mut a, r, took) = h.join().unwrap();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    match r {
+        Reply::Rows { rows, .. } => assert_eq!(rows[0][0].as_deref(), Some("1")),
+        r => panic!("{r:?}"),
+    }
+    // max_execution_time：ヒントと変数。SELECT だけに効く
+    let t0 = Instant::now();
+    assert_eq!(err_code(a.one("SELECT /*+ MAX_EXECUTION_TIME(200) */ COUNT(*) FROM t p, t q WHERE p.x + q.x = -1")), 3024);
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    a.one("SET max_execution_time = 200");
+    assert_eq!(err_code(a.one("SELECT COUNT(*) FROM t p, t q WHERE p.x + q.x = -1")), 3024);
+    assert_eq!(a.value("SELECT SLEEP(5)").as_deref(), Some("1"));
+    assert_eq!(a.value("SELECT COUNT(*) FROM t").as_deref(), Some("5000"));
+    a.one("SET max_execution_time = 0");
+    // ロック待ちも KILL QUERY で止まる
+    let mut b = Client::connect(port, "root", "root-pw", "app").unwrap();
+    let b_id: u64 = b.value("SELECT CONNECTION_ID()").unwrap().parse().unwrap();
+    a.query("CREATE TABLE k (id INT PRIMARY KEY, v INT); INSERT INTO k VALUES (1, 0); BEGIN; UPDATE k SET v = 1 WHERE id = 1");
+    let h = run_bg(b, "UPDATE k SET v = 2 WHERE id = 1");
+    std::thread::sleep(Duration::from_millis(300));
+    match root.one("SHOW PROCESSLIST") {
+        Reply::Rows { rows, .. } => {
+            let r = rows.iter().find(|r| r[0].as_deref() == Some(&*b_id.to_string())).unwrap();
+            assert_eq!(r[6].as_deref(), Some("Waiting for row lock"));
+        }
+        r => panic!("{r:?}"),
+    }
+    root.one(&format!("KILL QUERY {b_id}"));
+    let (mut b, r, took) = h.join().unwrap();
+    assert_eq!(err_code(r), 1317);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    a.one("COMMIT");
+    assert_eq!(b.value("SELECT v FROM k").as_deref(), Some("1"));
+    // KILL CONNECTION：待っている接続も切れ、確定していない変更は捨てられる
+    b.query("BEGIN; INSERT INTO k VALUES (2, 2)");
+    root.one(&format!("KILL {b_id}"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(root.value("SELECT COUNT(*) FROM k").as_deref(), Some("1"));
+    match root.one("SHOW PROCESSLIST") {
+        Reply::Rows { rows, .. } => assert!(rows.iter().all(|r| r[0].as_deref() != Some(&*b_id.to_string()))),
+        r => panic!("{r:?}"),
+    }
+    // いない接続
+    assert_eq!(err_code(root.one("KILL 99999")), 1094);
+    // ほかのユーザー：一覧には自分の接続だけ、ほかの人の接続は止められない
+    root.one("CREATE USER 'u1'@'%' IDENTIFIED BY 'u1-pw'");
+    root.one("GRANT SELECT ON app.* TO 'u1'@'%'");
+    let mut u = Client::connect(port, "u1", "u1-pw", "app").unwrap();
+    match u.one("SHOW PROCESSLIST") {
+        Reply::Rows { rows, .. } => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][1].as_deref(), Some("u1"));
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(err_code(u.one(&format!("KILL QUERY {root_id}"))), 1095);
+    assert_eq!(root.value("SELECT 1").as_deref(), Some("1"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn slow_query_log() {
+    let dir0 = std::env::temp_dir().join(format!("hakodb-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir0);
+    std::fs::create_dir_all(&dir0).unwrap();
+    let log = dir0.join("slow.log");
+    let (port, dir) = start_with(ServerConfig {
+        user: "root".into(),
+        password: String::new(),
+        quiet: true,
+        slow_log: Some(log.clone()),
+        long_query_time: Duration::from_millis(150),
+        ..Default::default()
+    });
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("SELECT 1");
+    c.one("SELECT SLEEP(0.3)");
+    assert_eq!(c.value("SELECT @@slow_query_log").as_deref(), Some("1"));
+    assert_eq!(c.value("SELECT @@long_query_time").as_deref(), Some("0.15"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("# Query_time:").count(), 1, "{text}");
+    assert!(text.contains("SELECT SLEEP(0.3);"), "{text}");
+    assert!(text.contains("# User@Host: root[root]"), "{text}");
+    assert!(text.contains("Rows_sent: 1"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir0);
+}

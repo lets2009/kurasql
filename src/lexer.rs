@@ -15,6 +15,8 @@ pub enum Token {
     Str(String),
     /// X'0A0B' や 0x0A0B
     Hex(Vec<u8>),
+    /// SELECT の直後の /*+ ... */（オプティマイザーのヒント。中身）
+    Hint(String),
     LParen,
     RParen,
     Comma,
@@ -98,6 +100,7 @@ impl fmt::Display for Token {
             Token::Assign => f.write_str(":="),
             Token::Param => f.write_str("?"),
             Token::Eof => f.write_str("文の終わり"),
+            Token::Hint(h) => write!(f, "/*+ {h} */"),
         }
     }
 }
@@ -188,6 +191,20 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 i = j;
                 continue;
             }
+        }
+        // SELECT /*+ MAX_EXECUTION_TIME(1000) */：ヒントとして渡す（ほかの場所の /*+ */ はコメント）
+        if c == '/' && at(i + 1) == '*' && at(i + 2) == '+' && matches!(out.last(), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("SELECT")) {
+            let st = i + 3;
+            let mut j = st;
+            while j < n && !(cs[j] == '*' && at(j + 1) == '/') {
+                j += 1;
+            }
+            if j >= n {
+                return syntax_err("/*+ コメントが閉じられていません");
+            }
+            out.push(Token::Hint(cs[st..j].iter().collect::<String>().trim().to_string()));
+            i = j + 2;
+            continue;
         }
         if c == '/' && at(i + 1) == '*' {
             i += 2;
