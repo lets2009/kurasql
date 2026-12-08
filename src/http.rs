@@ -182,8 +182,14 @@ fn with_db<R>(sh: &Shared, s: &mut Session, f: impl FnOnce(&mut Database) -> R) 
     std::mem::swap(&mut db.session, s);
     let r = f(&mut db);
     std::mem::swap(&mut db.session, s);
+    let in_txn = s.txn.in_txn || s.txn.id != 0;
+    let ticket = if in_txn { None } else { db.durable_ticket() };
     drop(db);
     sh.released.notify_all();
+    // 確定がディスクに届くのを待つ（まとめて確定）
+    if let Some((g, n)) = ticket {
+        let _ = g.wait(n);
+    }
     r
 }
 

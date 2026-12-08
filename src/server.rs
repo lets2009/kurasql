@@ -205,6 +205,8 @@ pub(crate) struct Shared {
 /// 待ち受けを始める（戻らない）
 pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::Result<()> {
     db.set_admin_name(&cfg.user);
+    // 同時に書く接続の確定の同期をまとめる
+    db.enable_group_commit();
     let io_lock = Arc::new(RwLock::new(()));
     let reader = db.reader_handle(io_lock.clone());
     let slow = match &cfg.slow_log {
@@ -949,9 +951,14 @@ impl Conn {
         let r = f(&mut db);
         self.in_txn = db.in_transaction() || db.transaction_id() != 0;
         std::mem::swap(&mut db.session, &mut self.session);
+        // 確定したなら、返事の前にディスクに届くのを待つ（書き込みの順番は手放してから。まとめて確定）
+        let ticket = if self.in_txn { None } else { db.durable_ticket() };
         drop(db);
         // 待っている接続に、トランザクションが終わったかもしれないと知らせる
         self.shared.released.notify_all();
+        if let Some((g, n)) = ticket {
+            g.wait(n)?;
+        }
         Ok(r)
     }
 

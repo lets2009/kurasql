@@ -542,6 +542,17 @@ impl Database {
         self.pager.set_sync_mode(mode)
     }
 
+    /// まとめて確定（グループコミット）を使う：確定では WAL に書くだけにし、
+    /// 呼び出し側が durable_ticket の wait で同期を待つ（サーバーが使う）
+    pub fn enable_group_commit(&mut self) {
+        self.pager.enable_group_commit();
+    }
+
+    /// まだディスクに届いていない確定があれば、待つための札
+    pub fn durable_ticket(&self) -> Option<(std::sync::Arc<pager::GroupSync>, u64)> {
+        self.pager.durable_ticket()
+    }
+
     /// テスト用：WAL を切り替えてチェックポイントする大きさ
     #[doc(hidden)]
     pub fn set_checkpoint_bytes(&mut self, n: u64) {

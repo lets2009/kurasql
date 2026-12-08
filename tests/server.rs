@@ -956,3 +956,31 @@ fn shared_page_cache_sees_commits() {
     assert_eq!(b.value("SELECT v FROM t WHERE id = 1").unwrap(), "again");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn group_commit_with_many_writers() {
+    // 1 文ずつ自動で確定する書き込みを、8 接続から同時に（確定の同期はまとめて行う）
+    let (port, dir) = start("", Duration::from_secs(10));
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("CREATE TABLE g (id INT PRIMARY KEY, n INT)");
+    c.one("INSERT INTO g VALUES (0, 0)");
+    let hs: Vec<_> = (0..8)
+        .map(|k| {
+            std::thread::spawn(move || {
+                let mut w = Client::connect(port, "root", "", "app").unwrap();
+                for i in 0..25 {
+                    let r = w.one(&format!("INSERT INTO g VALUES ({}, 1)", 1 + k * 100 + i));
+                    assert!(matches!(r, Reply::Ok { affected: 1, .. }), "{r:?}");
+                    let r = w.one("UPDATE g SET n = n + 1 WHERE id = 0");
+                    assert!(matches!(r, Reply::Ok { affected: 1, .. }), "{r:?}");
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(c.value("SELECT COUNT(*) FROM g").as_deref(), Some("201"));
+    assert_eq!(c.value("SELECT n FROM g WHERE id = 0").as_deref(), Some("200"));
+    let _ = std::fs::remove_dir_all(dir);
+}

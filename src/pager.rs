@@ -52,6 +52,57 @@ const CACHE_MAX: usize = 8192;
 /// 読み取りの窓口どうしで共有するページの数の上限（64MB）
 const SHARED_MAX: usize = 16384;
 
+/// まとめて確定（グループコミット。サーバーで使う）：確定では WAL に書くだけにして、
+/// 返事を返す前に wait で同期を待つ。待っている接続のうち 1 つが、それまでに書かれた分をまとめて 1 回同期する
+pub struct GroupSync {
+    st: std::sync::Mutex<GroupState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GroupState {
+    /// WAL に書いた最後の記録の番号
+    written: u64,
+    /// 同期が済んだ記録の番号
+    synced: u64,
+    syncing: bool,
+    /// 今足している WAL
+    file: Option<Arc<File>>,
+}
+
+impl GroupSync {
+    /// 記録 upto までがディスクに届くのを待つ（誰も同期していなければ自分がする）
+    pub fn wait(&self, upto: u64) -> Result<()> {
+        let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if s.synced >= upto {
+                return Ok(());
+            }
+            if s.syncing {
+                s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            s.syncing = true;
+            let (target, file) = (s.written, s.file.clone());
+            drop(s);
+            let r = file.map(|f| f.sync_data()).transpose();
+            s = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            s.syncing = false;
+            if r.is_ok() {
+                s.synced = s.synced.max(target);
+            }
+            self.cv.notify_all();
+            r?;
+        }
+    }
+
+    fn mark_all_synced(&self) {
+        let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        s.synced = s.written;
+        self.cv.notify_all();
+    }
+}
+
 /// 読み取りの窓口どうしで共有するページ（確定済みの内容）。
 /// 書き手は確定で本体に書くとき（io_lock の書き込みの鍵を持っている間）に、入っているページを書き換える
 pub type SharedPages = Arc<RwLock<HashMap<PageId, Box<PageBuf>>>>;
@@ -152,6 +203,8 @@ pub struct Pager {
     crashed: bool,
     /// 読み取りの窓口どうしで共有するページ
     shared: SharedPages,
+    /// まとめて確定（None なら確定のたびに自分で同期する）
+    group: Option<Arc<GroupSync>>,
 }
 
 impl Drop for Pager {
@@ -211,6 +264,7 @@ impl Pager {
             wal_unsynced: Default::default(),
             crashed: false,
             shared: Default::default(),
+            group: None,
         };
         p.recover()?;
         let mut created = false;
@@ -314,6 +368,11 @@ impl Pager {
         }
         self.join_checkpoint()?;
         let old = self.wal[self.wal_active].clone();
+        // まとめて確定：古い WAL のまだ同期していない記録を、切り替える前に届けておく
+        if let Some(g) = &self.group {
+            old.sync_data()?;
+            g.mark_all_synced();
+        }
         self.wal_active = 1 - self.wal_active;
         self.wal_len = 0;
         let data = self.file.clone();
@@ -323,6 +382,20 @@ impl Pager {
             old.sync_all()
         }));
         Ok(())
+    }
+
+    /// まとめて確定を使う（サーバー用。確定のたびに durable_ticket で待つこと）
+    pub fn enable_group_commit(&mut self) {
+        if !self.readonly && self.group.is_none() {
+            self.group = Some(Arc::new(GroupSync { st: Default::default(), cv: Default::default() }));
+        }
+    }
+
+    /// まだ同期していない確定があれば、それを待つための (GroupSync, 記録の番号)
+    pub fn durable_ticket(&self) -> Option<(Arc<GroupSync>, u64)> {
+        let g = self.group.as_ref()?;
+        let s = g.st.lock().unwrap_or_else(|e| e.into_inner());
+        (s.written > s.synced).then(|| (g.clone(), s.written))
     }
 
     #[doc(hidden)]
@@ -347,6 +420,9 @@ impl Pager {
         }
         self.wal_len = 0;
         self.wal_unsynced.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(g) = &self.group {
+            g.mark_all_synced();
+        }
         Ok(())
     }
 
@@ -513,6 +589,7 @@ impl Pager {
             wal_unsynced: Default::default(),
             crashed: false,
             shared,
+            group: None,
         };
         p.read_header()?;
         Ok(p)
@@ -767,7 +844,15 @@ impl Pager {
         };
         (&**f).write_all(w)?;
         if self.sync_mode() == 1 {
-            f.sync_data()?;
+            match &self.group {
+                // まとめて確定：同期は返事の前に wait でする
+                Some(g) => {
+                    let mut s = g.st.lock().unwrap_or_else(|e| e.into_inner());
+                    s.written = self.wal_seq;
+                    s.file = Some(f.clone());
+                }
+                None => f.sync_data()?,
+            }
         } else {
             self.wal_unsynced.store(true, std::sync::atomic::Ordering::SeqCst);
         }
