@@ -676,6 +676,66 @@ pub(crate) fn plan(t: &TableMeta, where_: Option<&Expr>) -> Plan {
     best.map(|(_, p)| p).unwrap_or(Plan::Full)
 }
 
+/// 索引の範囲が表の大部分に当たるなら、全件を読む計画にする（索引からは行を 1 つずつ引くので、
+/// 広い範囲では頭から読む方が速い。MySQL も同じように選ぶ）。索引の中身だけで答えるときは呼ばない
+pub(crate) fn prefer_scan(pager: &mut Pager, t: &TableMeta, p: Plan) -> Plan {
+    let Plan::Index { ix, eq, lo, hi } = &p else { return p };
+    let ixm = &t.indexes[*ix];
+    // 小さい表（木が 2 段まで）ではどちらでも差が無いので、索引を使う
+    if ixm.unique && eq.len() == ixm.columns.len() || btree::depth(pager, ixm.root).unwrap_or(0) < 3 {
+        return p;
+    }
+    match range_fraction(pager, t, &ixm.columns, ixm.root, eq, lo, hi) {
+        // 索引から引くのは、頭から読むより 1 行あたり 4〜5 倍かかる
+        Ok(f) if f > 0.2 => Plan::Full,
+        _ => p,
+    }
+}
+
+/// 索引の範囲に入るキーの割合の見積もり（index_rids と同じ範囲）
+fn range_fraction(pager: &mut Pager, t: &TableMeta, cols: &[usize], root: crate::pager::PageId, eq: &[Value], lo: &Bound, hi: &Bound) -> Result<f64> {
+    let mut prefix = Vec::new();
+    for v in eq {
+        btree::encode_value(v, &mut prefix);
+    }
+    let (start, end) = if lo.is_none() && hi.is_none() {
+        let mut e = prefix.clone();
+        e.push(0xFF);
+        (prefix, e)
+    } else {
+        let tag = btree::type_tag(t.columns[cols[eq.len()]].ty);
+        let with = |v: &Value| {
+            let mut b = prefix.clone();
+            btree::encode_value(v, &mut b);
+            b
+        };
+        let start = match lo {
+            Some((v, _)) => with(v),
+            None => {
+                let mut b = prefix.clone();
+                b.push(tag);
+                b
+            }
+        };
+        let end = match hi {
+            Some((v, inc)) => {
+                let mut b = with(v);
+                if *inc {
+                    b.push(0xFF);
+                }
+                b
+            }
+            None => {
+                let mut b = prefix.clone();
+                b.push(tag.saturating_add(1));
+                b
+            }
+        };
+        (start, end)
+    };
+    Ok((btree::rank(pager, root, &end)? - btree::rank(pager, root, &start)?).max(0.0))
+}
+
 /// 列 IN (定数, ...)（NOT IN でない）なら、列の型に合わせた値（重なりを除く）。合わない値があれば None
 fn match_in(e: &Expr, c: &Column) -> Option<Vec<Value>> {
     let Expr::InList { expr, list, negated: false } = e else { return None };

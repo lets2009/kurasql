@@ -231,6 +231,22 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         procs: Mutex::new(HashMap::new()),
         slow,
     });
+    // 止める合図を受けたら、確定の途中なら終わるのを待ち、本体に書き出してから終わる
+    // （コンテナの中では PID 1 になり、合図の受け方を決めておかないと SIGTERM が無視される）
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || {
+            let sig = wait_stop_signal();
+            let mut db = sh.db.lock().unwrap_or_else(|e| e.into_inner());
+            if !sh.cfg.quiet {
+                eprintln!("止める合図（{sig}）を受けました。本体に書き出して終わります");
+            }
+            if let Err(e) = db.checkpoint() {
+                eprintln!("書き出しに失敗しました（次に開くときに WAL からやり直します）: {e}");
+            }
+            std::process::exit(0);
+        });
+    }
     // 管理画面
     if let Some((bind, port)) = shared.cfg.http.clone() {
         let local = matches!(bind.as_str(), "127.0.0.1" | "localhost" | "::1");
@@ -277,6 +293,38 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
         });
     }
     Ok(())
+}
+
+fn stop_signals() -> libc::sigset_t {
+    // SAFETY: sigset_t は 0 で埋めてから sigemptyset で初期化する
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        set
+    }
+}
+
+/// このスレッド（とこれから作るスレッド）では SIGTERM・SIGINT を受けない（wait_stop_signal で受ける）
+pub fn block_stop_signals() {
+    let set = stop_signals();
+    // SAFETY: 初期化した集合を渡すだけ
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// SIGTERM・SIGINT が来るまで待つ
+fn wait_stop_signal() -> &'static str {
+    let set = stop_signals();
+    let mut sig: libc::c_int = 0;
+    loop {
+        // SAFETY: 初期化した集合と、書き込み先の整数を渡すだけ
+        if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+            return if sig == libc::SIGINT { "SIGINT" } else { "SIGTERM" };
+        }
+    }
 }
 
 /// 推測できない文字列（管理画面のクッキーなど）
@@ -866,8 +914,9 @@ impl Conn {
 
     /// 列の定義（org_name は元の列名。別名のときに違う）
     fn column_def_full(&mut self, table: &str, name: &str, org_name: &str, c: &ColInfo) -> io::Result<()> {
-        // 式の列（表の無い列）はデータベース名も空（MySQL と同じ）
-        let db = if table.is_empty() { String::new() } else { self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).database_name().to_string() };
+        // 式の列（表の無い列）はデータベース名も空（MySQL と同じ）。
+        // 書き手のロックは取らない（確定が遅いと、読むだけの接続まで待たされる）
+        let db = if table.is_empty() { String::new() } else { self.shared.reader.db_name.clone() };
         let mut b = Vec::new();
         put_lenenc_str(&mut b, b"def");
         put_lenenc_str(&mut b, db.as_bytes());

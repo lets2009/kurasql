@@ -142,6 +142,89 @@ pub static PAGES_FLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 pub type SharedPages = Arc<RwLock<HashMap<PageId, Arc<PageBuf>>>>;
 
+/// ページの古い版。確定で書き換えたページの前の中身を、それより前の時点を見ている読み手がいる間だけ残す。
+/// これで確定は長い読み取りを待たない（読み手は文の間、始めた時点のページを見続ける）
+#[derive(Default)]
+pub struct Versions {
+    inner: std::sync::Mutex<VerInner>,
+}
+
+#[derive(Default)]
+struct VerInner {
+    /// 読み手が見ている確定の番号 → 人数
+    readers: std::collections::BTreeMap<u64, usize>,
+    /// ページ → (この番号の確定で書き換えられた, その前の中身)。番号の小さい順
+    old: HashMap<PageId, Vec<(u64, Arc<PageBuf>)>>,
+    /// 残しているページの数
+    pages: usize,
+    /// これを超えたら、だれも見ない版を捨てる
+    gc_at: usize,
+}
+
+pub type SharedVersions = Arc<Versions>;
+
+/// WAL の記録・変えたページ・ヘッダー・変える前の中身
+type Built = (Vec<u8>, Vec<PageId>, Box<PageBuf>, HashMap<PageId, Box<PageBuf>>);
+
+impl VerInner {
+    /// だれも見ない版を捨てる（版 i を見るのは、一つ前の版の番号 ≤ 時点 < 版 i の番号 の読み手）
+    fn gc(&mut self) {
+        if self.readers.is_empty() {
+            self.old.clear();
+            self.pages = 0;
+        } else {
+            let readers = &self.readers;
+            let mut n = 0;
+            self.old.retain(|_, list| {
+                let mut prev = 0u64;
+                list.retain(|(g, _)| {
+                    let keep = readers.range(prev..*g).next().is_some();
+                    prev = *g;
+                    keep
+                });
+                n += list.len();
+                !list.is_empty()
+            });
+            self.pages = n;
+        }
+        self.gc_at = (self.pages * 2).max(1024);
+    }
+}
+
+impl Versions {
+    /// 読み手を登録する（見る時点 = 今の確定の番号）
+    pub fn register(&self, generation: &std::sync::atomic::AtomicU64) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let r = generation.load(std::sync::atomic::Ordering::SeqCst);
+        *g.readers.entry(r).or_default() += 1;
+        r
+    }
+
+    pub fn unregister(&self, r: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.readers.get_mut(&r) {
+            *c -= 1;
+            if *c == 0 {
+                g.readers.remove(&r);
+            }
+        }
+        if g.readers.is_empty() || g.pages > g.gc_at {
+            g.gc();
+        }
+    }
+
+    /// 時点 r で見えるページの中身（r より後に書き換えられていれば、その前の中身）
+    fn lookup(&self, id: PageId, r: u64) -> Option<Arc<PageBuf>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.old.get(&id)?.iter().find(|(v, _)| *v > r).map(|(_, p)| p.clone())
+    }
+
+    /// 残している古い版のページの数（SHOW STATUS 用）
+    pub fn old_pages(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pages
+    }
+}
+
 pub fn get_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
@@ -247,6 +330,10 @@ pub struct Pager {
     /// 確定したが本体のファイルにまだ書いていないページ（読み手も書き手も、ファイルより先に見る）。
     /// 中身の変更は io_lock の書き込みの鍵を持っている間だけ（読み手は文の間ずっと同じ中身を見る）
     unflushed: SharedPages,
+    /// ページの古い版（読み手と共有）
+    versions: SharedVersions,
+    /// 読み手：見ている確定の番号（None は書き手）
+    snap: Option<u64>,
     /// unflushed がこれを超えたら本体に書く
     unflushed_max: usize,
     /// まとめて確定（None なら確定のたびに自分で同期する）
@@ -266,6 +353,9 @@ impl Drop for Pager {
     fn drop(&mut self) {
         // 裏のチェックポイントはファイルを握っているので、終わるのを待つ（落ちたことにするときも）
         let _ = self.join_checkpoint();
+        if let Some(r) = self.snap {
+            self.versions.unregister(r);
+        }
         if !self.readonly && !self.crashed {
             let _ = self.checkpoint();
         }
@@ -321,6 +411,8 @@ impl Pager {
             pool: Default::default(),
             generation: Default::default(),
             unflushed: Default::default(),
+            versions: Default::default(),
+            snap: None,
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
@@ -635,15 +727,31 @@ impl Pager {
 
     /// 読み取りの窓口：共有のページから読む（無ければファイルから読んで共有に入れる）
     fn read_shared(&self, id: PageId, b: &mut [u8]) -> Result<()> {
-        if self.read_unflushed(id, b) {
-            return Ok(());
+        use std::sync::atomic::Ordering::SeqCst;
+        let g0 = self.generation.load(SeqCst);
+        if !self.read_unflushed(id, b) && !self.pool.get(id, b) {
+            self.file.read_exact_at(b, id as u64 * PAGE_SIZE as u64)?;
+            // 読む間に確定が無かったときだけ共有に入れる（古い中身で新しい中身を上書きしない）
+            self.pool.put_if_generation(id, b, &self.generation, g0);
         }
-        if self.pool.get(id, b) {
-            return Ok(());
+        // 読み手：始めた後に確定があれば、そのページの古い版を見る
+        // （確定は番号を進めてから中身を入れ替えるので、番号が同じなら読んだ中身は始めた時点のもの）
+        if let Some(r) = self.snap
+            && self.generation.load(SeqCst) != r
+            && let Some(p) = self.versions.lookup(id, r)
+        {
+            b.copy_from_slice(&p[..]);
         }
-        self.file.read_exact_at(b, id as u64 * PAGE_SIZE as u64)?;
-        self.pool.put(id, b);
         Ok(())
+    }
+
+    /// 読み手が見ている確定の番号
+    pub fn snapshot(&self) -> Option<u64> {
+        self.snap
+    }
+
+    pub fn versions(&self) -> SharedVersions {
+        self.versions.clone()
     }
 
     pub fn pool(&self) -> Arc<crate::pool::Pool> {
@@ -677,8 +785,7 @@ impl Pager {
         }
         // 裏のチェックポイントと同じページ・ダブルライトの写しを同時に書かない
         self.join_checkpoint()?;
-        let lock = self.io_lock.clone();
-        let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
+        // 読み取りは待たせない（書いてから置き場から外すので、読み手はどちらかで同じ中身を見る）
         let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
         if m.is_empty() {
             return Ok(());
@@ -776,7 +883,9 @@ impl Pager {
         pool: Arc<crate::pool::Pool>,
         generation: Arc<std::sync::atomic::AtomicU64>,
         unflushed: SharedPages,
+        versions: SharedVersions,
     ) -> Result<Pager> {
+        let snap = versions.register(&generation);
         let mut p = Pager {
             file,
             readonly: true,
@@ -801,6 +910,8 @@ impl Pager {
             pool,
             generation,
             unflushed,
+            versions,
+            snap: Some(snap),
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
@@ -1038,7 +1149,7 @@ impl Pager {
 
     // ---------- 確定・取り消し ----------
 
-    fn build_wal(&mut self) -> (Vec<u8>, Vec<PageId>, Box<PageBuf>) {
+    fn build_wal(&mut self) -> Built {
         self.newly_imaged.clear();
         let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
@@ -1058,13 +1169,13 @@ impl Pager {
             }
         }
         LOG_WRITTEN.fetch_add(w.len() as u64 + 16, std::sync::atomic::Ordering::Relaxed);
-        self.before.clear();
+        let befores = std::mem::take(&mut self.before);
         let body = (w.len() - WAL3_HEAD) as u32;
         w[16..20].copy_from_slice(&body.to_le_bytes());
         let sum = sum64(&w);
         w.extend_from_slice(WAL_END);
         w.extend_from_slice(&sum.to_le_bytes());
-        (w, ids, hdr)
+        (w, ids, hdr, befores)
     }
 
     /// WAL の終わりに記録を足す（同期の仕方 1 なら、ディスクまで届ける）
@@ -1115,14 +1226,39 @@ impl Pager {
         if self.readonly {
             return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
         }
-        let (w, ids, hdr) = self.build_wal();
+        let (w, ids, hdr, befores) = self.build_wal();
         self.write_wal(&w)?;
         let ni = std::mem::take(&mut self.newly_imaged);
         self.imaged.extend(ni);
         {
-            // 反映している間は、ほかの接続の読み取りを待たせる
+            // ページ数が減る（OPTIMIZE で終わりを切り詰める）ときだけ、ほかの接続の読み取りを待たせる。
+            // ふだんは待たせない：書き換えるページの前の中身を古い版として残し、読み手はそれを見る
+            let want = self.h.page_count as u64 * PAGE_SIZE as u64;
+            let shrinking = self.file.metadata()?.len() > want;
             let lock = self.io_lock.clone();
-            let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
+            let _g = lock.as_ref().filter(|_| shrinking).map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
+            // ヘッダーの前の中身（読み手がいるときだけ要る）
+            let mut old_hdr = [0u8; PAGE_SIZE];
+            let have_old_hdr = self.read_shared(0, &mut old_hdr).is_ok();
+            // 番号を進めてから中身を入れ替える。読み手の登録と重ならないよう、入れ替え終わるまで版の台帳を握る
+            let mut vg = self.versions.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let g_new = self.generation.load(std::sync::atomic::Ordering::SeqCst) + 1;
+            if !vg.readers.is_empty() {
+                let saves = ids.iter().filter_map(|id| befores.get(id).map(|b| (*id, crate::pool::shared_page(&b[..]))));
+                let hdr_save = have_old_hdr.then(|| (0, crate::pool::shared_page(&old_hdr)));
+                for (id, p) in saves.chain(hdr_save) {
+                    let last = vg.old.get(&id).and_then(|l| l.last()).map(|(g, _)| *g);
+                    // 前の版より後の時点を見ている読み手がいなければ、この版はだれも見ない
+                    if last.is_none_or(|lg| vg.readers.range(lg..).next().is_some()) {
+                        vg.old.entry(id).or_default().push((g_new, p));
+                        vg.pages += 1;
+                    }
+                }
+                if vg.pages > vg.gc_at {
+                    vg.gc();
+                }
+            }
+            self.generation.store(g_new, std::sync::atomic::Ordering::SeqCst);
             // 本体には後でまとめて書く（同じページを何度も変えても 1 回で済む）
             // 確定した中身は 1 回だけ写し、本体にまだ書いていないページの置き場とバッファプールで共有する
             let pages: Vec<Arc<PageBuf>> = ids.iter().map(|id| crate::pool::shared_page(&self.cache[id][..])).collect();
@@ -1143,10 +1279,9 @@ impl Pager {
             }
             self.pool.update(0, hdr);
             self.pool.truncate(self.h.page_count);
-            self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(vg);
             // ページ数が減った（OPTIMIZE で終わりが空いた）ら、ファイルを切り詰める
-            let want = self.h.page_count as u64 * PAGE_SIZE as u64;
-            if self.file.metadata()?.len() > want {
+            if shrinking {
                 // 裏で書いているページが、切り詰めた先を書き戻さないように待つ
                 self.join_checkpoint()?;
                 self.file.set_len(want)?;
@@ -1229,7 +1364,7 @@ impl Pager {
     /// テスト用：WAL だけ書いて、本体に書く前に「落ちた」ことにする
     #[doc(hidden)]
     pub fn crash_after_wal(&mut self) -> Result<()> {
-        let (w, _, _) = self.build_wal();
+        let (w, _, _, _) = self.build_wal();
         self.crashed = true;
         self.write_wal(&w)
     }

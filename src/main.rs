@@ -25,6 +25,8 @@ const HELP: &str = "使い方:
   データファイルを省略すると hakodb.hdb（無ければ作ります）";
 
 fn serve(args: Vec<String>) {
+    // 止める合図（SIGTERM・SIGINT）は専用のスレッドで受ける。これより後に作るスレッドにも効くよう、最初に止めておく
+    hakodb::server::block_stop_signals();
     let mut path = String::from("hakodb.hdb");
     let mut port: u16 = 3306;
     let mut bind = String::from("127.0.0.1");

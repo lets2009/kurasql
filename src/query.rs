@@ -1712,14 +1712,29 @@ impl Database {
                 let snap = crate::executor::SNAPSHOT.with(|v| v.get());
                 let plain = snap == 0 && t.fulltext.is_empty() && cond.as_ref().is_none_or(|c| !c.has_subquery());
                 if plain && let Some(mut agg) = StreamAgg::new(&s, &srcs[0].scope, None)? {
-                    let p = plan(t, cond.as_ref());
-                    notes.push(format!("{}（読みながら集計する。行を溜めない）", describe_plan(t, &p)));
+                    let mut p = plan(t, cond.as_ref());
                     let scope = &srcs[0].scope;
                     let c = cond.as_ref().map(|c| crate::eval::bind(c, scope));
                     let need = needs[0].as_deref();
                     // 索引の中身だけで答えられるか（確定していない版が無く、使う列が索引の = で決まる文字以外の列だけ）
                     let clean = if self.pager.is_readonly() { !self.pager.pending() } else { self.txns.active.is_empty() };
-                    let fill: Option<Vec<usize>> = match (&p, need, &cond) {
+                    // WHERE が計画の索引の範囲そのものなら、WHERE にだけ使う列は読まなくてよい（COUNT(*) など）
+                    let need_out: Option<Vec<bool>> = match (need, &cond) {
+                        (Some(nd), Some(cc)) if crate::executor::plan_covers(t, &p, cc) => {
+                            let mut refs = Vec::new();
+                            let mut ok = true;
+                            let items = s.items.iter().filter_map(|it| match it {
+                                SelectItem::Expr { expr, .. } => Some(expr),
+                                _ => None,
+                            });
+                            for e in items.chain(&s.group_by).chain(&s.having).chain(s.order_by.iter().map(|(e, _)| e)) {
+                                ok &= col_refs(e, scope, &mut refs).is_ok();
+                            }
+                            ok.then(|| (0..nd.len()).map(|k| refs.contains(&k)).collect())
+                        }
+                        _ => None,
+                    };
+                    let fill: Option<Vec<usize>> = match (&p, need_out.as_deref().or(need), &cond) {
                         (Plan::Index { ix, .. } | Plan::In { ix, .. }, Some(nd), Some(cc)) if clean && crate::executor::plan_covers(t, &p, cc) => {
                             let fixed = match &p {
                                 Plan::Index { eq, .. } => eq.len(),
@@ -1737,6 +1752,10 @@ impl Database {
                         }
                         _ => None,
                     };
+                    if fill.is_none() {
+                        p = crate::executor::prefer_scan(&mut self.pager, t, p);
+                    }
+                    notes.push(format!("{}（読みながら集計する。行を溜めない）", describe_plan(t, &p)));
                     match fill {
                         Some(fill) => crate::executor::visit_index_only(&mut self.pager, t, &p, &fill, &mut |vals| agg.push(vals, None))?,
                         None => crate::executor::visit_need(&mut self.pager, t, &p, need, &mut |vals| {
@@ -1823,8 +1842,7 @@ impl Database {
                             }
                         }
                         Version::Current => {
-                            let p = plan(t, cond.as_ref());
-                            notes.push(describe_plan(t, &p));
+                            let mut p = plan(t, cond.as_ref());
                             // 確定していない版が無ければ、索引の中身 = 見える今の版
                             let clean = if self.pager.is_readonly() { !self.pager.pending() } else { self.txns.active.is_empty() };
                             // 索引だけで答えられるか：使う列が、索引の = で決まる文字以外の列だけ
@@ -1847,6 +1865,11 @@ impl Database {
                                 }
                                 _ => None,
                             };
+                            let covered = fill.is_some() && cond.as_ref().is_some_and(|c| crate::executor::plan_covers(t, &p, c));
+                            if !covered {
+                                p = crate::executor::prefer_scan(&mut self.pager, t, p);
+                            }
+                            notes.push(describe_plan(t, &p));
                             match (&p, &cond) {
                                 (Plan::Index { .. } | Plan::In { .. }, Some(c)) if fill.is_some() && crate::executor::plan_covers(t, &p, c) => {
                                     cond_applied = true;

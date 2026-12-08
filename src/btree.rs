@@ -333,6 +333,52 @@ fn leaf_seek(b: &[u8], key: &[u8]) -> Result<(usize, bool)> {
     Ok((lo, lo < n && key_at(b, slot(b, lo)) == key))
 }
 
+/// 木の段の数（葉だけなら 1）
+pub fn depth(pager: &mut Pager, root: PageId) -> Result<usize> {
+    let mut pid = root;
+    for d in 1..64 {
+        let b = pager.page(pid)?;
+        match b[0] {
+            BRANCH => pid = get_u32(b, 3),
+            _ => return Ok(d),
+        }
+    }
+    Ok(64)
+}
+
+/// key が木の中のどのあたりか（0 = 先頭、1 = 終わり）の見積もり。上の 4 段だけを見る（範囲の行数の見積もり用）
+pub fn rank(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<f64> {
+    let (mut pid, mut base, mut width) = (root, 0.0f64, 1.0f64);
+    for _ in 0..4 {
+        let b = pager.page(pid)?;
+        match b[0] {
+            LEAF => {
+                let n = count(b)?;
+                let (pos, _) = leaf_seek(b, key)?;
+                return Ok(base + width * pos as f64 / n.max(1) as f64);
+            }
+            BRANCH => {
+                let n = count(b)?;
+                let (mut lo, mut hi) = (0, n);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if key_at(b, slot(b, mid)) <= key {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let k = (n + 1) as f64;
+                base += width * lo as f64 / k;
+                width /= k;
+                pid = if lo == 0 { get_u32(b, 3) } else { child_at(b, slot(b, lo - 1)) };
+            }
+            _ => break,
+        }
+    }
+    Ok(base + width * 0.5)
+}
+
 // ---------- 操作 ----------
 
 /// 空の木を作り、根のページを返す

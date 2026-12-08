@@ -930,3 +930,29 @@ fn wordpress_compat_zero_dates_loose_mode_found_rows() {
     let t = rows(&mut db, "SELECT ENGINE, TABLE_ROWS, DATA_LENGTH > 0 FROM information_schema.TABLES WHERE TABLE_NAME = 'z'");
     assert_eq!(t[0], vec![Value::Text("InnoDB".into()), int(3), Value::Bool(true)]);
 }
+
+/// 索引の範囲が表の大部分なら全件を読み、狭ければ索引を使う（大きい表だけ。範囲の割合を木の上の段から見積もる）
+#[test]
+fn wide_ranges_read_the_whole_table() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE ev (id INT PRIMARY KEY, d INT, v INT, INDEX ix_d (d))").unwrap();
+    db.execute("BEGIN").unwrap();
+    for b in 0..60 {
+        let vals: Vec<String> = (b * 1000..(b + 1) * 1000).map(|i| format!("({i}, {}, {})", (i * 7919) % 60000, i % 10)).collect();
+        db.execute(&format!("INSERT INTO ev VALUES {}", vals.join(","))).unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    let plan = |db: &mut Database, w: &str| one(db, &format!("EXPLAIN SELECT SUM(v) FROM ev WHERE {w}"));
+    assert!(plan(&mut db, "d >= 100 AND d < 50000").to_string().contains("全件"));
+    assert!(plan(&mut db, "d >= 100 AND d < 1000").to_string().contains("ix_d"));
+    assert!(plan(&mut db, "d > 59000").to_string().contains("ix_d"));
+    assert!(plan(&mut db, "d > 1000").to_string().contains("全件"));
+    // 索引の中身だけで答えられるなら、広くても索引
+    assert!(one(&mut db, "EXPLAIN SELECT COUNT(*) FROM ev WHERE d >= 100 AND d < 50000").to_string().contains("ix_d"));
+    // 結果はどちらでも同じ
+    assert_eq!(
+        one(&mut db, "SELECT SUM(v) FROM ev WHERE d >= 100 AND d < 50000"),
+        one(&mut db, "SELECT SUM(v) FROM ev WHERE d + 0 >= 100 AND d + 0 < 50000")
+    );
+}

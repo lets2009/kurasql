@@ -141,6 +141,7 @@ pub struct ReaderHandle {
     pool: std::sync::Arc<pool::Pool>,
     generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     unflushed: pager::SharedPages,
+    versions: pager::SharedVersions,
     /// 読み手が共有する表の定義
     catalog: SharedCatalog,
     seqs: sequence::Shared,
@@ -249,11 +250,12 @@ impl Database {
     }
 
     /// ほかの接続の読み取り用の窓口を開く。確定済みの内容だけが見える。
-    /// 使う間は、書き込み側の io_lock の読み取りの鍵を持っておくこと（確定の反映と重ならないように）
+    /// 開いた時点の確定済みの内容を、文の間ずっと見る（後の確定はページの古い版で避ける）
     pub fn open_reader(r: &ReaderHandle) -> Result<Database> {
-        let mut pager = pager::Pager::open_reader(r.file.clone(), r.sync_mode.clone(), r.pool.clone(), r.generation.clone(), r.unflushed.clone())?;
+        let mut pager = pager::Pager::open_reader(r.file.clone(), r.sync_mode.clone(), r.pool.clone(), r.generation.clone(), r.unflushed.clone(), r.versions.clone())?;
         // 表の定義は、確定の番号が同じあいだ共有する（文ごとに読み直さない）
-        let cur = r.generation.load(std::sync::atomic::Ordering::SeqCst);
+        // 番号は、この読み手が見る時点（登録したときの番号）
+        let cur = pager.snapshot().unwrap_or_else(|| r.generation.load(std::sync::atomic::Ordering::SeqCst));
         let cached = r.catalog.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, _)| *g == cur).map(|(_, c)| c.clone());
         let catalog = match cached {
             Some(c) => CatRef(c),
@@ -293,6 +295,7 @@ impl Database {
             pool: self.pager.pool(),
             generation: self.pager.generation(),
             unflushed: self.pager.unflushed_pages(),
+            versions: self.pager.versions(),
             catalog: Default::default(),
             seqs: self.seqs.clone(),
         }

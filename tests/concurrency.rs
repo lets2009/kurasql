@@ -386,3 +386,42 @@ fn history_off_tables_drop_old_versions_once_nobody_reads_them() {
     let mut db = Database::open(&f.0).unwrap();
     assert!(db.execute("SELECT * FROM t ALL VERSIONS").is_err());
 }
+
+/// 読み手は開いた時点の内容を見続ける（後の確定はページの古い版で避ける。確定は読み手を待たない）
+#[test]
+fn readers_keep_their_view_while_commits_go_on() {
+    fn one(db: &mut Database, sql: &str) -> String {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows[0].iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","),
+            o => panic!("{o:?}"),
+        }
+    }
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(200), INDEX (v))").unwrap();
+    let pad = "x".repeat(150);
+    for b in 0..10 {
+        let vals: Vec<String> = (b * 500..(b + 1) * 500).map(|i| format!("({i}, {}, '{pad}')", i % 97)).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    }
+    let lock = std::sync::Arc::new(std::sync::RwLock::new(()));
+    let h = db.reader_handle(lock);
+    let before = one(&mut db, "SELECT COUNT(*), SUM(v), MAX(id) FROM t");
+    let mut old = Database::open_reader(&h).unwrap();
+    // 読み手が開いている間に、ページの分割・削除をまたぐ確定をたくさんする
+    for b in 10..20 {
+        let vals: Vec<String> = (b * 500..(b + 1) * 500).map(|i| format!("({i}, {}, '{pad}')", i % 97)).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    }
+    db.execute("DELETE FROM t WHERE id % 3 = 0").unwrap();
+    db.execute("UPDATE t SET v = v + 1000 WHERE id % 5 = 0").unwrap();
+    let after = one(&mut db, "SELECT COUNT(*), SUM(v), MAX(id) FROM t");
+    assert_ne!(before, after);
+    // 古い読み手は、開いた時点の内容（表を丸ごと・索引でも）
+    assert_eq!(one(&mut old, "SELECT COUNT(*), SUM(v), MAX(id) FROM t"), before);
+    assert_eq!(one(&mut old, "SELECT COUNT(*) FROM t WHERE v >= 0"), before.split(',').next().unwrap());
+    drop(old);
+    // 新しい読み手は今の内容
+    let mut new = Database::open_reader(&h).unwrap();
+    assert_eq!(one(&mut new, "SELECT COUNT(*), SUM(v), MAX(id) FROM t"), after);
+}

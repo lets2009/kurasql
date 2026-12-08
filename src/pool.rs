@@ -99,10 +99,28 @@ impl Pool {
         self.put_shared(id, shared_page(data));
     }
 
+    /// 確定の番号が g0 のままなら入れる（ファイルから読む間に確定があったら、古い中身かもしれないので入れない）。
+    /// 確定は番号を進めてから中身を入れ替えるので、区画の鍵を持って番号を確かめれば上書きの順が逆にならない
+    pub fn put_if_generation(&self, id: PageId, data: &[u8], generation: &AtomicU64, g0: u64) {
+        if generation.load(Ordering::SeqCst) != g0 {
+            return;
+        }
+        let b = shared_page(data);
+        self.put_shared_if(id, b, || generation.load(Ordering::SeqCst) == g0);
+    }
+
     /// 中身を写さずに入れる
     pub fn put_shared(&self, id: PageId, b: Arc<PageBuf>) {
+        self.put_shared_if(id, b, || true);
+    }
+
+    /// 区画の鍵を持ってから ok を確かめ、良ければ入れる
+    fn put_shared_if(&self, id: PageId, b: Arc<PageBuf>, ok: impl Fn() -> bool) {
         let cap = if self.cap.load(Ordering::Relaxed) == 0 { 0 } else { self.shard_cap() };
         let mut g = self.shard(id).write().unwrap_or_else(|e| e.into_inner());
+        if !ok() {
+            return;
+        }
         if let Some(&i) = g.map.get(&id) {
             g.slots[i].data = b;
             g.slots[i].used.store(true, Ordering::Relaxed);
