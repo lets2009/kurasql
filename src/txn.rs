@@ -67,6 +67,10 @@ pub struct TxnState {
     pub(crate) rows: Vec<(String, Vec<u8>)>,
     /// 表の形を変えた表と、変え方（変更の通知用）
     pub(crate) ddl: Vec<(String, &'static str)>,
+    /// 索引を付け替えずに新しい版を作った行（文を実行している間は executor::MOVED にある）
+    pub(crate) moved: crate::executor::Moved,
+    /// SAVEPOINT ごとの、その時の転送表（そこまで戻すときに戻す）
+    pub(crate) moved_saves: Vec<(String, crate::executor::Moved)>,
 }
 
 impl TxnState {
@@ -150,6 +154,8 @@ impl Database {
         }
         if ddl {
             self.session.txn.ddl_count += 1;
+            // 表の形を変えると行の位置が変わるので、索引を付け替えずに作った版の索引をここで足しておく
+            self.materialize_moved()?;
             if self.txns.exclusive.is_none() {
                 self.txns.exclusive = Some(self.session.txn.id);
                 self.session.txn.exclusive_at = Some(self.session.txn.touches.len());
@@ -177,6 +183,7 @@ impl Database {
         }
         let in_txn = self.session.txn.in_txn;
         self.session.txn = TxnState { in_txn, ..Default::default() };
+        crate::executor::MOVED.with(|m| *m.borrow_mut() = Default::default());
         VIEWER.with(|v| v.set(0));
     }
 
@@ -253,6 +260,12 @@ impl Database {
             let touches = std::mem::take(&mut self.session.txn.touches);
             let mut col = crate::notify::Collect::default();
             let schema = std::mem::take(&mut self.session.txn.ddl);
+            // 索引を付け替えずに作った新しい版は、古い版と中身を入れ替える（索引は今の版の位置を指したまま）
+            let moved = self.take_moved();
+            for ((tname, x), y) in moved.fwd {
+                let Some(ti) = self.catalog.find(&tname) else { continue };
+                self.swap_moved(ti, x, y, me, ts, &mut col)?;
+            }
             if self.session.txn.exclusive_at.is_some() {
                 // 表の形を変えた（作り直した表は行の位置が変わる）：書いた表を読み直して確定する
                 let mut names: Vec<String> = touches.iter().map(|t| self.current_name(&t.table)).collect();
@@ -298,6 +311,108 @@ impl Database {
         }
         self.finish_txn();
         self.session.txn.in_txn = false;
+        Ok(())
+    }
+
+    /// 転送表を取り出す（文の中なら executor::MOVED、外なら session から）
+    pub(crate) fn take_moved(&mut self) -> crate::executor::Moved {
+        let mut m = std::mem::take(&mut self.session.txn.moved);
+        crate::executor::MOVED.with(|t| {
+            let t = std::mem::take(&mut *t.borrow_mut());
+            m.fwd.extend(t.fwd);
+            m.rev.extend(t.rev);
+        });
+        m
+    }
+
+    /// 転送表の新しい版に、索引の項目を足す（入れ替えをやめて、今までの方式にする）
+    fn index_moved(&mut self, ti: usize, y: RowId) -> Result<()> {
+        let Some(r) = read_version(&mut self.pager, &self.catalog.tables[ti], y)? else { return Ok(()) };
+        let t = &mut self.catalog.tables[ti];
+        for i in 0..t.indexes.len() {
+            let key = crate::executor::index_key(&r.vals, &t.indexes[i].columns, y);
+            crate::btree::insert(&mut self.pager, &mut t.indexes[i].root, key)?;
+        }
+        for k in 0..t.fulltext.len() {
+            crate::fulltext::add(&mut self.pager, t, k, &r.vals, y)?;
+        }
+        Ok(())
+    }
+
+    /// 表の形を変える前：転送表の新しい版すべてに索引の項目を足して、転送表を空にする
+    pub(crate) fn materialize_moved(&mut self) -> Result<()> {
+        let moved = self.take_moved();
+        let me = self.session.txn.id;
+        for ((tname, _), y) in moved.fwd {
+            let Some(ti) = self.catalog.find(&tname) else { continue };
+            if let Some((s, u)) = crate::executor::version_times(&mut self.pager, y)?
+                && s == -me
+                && u == CURRENT
+            {
+                self.index_moved(ti, y)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// SAVEPOINT まで戻した後：もう案内の要らない組（古い版が終わっていない・新しい版が無い）を外す
+    fn prune_moved(&mut self) -> Result<()> {
+        let me = self.session.txn.id;
+        let moved = self.take_moved();
+        let mut keep = crate::executor::Moved::default();
+        for ((tname, x), y) in moved.fwd {
+            let xo = crate::executor::version_times(&mut self.pager, x)?;
+            let yo = crate::executor::version_times(&mut self.pager, y)?;
+            if matches!(xo, Some((_, u)) if u == -me) && matches!(yo, Some((s, u)) if s == -me && u == CURRENT) {
+                keep.rev.insert((tname.clone(), y), x);
+                keep.fwd.insert((tname, x), y);
+            }
+        }
+        crate::executor::MOVED.with(|m| *m.borrow_mut() = keep);
+        Ok(())
+    }
+
+    /// 確定：古い版 x と新しい版 y の中身を入れ替える。入れ替えられなければ y に索引を足す（今までの方式）
+    fn swap_moved(&mut self, ti: usize, x: RowId, y: RowId, me: i64, ts: i64, col: &mut crate::notify::Collect) -> Result<()> {
+        let xr = read_version(&mut self.pager, &self.catalog.tables[ti], x)?;
+        let yr = read_version(&mut self.pager, &self.catalog.tables[ti], y)?;
+        let Some(yr) = yr.filter(|r| r.since == -me && r.until == CURRENT) else { return Ok(()) };
+        let Some(xr) = xr.filter(|r| r.since >= 0 && r.until == -me) else {
+            return self.index_moved(ti, y);
+        };
+        let nx = crate::executor::encode_version(ts, CURRENT, &yr.vals);
+        let ny = crate::executor::encode_version(xr.since, ts, &xr.vals);
+        // 2 つとも書き換えられるかを先に確かめる（同じページで長くなるなら、空きを取り合うのでやめる）
+        let (okx, growx) = heap::can_replace(&mut self.pager, x, nx.len())?;
+        let (oky, growy) = heap::can_replace(&mut self.pager, y, ny.len())?;
+        if !okx || !oky || (x.page == y.page && (growx || growy)) {
+            return self.index_moved(ti, y);
+        }
+        if !heap::replace(&mut self.pager, x, &nx)? || !heap::replace(&mut self.pager, y, &ny)? {
+            return Err(crate::error::DbError::Corrupt("行の入れ替えに失敗しました".into()));
+        }
+        // 古い版は y に移った：履歴のインデックスへ。変更の通知は「終わらせた・入れた」
+        let t = &self.catalog.tables[ti];
+        let pk_of = |vals: &[Value]| {
+            t.primary().map(|p| {
+                let v = if p.columns.len() == 1 {
+                    vals[p.columns[0]].clone()
+                } else {
+                    Value::Json(crate::json::Json::Arr(p.columns.iter().map(|&c| crate::eval::json_val(&vals[c])).collect()).text())
+                };
+                (crate::executor::key_prefix(vals, &p.columns), v)
+            })
+        };
+        col.add(&t.name, pk_of(&xr.vals), false, true);
+        col.add(&t.name, pk_of(&yr.vals), true, false);
+        if t.hist_root != 0
+            && let Some(pk) = t.primary()
+        {
+            let key = crate::executor::index_key(&xr.vals, &pk.columns, y);
+            let mut root = t.hist_root;
+            crate::btree::insert(&mut self.pager, &mut root, key)?;
+            self.catalog.tables[ti].hist_root = root;
+        }
         Ok(())
     }
 
@@ -352,6 +467,7 @@ impl Database {
             return Err(DbError::Exec("SAVEPOINT の後に表の形を変えたので、SAVEPOINT までは戻せません（ROLLBACK してください）".into()));
         }
         self.undo_touches(pos)?;
+        self.prune_moved()?;
         self.catalog.save(&mut self.pager)
     }
 

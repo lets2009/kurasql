@@ -364,7 +364,20 @@ impl Database {
         let prev = executor::INTERRUPT.with(|i| {
             i.replace(Some(executor::Interrupt { flag: self.session.interrupt.clone(), deadline }))
         });
+        // 転送表（索引を付け替えずに作った版）は、文の間だけ executor::MOVED に置く。文が失敗したら文の前に戻す
+        let moved = std::mem::take(&mut self.session.txn.moved);
+        let backup = if self.session.txn.in_txn { Some(moved.clone()) } else { None };
+        let prev_moved = executor::MOVED.with(|m| std::mem::replace(&mut *m.borrow_mut(), moved));
         let res = self.execute_inner(stmt);
+        let mut after = executor::MOVED.with(|m| std::mem::replace(&mut *m.borrow_mut(), prev_moved));
+        if res.is_err()
+            && let Some(b) = backup
+        {
+            after = b;
+        }
+        if self.session.txn.id != 0 {
+            self.session.txn.moved = after;
+        }
         executor::INTERRUPT.with(|i| *i.borrow_mut() = prev);
         self.session.warnings = eval::WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()));
         self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
@@ -432,6 +445,9 @@ impl Database {
                     t.savepoints.retain(|(n, _, _, _)| !n.eq_ignore_ascii_case(&name));
                     let sp = (name.clone(), t.touches.len(), t.ddl_count, t.rows.len());
                     t.savepoints.push(sp);
+                    t.moved_saves.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                    let snap = executor::MOVED.with(|m| m.borrow().clone());
+                    t.moved_saves.push((name.clone(), snap));
                 }
                 Ok(Output::Message(format!("SAVEPOINT {name} を作りました")))
             }
@@ -441,6 +457,13 @@ impl Database {
                 };
                 self.session.txn.savepoints.truncate(pos + 1);
                 let (_, at, ddl, rows) = self.session.txn.savepoints[pos].clone();
+                // 転送表も SAVEPOINT の時に戻す
+                let t = &mut self.session.txn;
+                if let Some(i) = t.moved_saves.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    t.moved_saves.truncate(i + 1);
+                    let snap = t.moved_saves[i].1.clone();
+                    executor::MOVED.with(|m| *m.borrow_mut() = snap);
+                }
                 self.rollback_to(at, ddl, rows)?;
                 Ok(Output::Message(format!("SAVEPOINT {name} まで戻しました")))
             }
@@ -449,6 +472,9 @@ impl Database {
                     return error::exec_err(format!("SAVEPOINT {name} がありません"));
                 };
                 self.session.txn.savepoints.truncate(pos);
+                if let Some(i) = self.session.txn.moved_saves.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    self.session.txn.moved_saves.truncate(i);
+                }
                 Ok(Output::Message(format!("SAVEPOINT {name} を消しました")))
             }
             stmt => {

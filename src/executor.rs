@@ -206,6 +206,46 @@ pub(crate) fn scan_select(
     Ok(out)
 }
 
+/// 索引を付け替えずに新しい版を作った行（索引の値が変わらない UPDATE）。
+/// 索引は古い版の位置（X）を指したまま。確定のときに X と新しい版（Y）の中身を入れ替えるので、索引は直さなくてよい。
+/// 確定までは、自分のトランザクションが索引から X に来たら Y へ案内する
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Moved {
+    /// (表の名前（小文字）, X) → Y
+    pub fwd: std::collections::HashMap<(String, RowId), RowId>,
+    /// (表の名前（小文字）, Y) → X
+    pub rev: std::collections::HashMap<(String, RowId), RowId>,
+}
+
+
+thread_local! {
+    /// 文を実行している間の、このトランザクションの Moved（文の始めと終わりに session と入れ替える）
+    pub(crate) static MOVED: std::cell::RefCell<Moved> = std::cell::RefCell::new(Moved::default());
+}
+
+/// 自分が終わらせた版 X の、索引を付け替えていない新しい版
+pub(crate) fn moved_target(table: &str, x: RowId) -> Option<RowId> {
+    MOVED.with(|m| {
+        let m = m.borrow();
+        if m.fwd.is_empty() {
+            return None;
+        }
+        m.fwd.get(&(table.to_lowercase(), x)).copied()
+    })
+}
+
+/// 索引から来た版が自分の終わらせた版なら、案内先の新しい版（見えるなら）の (位置, 中身)
+fn redirect(pager: &mut Pager, t: &TableMeta, rid: RowId, until: i64) -> Result<Option<(RowId, Vec<u8>)>> {
+    let me = VIEWER.with(|v| v.get());
+    if me == 0 || until != -me {
+        return Ok(None);
+    }
+    let Some(y) = moved_target(&t.name, rid) else { return Ok(None) };
+    let Some(b) = heap::get(pager, y)? else { return Ok(None) };
+    let (s, u) = times_of(&b)?;
+    Ok(visible_now(s, u).then_some((y, b)))
+}
+
 /// 実行中の文を止めるための印と期限（文を始めるときに execute_statement が置く）
 pub(crate) struct Interrupt {
     pub flag: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -406,6 +446,15 @@ pub(crate) fn index_add(pager: &mut Pager, t: &mut TableMeta, i: usize, vals: &[
         let me = VIEWER.with(|v| v.get());
         for rid in rids {
             let Some((since, until)) = version_times(pager, rid)? else { continue };
+            // 自分が終わらせた版で、索引を付け替えずに作った新しい版があれば、そちらで確かめる
+            if me != 0
+                && until == -me
+                && let Some(y) = moved_target(&t.name, rid)
+                && let Some((s2, u2)) = version_times(pager, y)?
+                && visible_now(s2, u2)
+            {
+                return Err(dup_error(t, ix, vals));
+            }
             // ほかのトランザクションが入れかけ・終わらせかけの行：その終わりを待つ
             if since < 0 && -since != me {
                 return Err(DbError::LockWait(-since));
@@ -784,6 +833,11 @@ pub(crate) fn fetch_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Optio
         let (since, until) = times_of(&bytes)?;
         if visible_now(since, until) {
             out.push(VRow { rid, since, until, vals: crate::value::decode_row_some(&bytes[16..], t.columns.len(), need)? });
+        } else if until < 0
+            && let Some((y, b)) = redirect(pager, t, rid, until)?
+        {
+            let (since, until) = times_of(&b)?;
+            out.push(VRow { rid: y, since, until, vals: crate::value::decode_row_some(&b[16..], t.columns.len(), need)? });
         }
     }
     Ok(out)
@@ -810,6 +864,11 @@ pub(crate) fn fetch_versions(pager: &mut Pager, t: &TableMeta, p: &Plan, ver: &V
             let r = decode_version(rid, &bytes, t.columns.len())?;
             if ver.sees(&r) {
                 out.push(r);
+            } else if matches!(ver, Version::Current)
+                && r.until < 0
+                && let Some((y, b)) = redirect(pager, t, rid, r.until)?
+            {
+                out.push(decode_version(y, &b, t.columns.len())?);
             }
         }
     }
@@ -960,6 +1019,16 @@ impl Database {
     /// 今の版を終わらせる（ほかのトランザクションが使っていれば待つ）
     fn end_version(&mut self, ti: usize, r: &VRow, ts: i64) -> Result<()> {
         self.claim_row(ti, r.rid)?;
+        if r.since < 0 {
+            // 自分の新しい版を終わらせる：案内はもう要らない
+            let key = (self.catalog.tables[ti].name.to_lowercase(), r.rid);
+            MOVED.with(|m| {
+                let mut m = m.borrow_mut();
+                if let Some(x) = m.rev.remove(&key) {
+                    m.fwd.remove(&(key.0, x));
+                }
+            });
+        }
         heap::write_at(&mut self.pager, r.rid, 8, &ts.to_le_bytes())?;
         self.note_row(ti, &r.vals);
         let name = self.catalog.tables[ti].name.clone();
@@ -1114,7 +1183,15 @@ impl Database {
         Ok(match heap::get(&mut self.pager, rid)? {
             Some(b) => {
                 let r = decode_version(rid, &b, ncols)?;
-                visible_now(r.since, r.until).then_some(r)
+                if visible_now(r.since, r.until) {
+                    Some(r)
+                } else if r.until < 0
+                    && let Some((y, b)) = redirect(&mut self.pager, &self.catalog.tables[ti], rid, r.until)?
+                {
+                    Some(decode_version(y, &b, ncols)?)
+                } else {
+                    None
+                }
             }
             None => None,
         })
@@ -1701,12 +1778,49 @@ impl Database {
             olds.push(r);
             news.push(nv);
         }
+        // 索引（FULLTEXT も）の値が 1 つも変わらない行は、新しい版の索引を足さない（確定のときに中身を入れ替える）
+        let me = self.session.txn.id;
+        let tname = self.catalog.tables[ti].name.to_lowercase();
+        let origins: Vec<Option<RowId>> = {
+            let t = &self.catalog.tables[ti];
+            let can = me != 0 && self.session.txn.exclusive_at.is_none() && self.txns.exclusive != Some(me);
+            olds.iter()
+                .zip(&news)
+                .map(|(r, nv)| {
+                    let same = t.indexes.iter().all(|ix| key_prefix(&r.vals, &ix.columns) == key_prefix(nv, &ix.columns))
+                        && t.fulltext.iter().all(|f| f.columns.iter().all(|&c| r.vals[c] == nv[c]));
+                    if !can || !same {
+                        None
+                    } else if r.since >= 0 && r.until == CURRENT {
+                        Some(r.rid)
+                    } else if r.since == -me {
+                        MOVED.with(|m| m.borrow().rev.get(&(tname.clone(), r.rid)).copied())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         // 先に古い版をすべて終わらせてから新しい版を入れる（主キーの入れ替えもできる）
         for r in &olds {
             self.end_version(ti, r, ts)?;
         }
-        for nv in &news {
-            self.put_version(ti, ts, nv)?;
+        for (nv, origin) in news.iter().zip(&origins) {
+            match origin {
+                Some(x) => {
+                    let y = heap::insert(&mut self.pager, &mut self.catalog.tables[ti], &encode_version(ts, CURRENT, nv))?;
+                    self.note_row(ti, nv);
+                    self.session.txn.touch(self.catalog.tables[ti].name.clone(), y, true);
+                    MOVED.with(|m| {
+                        let mut m = m.borrow_mut();
+                        m.fwd.insert((tname.clone(), *x), y);
+                        m.rev.insert((tname.clone(), y), *x);
+                    });
+                }
+                None => {
+                    self.put_version(ti, ts, nv)?;
+                }
+            }
         }
         let fk_cols: Vec<usize> = self.catalog.tables[ti].fks.iter().flat_map(|f| f.columns.clone()).collect();
         for (o, nv) in olds.iter().zip(&news) {

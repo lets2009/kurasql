@@ -796,3 +796,27 @@ fn tiny_buffer_pool_stays_correct() {
     let mut db = Database::open(&f.0).unwrap();
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(expect));
 }
+
+#[test]
+fn swapped_updates_survive_crashes_and_large_rows() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, cat INT, v INT, big TEXT, INDEX (cat))").unwrap();
+    let vals: Vec<String> = (0..500).map(|i| format!("({i}, {}, {i}, '{}')", i % 5, if i % 50 == 0 { "z".repeat(5000) } else { "s".into() })).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    // 大きな値の行（入れ替えできない）もまぜる
+    db.execute("UPDATE t SET v = v + 1000 WHERE cat = 0").unwrap();
+    db.execute("UPDATE t SET big = REPEAT('y', 6000) WHERE id = 5").unwrap();
+    db.execute("BEGIN; UPDATE t SET v = -1 WHERE cat = 1").unwrap();
+    // 確定していない変更を持ったまま落ちる
+    db.simulate_crash();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE v = -1"), int(0));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE cat = 0 AND v >= 1000"), int(100));
+    assert_eq!(one(&mut db, "SELECT SUM(v) FROM t WHERE cat = 0"), int((0..500).filter(|i| i % 5 == 0).map(|i| i + 1000).sum::<i64>()));
+    assert_eq!(one(&mut db, "SELECT LENGTH(big) FROM t WHERE id = 5"), int(6000));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(500));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE cat = 1"), int(100));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t ALL VERSIONS WHERE id = 0"), int(2));
+    assert!(matches!(db.execute("CHECK TABLE t").unwrap().pop().unwrap(), Output::Rows { .. }));
+}

@@ -264,3 +264,70 @@ fn repeatable_read_keeps_the_first_view() {
     t.a("COMMIT").unwrap();
     assert!(t.a("SET transaction_isolation = 'X'").is_err());
 }
+
+#[test]
+fn updates_without_index_changes() {
+    // 索引の値が変わらない UPDATE（索引を付け替えず、確定で中身を入れ替える）
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE p (id INT PRIMARY KEY, code VARCHAR(10) UNIQUE, cat INT, price INT, memo TEXT, INDEX (cat))").unwrap();
+    let vals: Vec<String> = (1..=300).map(|i| format!("({i}, 'c{i}', {}, {i}, 'm')", i % 10)).collect();
+    t.a(&format!("INSERT INTO p VALUES {}", vals.join(","))).unwrap();
+    // 自分には新しい値が、索引から引いても見える。ほかの接続には古い値。ほかが同じ行を変えようとすると待つ
+    t.a("BEGIN; UPDATE p SET price = price + 1000 WHERE cat = 3").unwrap();
+    assert_eq!(t.col(true, "SELECT price FROM p WHERE id = 13"), ["1013"]);
+    assert_eq!(t.col(true, "SELECT price FROM p WHERE code = 'c13'"), ["1013"]);
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM p WHERE cat = 3 AND price > 1000"), ["30"]);
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM p"), ["300"]);
+    assert_eq!(t.col(false, "SELECT price FROM p WHERE id = 13"), ["13"]);
+    assert_eq!(t.col(false, "SELECT SUM(price) FROM p WHERE cat = 3"), [(3..=300).step_by(10).sum::<i64>().to_string()]);
+    assert!(waits(t.b("UPDATE p SET price = 0 WHERE id = 13")));
+    // 同じ値の一意のキーは入れられない（自分が変えた行がまだ持っている）
+    assert!(t.a("INSERT INTO p VALUES (999, 'c13', 1, 1, '')").is_err());
+    // もう一度変える・SAVEPOINT・戻す
+    t.a("UPDATE p SET price = price + 1 WHERE id = 13; SAVEPOINT s; UPDATE p SET price = 0 WHERE id = 13; UPDATE p SET memo = 'x' WHERE id = 23").unwrap();
+    assert_eq!(t.col(true, "SELECT price FROM p WHERE id = 13"), ["0"]);
+    t.a("ROLLBACK TO SAVEPOINT s").unwrap();
+    assert_eq!(t.col(true, "SELECT price FROM p WHERE id IN (13, 23) ORDER BY id"), ["1014", "1023"]);
+    assert_eq!(t.col(true, "SELECT memo FROM p WHERE id = 23"), ["m"]);
+    // 変えてから消す
+    t.a("UPDATE p SET price = 5 WHERE id = 33; DELETE FROM p WHERE id = 33").unwrap();
+    t.a("COMMIT").unwrap();
+    // 確定後：索引から引ける・数が合う・履歴も
+    assert_eq!(t.col(false, "SELECT price FROM p WHERE id = 13"), ["1014"]);
+    assert_eq!(t.col(false, "SELECT id FROM p WHERE code = 'c23'"), ["23"]);
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM p WHERE cat = 3"), ["29"]);
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM p"), ["299"]);
+    assert_eq!(t.col(false, "SELECT price FROM p ALL VERSIONS WHERE id = 13 ORDER BY _since"), ["13", "1014"]);
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM p WHERE id = 33"), ["0"]);
+    // 確定後はほかの接続が変えられる（行の位置が変わらないので、ロックもそのまま効く）
+    t.b("UPDATE p SET price = 7 WHERE id = 13").unwrap();
+    t.a("BEGIN; SELECT * FROM p WHERE id = 13 FOR UPDATE").unwrap();
+    assert!(waits(t.b("UPDATE p SET price = 8 WHERE id = 13")));
+    t.a("UPDATE p SET price = 9 WHERE id = 13; COMMIT").unwrap();
+    assert_eq!(t.col(false, "SELECT price FROM p WHERE id = 13"), ["9"]);
+    assert_eq!(t.col(false, "SELECT price FROM p ALL VERSIONS WHERE id = 13 ORDER BY _since"), ["13", "1014", "7", "9"]);
+    // 索引の値が変わる UPDATE（今までの方式）と混ぜても正しい
+    t.a("BEGIN; UPDATE p SET cat = 77 WHERE id BETWEEN 40 AND 49; UPDATE p SET price = -1 WHERE cat = 77; COMMIT").unwrap();
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM p WHERE cat = 77"), ["10"]);
+    assert_eq!(t.col(false, "SELECT SUM(price) FROM p WHERE cat = 77"), ["-10"]);
+    // 取り消し
+    t.a("BEGIN; UPDATE p SET price = 123 WHERE cat = 5; ROLLBACK").unwrap();
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM p WHERE price = 123"), ["0"]);
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM p WHERE cat = 5"), ["29"]);
+}
+
+#[test]
+fn repeatable_read_sees_old_versions_after_swap() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE q (id INT PRIMARY KEY, cat INT, v INT, INDEX (cat)); INSERT INTO q VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)").unwrap();
+    t.b("BEGIN; SELECT * FROM q").unwrap();
+    t.a("UPDATE q SET v = v + 1 WHERE cat = 1").unwrap();
+    // B は最初に見た時点のまま（主キーでも、索引でも、全件でも）
+    assert_eq!(t.col(false, "SELECT v FROM q WHERE id = 1"), ["10"]);
+    assert_eq!(t.col(false, "SELECT SUM(v) FROM q WHERE cat = 1"), ["30"]);
+    assert_eq!(t.col(false, "SELECT SUM(v) FROM q"), ["60"]);
+    t.b("COMMIT").unwrap();
+    assert_eq!(t.col(false, "SELECT SUM(v) FROM q WHERE cat = 1"), ["32"]);
+}

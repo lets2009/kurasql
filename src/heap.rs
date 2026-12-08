@@ -307,6 +307,71 @@ pub fn free_chain(pager: &mut Pager, first: PageId) -> Result<()> {
     Ok(())
 }
 
+/// replace で書き換えられるか（書き換えはしない）。(できるか, 長くなるか)
+pub fn can_replace(pager: &mut Pager, rid: RowId, new_len: usize) -> Result<(bool, bool)> {
+    if new_len > INLINE_MAX {
+        return Ok((false, false));
+    }
+    let b = pager.page(rid.page)?;
+    let n = get_u16(b, 4) as usize;
+    let i = rid.slot as usize;
+    if i >= n {
+        return Ok((false, false));
+    }
+    let (off, len, big) = slot_raw(b, i);
+    if off == 0 || big {
+        return Ok((false, false));
+    }
+    if new_len <= len {
+        return Ok((true, false));
+    }
+    let free_end = get_u16(b, 6) as usize;
+    Ok((free_end - (HDR + n * SLOT) >= new_len, true))
+}
+
+/// 行の中身を、同じ位置のまま書き換える（長さが変わってもよい）。
+/// 長くなるときは、ページの空きにそのまま置けるときだけ（詰め直すと WAL の差分が大きくなるので、しない）。
+/// 置けない・大きな行（あふれページを使う）なら何もせず false
+pub fn replace(pager: &mut Pager, rid: RowId, data: &[u8]) -> Result<bool> {
+    if data.len() > INLINE_MAX {
+        return Ok(false);
+    }
+    {
+        let b = pager.page(rid.page)?;
+        let n = get_u16(b, 4) as usize;
+        let i = rid.slot as usize;
+        if i >= n {
+            return Ok(false);
+        }
+        let (off, len, big) = slot_raw(b, i);
+        if off == 0 || big {
+            return Ok(false);
+        }
+        if data.len() > len {
+            let slots_end = HDR + n * SLOT;
+            let free_end = get_u16(b, 6) as usize;
+            if free_end - slots_end < data.len() {
+                return Ok(false);
+            }
+        }
+    }
+    let b = pager.page_mut(rid.page)?;
+    let i = rid.slot as usize;
+    let n = get_u16(b, 4) as usize;
+    let (off, len, _) = slot_raw(b, i);
+    if data.len() <= len {
+        b[off..off + data.len()].copy_from_slice(data);
+        set_slot(b, i, off, data.len());
+        return Ok(true);
+    }
+    let _ = n;
+    let at = get_u16(b, 6) as usize - data.len();
+    b[at..at + data.len()].copy_from_slice(data);
+    put_u16(b, 6, at as u16);
+    set_slot(b, i, at, data.len());
+    Ok(true)
+}
+
 /// 1 行を読む（消えていれば None）
 pub fn get(pager: &mut Pager, rid: RowId) -> Result<Option<Vec<u8>>> {
     let b = pager.page(rid.page)?;
