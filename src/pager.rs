@@ -72,14 +72,16 @@ const WAL3_MAGIC: &[u8; 8] = b"HAKOWAL3";
 const WAL3_HEAD: usize = 8 + 8 + 4 + 4;
 /// ダブルライトの写し：目印 8 + ページ数 4 +（ページ番号 4 + ページ）… + チェックサム 8
 const DBLWR_MAGIC: &[u8; 8] = b"HAKODBLW";
-/// WAL がこれを超えたらチェックポイント
-const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+/// WAL がこれを超えたらチェックポイント（256MB。2 本を交互に使うので、合わせて 512MB まで。
+/// 小さいと、索引がメモリより大きい表への読み込みで同じページを何度も本体に書くことになる）
+pub const CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
 /// 書き手の手元に置くページの上限（64MB）。超えたら変更していないページを捨てる（バッファプールから読み直せる）
 const CACHE_MAX: usize = 16384;
-/// 本体にまだ書いていないページがこれを超えたら書く（256MB。バッファプールと中身を共有するので、メモリは二重にならない）。
+/// 本体にまだ書いていないページがこれを超えたら書く（512MB。バッファプールと中身を共有するので、メモリは二重にならない）。
 /// 大きい索引にばらばらにキーを入れるとき、同じ葉を何度も書き出さないように大きめにする
-const UNFLUSHED_MAX: usize = 65536;
+/// （1 千万行・ばらばらな索引 2 本の読み込みで、256MB 980 秒 → 512MB 461 秒 → 1GB 365 秒）
+pub const UNFLUSHED_MAX: usize = 131072;
 
 /// まとめて確定（グループコミット。サーバーで使う）：確定では WAL に書くだけにして、
 /// 返事を返す前に wait で同期を待つ。待っている接続のうち 1 つが、それまでに書かれた分をまとめて 1 回同期する
@@ -645,12 +647,19 @@ impl Pager {
         (s.written > s.synced).then(|| (g.clone(), s.written))
     }
 
-    #[doc(hidden)]
     pub fn set_unflushed_max(&mut self, n: usize) {
         self.unflushed_max = n;
     }
 
+    pub fn unflushed_max(&self) -> usize {
+        self.unflushed_max
+    }
+
     #[doc(hidden)]
+    pub fn checkpoint_bytes(&self) -> u64 {
+        self.ckpt_bytes
+    }
+
     pub fn set_checkpoint_bytes(&mut self, n: u64) {
         self.ckpt_bytes = n;
     }
@@ -1459,6 +1468,14 @@ fn diff_ranges(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
 
 /// ページを本体に書く（番号の順に。先にダブルライトの写しに書いて同期する：本体のページが書きかけで壊れても、ここから戻せる）
 fn write_pages(file: &File, dblwr: &Path, pages: &[(PageId, Arc<PageBuf>)]) -> std::io::Result<()> {
+    // ダブルライトの写しは 64MB ずつ作る（全部をまとめて写すと、書き出す量と同じだけメモリを使う）
+    for chunk in pages.chunks(16384) {
+        write_chunk(file, dblwr, chunk)?;
+    }
+    Ok(())
+}
+
+fn write_chunk(file: &File, dblwr: &Path, pages: &[(PageId, Arc<PageBuf>)]) -> std::io::Result<()> {
     if pages.is_empty() {
         return Ok(());
     }

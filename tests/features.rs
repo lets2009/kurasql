@@ -795,6 +795,20 @@ fn tiny_buffer_pool_stays_correct() {
         o => panic!("{o:?}"),
     }
     db.execute("SET GLOBAL innodb_buffer_pool_size = DEFAULT").unwrap();
+    // WAL の大きさ（2 本の合計。既定 512MB）
+    assert_eq!(one(&mut db, "SELECT @@innodb_redo_log_capacity"), int(512 * 1024 * 1024));
+    db.execute("SET GLOBAL innodb_redo_log_capacity = 33554432").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@innodb_redo_log_capacity"), int(32 * 1024 * 1024));
+    assert_eq!(db.checkpoint_bytes(), 16 * 1024 * 1024);
+    assert!(db.execute("SET GLOBAL innodb_redo_log_capacity = 1000").is_err());
+    db.execute("SET GLOBAL innodb_redo_log_capacity = DEFAULT").unwrap();
+    assert_eq!(db.checkpoint_bytes(), 256 * 1024 * 1024);
+    // まだ書いていないページをためる上限
+    assert_eq!(one(&mut db, "SELECT @@hakodb_dirty_limit"), int(db.unflushed_max() as i64 * 4096));
+    db.execute("SET GLOBAL hakodb_dirty_limit = 1073741824").unwrap();
+    assert_eq!(db.unflushed_max(), 262144);
+    db.execute("SET GLOBAL hakodb_dirty_limit = DEFAULT").unwrap();
+    assert_eq!(db.unflushed_max(), 131072);
     assert_eq!(one(&mut db, "SELECT @@innodb_buffer_pool_size"), int(128 * 1024 * 1024));
     // 開き直しても同じ
     drop(db);

@@ -13,6 +13,10 @@ fn main() {
     if let Some(m) = std::env::var("DIRTY_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         db.set_unflushed_max(m * 256);
     }
+    // CKPT_MB：WAL を切り替える大きさ
+    if let Some(m) = std::env::var("CKPT_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        db.set_checkpoint_bytes(m << 20);
+    }
     db.execute("CREATE TABLE ev (id BIGINT PRIMARY KEY AUTO_INCREMENT, user_id INT NOT NULL, kind VARCHAR(20) NOT NULL, amount DECIMAL(10,2) NOT NULL, body TEXT, created DATETIME NOT NULL, INDEX ix_user (user_id), INDEX ix_created (created))").unwrap();
     let mut r: u64 = 0x9e3779b97f4a7c15;
     let mut rnd = |m: u64| {

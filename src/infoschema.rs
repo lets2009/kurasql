@@ -129,7 +129,7 @@ pub(crate) fn sys_var(key: &str) -> Option<Value> {
 /// 接続ごとに変わるシステム変数の名前（SHOW VARIABLES 用）
 const DYN_KEYS: &[&str] = &[
     "autocommit", "foreign_key_checks", "hakodb_exact_compare", "last_insert_id", "identity", "database", "pseudo_thread_id",
-    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
+    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "innodb_redo_log_capacity", "hakodb_dirty_limit", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
 ];
 
 /// 文ごとに控える、接続ごとのシステム変数の元
@@ -145,6 +145,8 @@ pub(crate) struct DynVars {
     conn_id: u32,
     sync_mode: u8,
     pool_bytes: usize,
+    redo_bytes: u64,
+    dirty_bytes: usize,
     login: String,
     in_txn: bool,
     isolation: &'static str,
@@ -166,6 +168,8 @@ impl DynVars {
             "pseudo_thread_id" => Value::Int(self.conn_id as i64),
             "innodb_flush_log_at_trx_commit" => Value::Int(self.sync_mode as i64),
             "innodb_buffer_pool_size" => Value::Int(self.pool_bytes as i64),
+            "innodb_redo_log_capacity" => Value::Int(self.redo_bytes as i64),
+            "hakodb_dirty_limit" => Value::Int(self.dirty_bytes as i64),
             "current_user" => t(&self.login),
             "in_transaction" => Value::Int(self.in_txn as i64),
             "transaction_isolation" | "tx_isolation" => t(self.isolation),
@@ -207,6 +211,8 @@ impl Database {
             conn_id: self.session.conn_id,
             sync_mode: self.pager.sync_mode(),
             pool_bytes: self.pager.pool().bytes(),
+            redo_bytes: self.pager.checkpoint_bytes() * 2,
+            dirty_bytes: self.pager.unflushed_max() * crate::pager::PAGE_SIZE,
             login: self.session.login.clone(),
             in_txn: self.session.txn.in_txn,
             isolation: crate::txn::isolation_name(self.session.isolation),
@@ -327,6 +333,36 @@ impl Database {
                                 return exec_err("権限がありません：innodb_buffer_pool_size を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
                             }
                             self.pager.pool().set_bytes(bytes as usize);
+                        }
+                        "hakodb_dirty_limit" => {
+                            // 本体にまだ書いていないページを、ここまでためてから書く（バイト）
+                            let bytes = if is_default {
+                                (crate::pager::UNFLUSHED_MAX * crate::pager::PAGE_SIZE) as i64
+                            } else {
+                                match v.clone().coerce(DataType::Int) {
+                                    Some(Value::Int(i)) if i >= 8 * 1024 * 1024 => i,
+                                    _ => return exec_err("hakodb_dirty_limit にはバイト数（8MB 以上）を指定してください"),
+                                }
+                            };
+                            if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
+                                return exec_err("権限がありません：hakodb_dirty_limit を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                            }
+                            self.pager.set_unflushed_max(bytes as usize / crate::pager::PAGE_SIZE);
+                        }
+                        "innodb_redo_log_capacity" => {
+                            // WAL 2 本の合計（1 本はその半分で切り替える）
+                            let bytes = if is_default {
+                                crate::pager::CHECKPOINT_BYTES as i64 * 2
+                            } else {
+                                match v.clone().coerce(DataType::Int) {
+                                    Some(Value::Int(i)) if i >= 8 * 1024 * 1024 => i,
+                                    _ => return exec_err("innodb_redo_log_capacity にはバイト数（8MB 以上）を指定してください"),
+                                }
+                            };
+                            if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
+                                return exec_err("権限がありません：innodb_redo_log_capacity を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                            }
+                            self.pager.set_checkpoint_bytes(bytes as u64 / 2);
                         }
                         "innodb_flush_log_at_trx_commit" => {
                             let mode = if is_default {

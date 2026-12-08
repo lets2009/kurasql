@@ -687,16 +687,24 @@ impl Database {
         self.pager.durable_ticket()
     }
 
-    /// テスト用：WAL を切り替えてチェックポイントする大きさ
-    #[doc(hidden)]
+    /// WAL を切り替えてチェックポイントする大きさ（既定 256MB。WAL は 2 本を交互に使うので、
+    /// MySQL の innodb_redo_log_capacity に当たるのはこの 2 倍）
     pub fn set_checkpoint_bytes(&mut self, n: u64) {
         self.pager.set_checkpoint_bytes(n);
     }
 
-    /// テスト用：本体にまだ書いていないページを、何ページたまったら書くか
-    #[doc(hidden)]
+    pub fn checkpoint_bytes(&self) -> u64 {
+        self.pager.checkpoint_bytes()
+    }
+
+    /// 本体にまだ書いていないページを、何ページたまったら書くか（既定 131072 = 512MB）。
+    /// 大きいほど、索引がメモリより大きい表への読み込みが速い（同じページを何度も書かない）が、メモリを使う
     pub fn set_unflushed_max(&mut self, n: usize) {
         self.pager.set_unflushed_max(n);
+    }
+
+    pub fn unflushed_max(&self) -> usize {
+        self.pager.unflushed_max()
     }
 
     /// テスト用：本体にまだ書いていないページを書く（同期・WAL を空にすることはしない）

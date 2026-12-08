@@ -18,11 +18,27 @@ const HELP: &str = "使い方:
     --require-tls      暗号化していない接続を断る
     --quiet            接続・切断を表示しない
     --buffer-pool 大きさ   ページを置くメモリ（既定 128M。例 512M・2G。MySQL の innodb_buffer_pool_size）
+    --redo-log-capacity 大きさ
+                       WAL の大きさ（2 本の合計。既定 512M。大きいほど大きな表への読み込みが速く、
+                       落ちたあとの立ち上がりは遅くなる。MySQL の innodb_redo_log_capacity）
+    --dirty-limit 大きさ  本体にまだ書いていないページをためておく上限（既定 512M）。
+                       大きいほど、メモリより大きい表への大量の読み込みが速い
     --flush-log-at-trx-commit 0|1|2
                        確定の同期（既定 1 = 毎回。2 = 1 秒ごとにまとめる。MySQL と同じ）
     --slow-log ファイル  遅い問い合わせを書き出す（MySQL の slow query log と同じ形）
     --long-query-time 秒 遅いとみなす時間（既定 10。0 なら全部）
   データファイルを省略すると hakodb.hdb（無ければ作ります）";
+
+/// 「512M」「2G」のような大きさ（バイト）
+fn parse_size(v: &str) -> Option<usize> {
+    let (num, mul) = match v.chars().last().map(|c| c.to_ascii_uppercase()) {
+        Some('K') => (&v[..v.len() - 1], 1usize << 10),
+        Some('M') => (&v[..v.len() - 1], 1 << 20),
+        Some('G') => (&v[..v.len() - 1], 1 << 30),
+        _ => (v, 1),
+    };
+    num.parse::<usize>().ok()?.checked_mul(mul)
+}
 
 fn serve(args: Vec<String>) {
     // 止める合図（SIGTERM・SIGINT）は専用のスレッドで受ける。これより後に作るスレッドにも効くよう、最初に止めておく
@@ -42,6 +58,8 @@ fn serve(args: Vec<String>) {
     let mut no_tls = false;
     let mut flush_mode = 1u8;
     let mut pool_bytes: Option<usize> = None;
+    let mut redo_bytes: Option<usize> = None;
+    let mut dirty_bytes: Option<usize> = None;
     let mut it = args.into_iter();
     let need = |v: Option<String>, opt: &str| -> String {
         v.unwrap_or_else(|| {
@@ -85,22 +103,27 @@ fn serve(args: Vec<String>) {
                     }
                 }
             }
-            "--buffer-pool" | "--innodb-buffer-pool-size" => {
-                let v = need(it.next(), "--buffer-pool");
-                let (num, mul) = match v.chars().last().map(|c| c.to_ascii_uppercase()) {
-                    Some('K') => (&v[..v.len() - 1], 1usize << 10),
-                    Some('M') => (&v[..v.len() - 1], 1 << 20),
-                    Some('G') => (&v[..v.len() - 1], 1 << 30),
-                    _ => (v.as_str(), 1),
-                };
-                match num.parse::<usize>() {
-                    Ok(n) if n * mul >= 1 << 20 => pool_bytes = Some(n * mul),
-                    _ => {
-                        eprintln!("--buffer-pool は 1M 以上の大きさで書いてください（例：512M、2G）");
-                        std::process::exit(2);
-                    }
+            "--buffer-pool" | "--innodb-buffer-pool-size" => match parse_size(&need(it.next(), "--buffer-pool")) {
+                Some(n) if n >= 1 << 20 => pool_bytes = Some(n),
+                _ => {
+                    eprintln!("--buffer-pool は 1M 以上の大きさで書いてください（例：512M、2G）");
+                    std::process::exit(2);
                 }
-            }
+            },
+            "--dirty-limit" => match parse_size(&need(it.next(), "--dirty-limit")) {
+                Some(n) if n >= 8 << 20 => dirty_bytes = Some(n),
+                _ => {
+                    eprintln!("--dirty-limit は 8M 以上の大きさで書いてください（例：1G）");
+                    std::process::exit(2);
+                }
+            },
+            "--redo-log-capacity" | "--innodb-redo-log-capacity" => match parse_size(&need(it.next(), "--redo-log-capacity")) {
+                Some(n) if n >= 8 << 20 => redo_bytes = Some(n),
+                _ => {
+                    eprintln!("--redo-log-capacity は 8M 以上の大きさで書いてください（例：512M、2G）");
+                    std::process::exit(2);
+                }
+            },
             "--slow-log" => cfg.slow_log = Some(need(it.next(), "--slow-log").into()),
             "--long-query-time" => {
                 let s: f64 = need(it.next(), "--long-query-time").parse().unwrap_or(-1.0);
@@ -125,6 +148,12 @@ fn serve(args: Vec<String>) {
     }
     if let Some(b) = pool_bytes {
         db.set_buffer_pool_size(b);
+    }
+    if let Some(b) = redo_bytes {
+        db.set_checkpoint_bytes(b as u64 / 2);
+    }
+    if let Some(b) = dirty_bytes {
+        db.set_unflushed_max(b / hakodb::pager::PAGE_SIZE);
     }
     if let Err(e) = db.set_flush_log_at_trx_commit(flush_mode) {
         eprintln!("{e}");
