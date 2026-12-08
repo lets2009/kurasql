@@ -1002,15 +1002,22 @@ impl Database {
                     if from.eq_ignore_ascii_case(PRIMARY) || to.eq_ignore_ascii_case(PRIMARY) {
                         return exec_err("PRIMARY という名前のインデックスは名前を変えられません");
                     }
-                    if !from.eq_ignore_ascii_case(&to) && t.indexes.iter().any(|ix| ix.name.eq_ignore_ascii_case(&to)) {
+                    if !from.eq_ignore_ascii_case(&to)
+                        && (t.indexes.iter().any(|ix| ix.name.eq_ignore_ascii_case(&to)) || t.fulltext.iter().any(|f| f.name.eq_ignore_ascii_case(&to)))
+                    {
                         return exec_err(format!("インデックス {to} は既にあります"));
                     }
-                    let ix = t
-                        .indexes
-                        .iter_mut()
-                        .find(|ix| ix.name.eq_ignore_ascii_case(&from))
-                        .ok_or_else(|| DbError::Exec(format!("インデックス {from} がありません")))?;
-                    ix.name = to;
+                    // FULLTEXT のインデックスも名前を変えられる
+                    if let Some(f) = t.fulltext.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&from)) {
+                        f.name = to;
+                    } else {
+                        let ix = t
+                            .indexes
+                            .iter_mut()
+                            .find(|ix| ix.name.eq_ignore_ascii_case(&from))
+                            .ok_or_else(|| DbError::Exec(format!("インデックス {from} がありません")))?;
+                        ix.name = to;
+                    }
                 }
                 AlterAction::DropPrimaryKey => {
                     if t.primary().is_none() {

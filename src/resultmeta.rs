@@ -23,6 +23,8 @@ pub struct ColumnOrigin {
     pub multiple_key: bool,
     /// どれかのインデックスに入っている
     pub part_key: bool,
+    /// SUM(...) の結果：値が整数なら DECIMAL として返す（MySQL は整数の SUM を DECIMAL で返す。中では整数のまま計算する）
+    pub sum: bool,
 }
 
 thread_local! {
@@ -52,6 +54,17 @@ fn origin(t: &TableMeta, i: usize) -> ColumnOrigin {
         unique_key: ix().any(|x| x.unique && x.columns == [i]),
         multiple_key: ix().any(|x| !x.unique && x.columns.first() == Some(&i)),
         part_key: c.primary_key || ix().any(|x| x.columns.contains(&i)),
+        sum: false,
+    }
+}
+
+/// SUM(...)（副問い合わせ・IFNULL・COALESCE で包んだものも）か
+fn is_sum(e: &Expr) -> bool {
+    match e {
+        Expr::Function { name, .. } if name == "SUM" => true,
+        Expr::Function { name, args, .. } if matches!(name.as_str(), "IFNULL" | "COALESCE") => args.first().is_some_and(is_sum),
+        Expr::Subquery(q) => q.compound.is_empty() && matches!(q.items.as_slice(), [SelectItem::Expr { expr, .. }] if is_sum(expr)),
+        _ => false,
     }
 }
 
@@ -129,6 +142,19 @@ impl Database {
                         _ => None,
                     });
                 }
+                SelectItem::Expr { expr, .. } if is_sum(expr) => out.push(Some(ColumnOrigin {
+                    table: String::new(),
+                    column: String::new(),
+                    ty: DataType::Decimal,
+                    info: TypeInfo::default(),
+                    not_null: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    unique_key: false,
+                    multiple_key: false,
+                    part_key: false,
+                    sum: true,
+                })),
                 SelectItem::Expr { .. } => out.push(None),
             }
         }

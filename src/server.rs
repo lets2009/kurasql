@@ -409,6 +409,10 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1452, "23000")
             } else if (has("主キー") || has("一意インデックス")) && has("既にあります") {
                 (1062, "23000")
+            } else if has("値の数") && has("列の数") {
+                (1136, "21S01")
+            } else if has("列 ") && has("にありません") {
+                (1054, "42S22")
             } else if has("Operand should contain") {
                 (1241, "21000")
             } else if has("Recursive query aborted") {
@@ -1224,14 +1228,22 @@ impl Conn {
                 }
                 let infos: Vec<ColInfo> = (0..columns.len())
                     .map(|i| match &origins[i] {
+                        // SUM：整数なら DECIMAL（MySQL と同じ）、ほかは値から
+                        Some(o) if o.sum => {
+                            let mut ci = col_info(&rows, i);
+                            if ci.ty == T_LONGLONG {
+                                ci = ColInfo { ty: T_DECIMAL, charset: CHARSET_BINARY, len: 33, flags: ci.flags, decimals: 0 };
+                            }
+                            ci
+                        }
                         Some(o) => col_info_from(o),
                         None => col_info(&rows, i),
                     })
                     .collect();
                 for ((name, ci), o) in columns.iter().zip(&infos).zip(&origins) {
                     match o {
-                        Some(o) => self.column_def_full(&o.table, name, &o.column, ci)?,
-                        None => self.column_def("", name, ci)?,
+                        Some(o) if !o.sum => self.column_def_full(&o.table, name, &o.column, ci)?,
+                        _ => self.column_def("", name, ci)?,
                     }
                 }
                 self.send_eof(false)?;

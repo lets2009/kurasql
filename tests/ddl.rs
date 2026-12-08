@@ -410,3 +410,20 @@ fn fulltext_index() {
     assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM a WHERE MATCH(title, body) AGAINST ('検索')"), vec![vec![Value::Int(1)]]);
     assert!(err(&mut db, "CREATE FULLTEXT INDEX bad ON a (id)").contains("文字の列"));
 }
+
+#[test]
+fn rename_fulltext_index_and_sum_type_hint() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE logs (id INT PRIMARY KEY, msg TEXT, n INT, FULLTEXT KEY logs_msg_fulltext (msg))").unwrap();
+    db.execute("INSERT INTO logs VALUES (1, 'rust database', 3), (2, 'php', 5)").unwrap();
+    // FULLTEXT のインデックスも名前を変えられる（Laravel の renameIndex）
+    db.execute("ALTER TABLE logs RENAME INDEX logs_msg_fulltext TO logs_msg_ft").unwrap();
+    let create = rows(&mut db, "SHOW CREATE TABLE logs").remove(0).remove(1).to_string();
+    assert!(create.contains("FULLTEXT KEY `logs_msg_ft` (`msg`)"), "{create}");
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM logs WHERE MATCH(msg) AGAINST('rust')"), "1");
+    // SUM の結果は、通信では DECIMAL として返す印が付く（副問い合わせ・IFNULL で包んでも）
+    db.execute("SELECT SUM(n), (SELECT SUM(n) FROM logs), IFNULL(SUM(n), 0), COUNT(*) FROM logs").unwrap();
+    let o = hakodb::resultmeta::take_result_origins();
+    assert_eq!(o.iter().map(|x| x.as_ref().is_some_and(|c| c.sum)).collect::<Vec<_>>(), vec![true, true, true, false]);
+}
