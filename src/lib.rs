@@ -32,6 +32,7 @@ mod viewdml;
 mod http;
 mod notify;
 mod fxhash;
+mod pool;
 mod process;
 pub mod txn;
 mod jsontable;
@@ -126,8 +127,37 @@ pub struct ReaderHandle {
     file: std::sync::Arc<std::fs::File>,
     db_name: String,
     sync_mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    pages: pager::SharedPages,
+    pool: std::sync::Arc<pool::Pool>,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     unflushed: pager::SharedPages,
+    /// 読み手が共有する表の定義
+    catalog: SharedCatalog,
+}
+
+/// 読み手が共有する表の定義：(確定の番号, 定義)
+type SharedCatalog = std::sync::Arc<std::sync::Mutex<Option<(u64, std::sync::Arc<catalog::Catalog>)>>>;
+
+/// 表の定義。読み手どうしは同じものを共有し、書き換えるときだけ写す（Arc::make_mut）
+#[derive(Clone, Default)]
+pub(crate) struct CatRef(std::sync::Arc<catalog::Catalog>);
+
+impl std::ops::Deref for CatRef {
+    type Target = catalog::Catalog;
+    fn deref(&self) -> &catalog::Catalog {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CatRef {
+    fn deref_mut(&mut self) -> &mut catalog::Catalog {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<catalog::Catalog> for CatRef {
+    fn from(c: catalog::Catalog) -> CatRef {
+        CatRef(std::sync::Arc::new(c))
+    }
 }
 
 /// 管理画面用の列の情報（名前, 型, NULL 可, 主キーか, 生成列か, AUTO_INCREMENT か）
@@ -135,7 +165,7 @@ pub type ColumnLayout = (String, String, bool, bool, bool, bool);
 
 pub struct Database {
     pager: pager::Pager,
-    catalog: catalog::Catalog,
+    catalog: CatRef,
     /// 書き込み中のトランザクションの台帳（全部の接続で共有）
     txns: txn::TxnTable,
     /// SELECT ... FOR UPDATE などで押さえた行（表の名前（小文字）, 行の位置）→ トランザクションの番号
@@ -170,7 +200,7 @@ impl Database {
         let path = path.as_ref();
         let db_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "hakodb".into());
         let mut pager = pager::Pager::open(path)?;
-        let catalog = catalog::Catalog::load(&mut pager)?;
+        let catalog = catalog::Catalog::load(&mut pager)?.into();
         let mut db = Database {
             pager,
             catalog,
@@ -202,8 +232,18 @@ impl Database {
     /// ほかの接続の読み取り用の窓口を開く。確定済みの内容だけが見える。
     /// 使う間は、書き込み側の io_lock の読み取りの鍵を持っておくこと（確定の反映と重ならないように）
     pub fn open_reader(r: &ReaderHandle) -> Result<Database> {
-        let mut pager = pager::Pager::open_reader(r.file.clone(), r.sync_mode.clone(), r.pages.clone(), r.unflushed.clone())?;
-        let catalog = catalog::Catalog::load(&mut pager)?;
+        let mut pager = pager::Pager::open_reader(r.file.clone(), r.sync_mode.clone(), r.pool.clone(), r.generation.clone(), r.unflushed.clone())?;
+        // 表の定義は、確定の番号が同じあいだ共有する（文ごとに読み直さない）
+        let cur = r.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let cached = r.catalog.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, _)| *g == cur).map(|(_, c)| c.clone());
+        let catalog = match cached {
+            Some(c) => CatRef(c),
+            None => {
+                let c = std::sync::Arc::new(catalog::Catalog::load(&mut pager)?);
+                *r.catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur, c.clone()));
+                CatRef(c)
+            }
+        };
         Ok(Database {
             pager,
             catalog,
@@ -226,7 +266,15 @@ impl Database {
     /// 読み取り用の窓口を開くための情報。確定の反映と読み取りが重ならないように、鍵も設定する
     pub fn reader_handle(&mut self, io_lock: std::sync::Arc<std::sync::RwLock<()>>) -> ReaderHandle {
         self.pager.set_io_lock(io_lock);
-        ReaderHandle { file: self.pager.shared_file(), db_name: self.db_name.clone(), sync_mode: self.pager.sync_mode_handle(), pages: self.pager.shared_pages(), unflushed: self.pager.unflushed_pages() }
+        ReaderHandle {
+            file: self.pager.shared_file(),
+            db_name: self.db_name.clone(),
+            sync_mode: self.pager.sync_mode_handle(),
+            pool: self.pager.pool(),
+            generation: self.pager.generation(),
+            unflushed: self.pager.unflushed_pages(),
+            catalog: Default::default(),
+        }
     }
 
     /// 起動時に決めた管理者の名前（サーバ用）
@@ -268,7 +316,7 @@ impl Database {
     }
 
     fn reload_catalog(&mut self) -> Result<()> {
-        self.catalog = catalog::Catalog::load(&mut self.pager)?;
+        self.catalog = catalog::Catalog::load(&mut self.pager)?.into();
         Ok(())
     }
 
@@ -537,6 +585,11 @@ impl Database {
     /// 本体をディスクまで届けて WAL を空にする（閉じるときにも自動でする）
     pub fn checkpoint(&mut self) -> Result<()> {
         self.pager.checkpoint()
+    }
+
+    /// バッファプールの大きさ（バイト。MySQL の innodb_buffer_pool_size と同じ。既定 128MB）
+    pub fn set_buffer_pool_size(&mut self, bytes: usize) {
+        self.pager.pool().set_bytes(bytes);
     }
 
     /// 確定の同期の仕方（MySQL の innodb_flush_log_at_trx_commit と同じ。1 = 毎回、0・2 = 1 秒ごと）

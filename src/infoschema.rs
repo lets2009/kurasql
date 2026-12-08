@@ -125,7 +125,7 @@ pub(crate) fn sys_var(key: &str) -> Option<Value> {
 /// 接続ごとに変わるシステム変数の名前（SHOW VARIABLES 用）
 const DYN_KEYS: &[&str] = &[
     "autocommit", "foreign_key_checks", "hakodb_exact_compare", "last_insert_id", "identity", "database", "pseudo_thread_id",
-    "innodb_flush_log_at_trx_commit", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
+    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
 ];
 
 /// 文ごとに控える、接続ごとのシステム変数の元
@@ -140,6 +140,7 @@ pub(crate) struct DynVars {
     database: String,
     conn_id: u32,
     sync_mode: u8,
+    pool_bytes: usize,
     login: String,
     in_txn: bool,
     isolation: &'static str,
@@ -158,6 +159,7 @@ impl DynVars {
             "database" => t(&self.database),
             "pseudo_thread_id" => Value::Int(self.conn_id as i64),
             "innodb_flush_log_at_trx_commit" => Value::Int(self.sync_mode as i64),
+            "innodb_buffer_pool_size" => Value::Int(self.pool_bytes as i64),
             "current_user" => t(&self.login),
             "in_transaction" => Value::Int(self.in_txn as i64),
             "transaction_isolation" | "tx_isolation" => t(self.isolation),
@@ -197,9 +199,41 @@ impl Database {
             database: self.db_name.clone(),
             conn_id: self.session.conn_id,
             sync_mode: self.pager.sync_mode(),
+            pool_bytes: self.pager.pool().bytes(),
             login: self.session.login.clone(),
             in_txn: self.session.txn.in_txn,
             isolation: crate::txn::isolation_name(self.session.isolation),
+        }
+    }
+
+    /// 状態（SHOW STATUS・performance_schema.global_status）
+    pub(crate) fn status_rows(&self) -> Vec<(String, String)> {
+        let (pages, cap, req, miss) = self.pager.pool().stats();
+        let mut v: Vec<(String, String)> = [
+            ("Connections", "1"),
+            ("Questions", "0"),
+            ("Threads_connected", "1"),
+            ("Threads_running", "1"),
+            ("Uptime", "1"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        v.push(("Innodb_buffer_pool_pages_data".into(), pages.to_string()));
+        v.push(("Innodb_buffer_pool_pages_total".into(), cap.to_string()));
+        v.push(("Innodb_buffer_pool_pages_free".into(), cap.saturating_sub(pages).to_string()));
+        v.push(("Innodb_buffer_pool_bytes_data".into(), (pages * crate::pager::PAGE_SIZE).to_string()));
+        v.push(("Innodb_buffer_pool_read_requests".into(), req.to_string()));
+        v.push(("Innodb_buffer_pool_reads".into(), miss.to_string()));
+        v.push(("Innodb_page_size".into(), crate::pager::PAGE_SIZE.to_string()));
+        v.sort();
+        v
+    }
+
+    pub(crate) fn show_status(&self) -> Output {
+        Output::Rows {
+            columns: vec!["Variable_name".into(), "Value".into()],
+            rows: self.status_rows().into_iter().map(|(k, v)| vec![t(&k), t(&v)]).collect(),
         }
     }
 
@@ -269,6 +303,20 @@ impl Database {
                             for k in ["character_set_client", "character_set_connection", "character_set_results"] {
                                 self.session.sys_vars.insert(k.into(), t("utf8mb4"));
                             }
+                        }
+                        "innodb_buffer_pool_size" => {
+                            let bytes = if is_default {
+                                crate::pool::DEFAULT_BYTES as i64
+                            } else {
+                                match v.clone().coerce(DataType::Int) {
+                                    Some(Value::Int(i)) if i >= 1024 * 1024 => i,
+                                    _ => return exec_err("innodb_buffer_pool_size にはバイト数（1MB 以上）を指定してください"),
+                                }
+                            };
+                            if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
+                                return exec_err("権限がありません：innodb_buffer_pool_size を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                            }
+                            self.pager.pool().set_bytes(bytes as usize);
                         }
                         "innodb_flush_log_at_trx_commit" => {
                             let mode = if is_default {
@@ -643,14 +691,8 @@ impl Database {
             }
             // performance_schema（状態と変数だけ）
             "ps_session_status" | "ps_global_status" => {
-                for (k, v) in [
-                    ("Threads_connected", "1"),
-                    ("Threads_running", "1"),
-                    ("Uptime", "1"),
-                    ("Questions", "0"),
-                    ("Connections", "1"),
-                ] {
-                    rows.push(vec![t(k), t(v)]);
+                for (k, v) in self.status_rows() {
+                    rows.push(vec![t(&k), t(&v)]);
                 }
                 cols(&["VARIABLE_NAME", "VARIABLE_VALUE"])
             }

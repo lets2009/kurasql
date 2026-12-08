@@ -1015,6 +1015,7 @@ impl Database {
             Statement::Use(db) => self.use_database(&db),
             Statement::ShowDatabases => Ok(self.show_databases()),
             Statement::ShowProcesslist(full) => Ok(self.show_processlist(full)),
+            Statement::ShowStatus => Ok(self.show_status()),
             Statement::Kill { connection, id } => self.kill(connection, id),
             Statement::LoadData(ld) => self.load_data(*ld),
             Statement::Maintain { op, tables } => self.maintain(&op, tables),

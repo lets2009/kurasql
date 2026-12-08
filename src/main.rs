@@ -17,6 +17,7 @@ const HELP: &str = "使い方:
     --no-tls           暗号化を使わない
     --require-tls      暗号化していない接続を断る
     --quiet            接続・切断を表示しない
+    --buffer-pool 大きさ   ページを置くメモリ（既定 128M。例 512M・2G。MySQL の innodb_buffer_pool_size）
     --flush-log-at-trx-commit 0|1|2
                        確定の同期（既定 1 = 毎回。2 = 1 秒ごとにまとめる。MySQL と同じ）
     --slow-log ファイル  遅い問い合わせを書き出す（MySQL の slow query log と同じ形）
@@ -38,6 +39,7 @@ fn serve(args: Vec<String>) {
     let mut tls_key: Option<String> = None;
     let mut no_tls = false;
     let mut flush_mode = 1u8;
+    let mut pool_bytes: Option<usize> = None;
     let mut it = args.into_iter();
     let need = |v: Option<String>, opt: &str| -> String {
         v.unwrap_or_else(|| {
@@ -81,6 +83,22 @@ fn serve(args: Vec<String>) {
                     }
                 }
             }
+            "--buffer-pool" | "--innodb-buffer-pool-size" => {
+                let v = need(it.next(), "--buffer-pool");
+                let (num, mul) = match v.chars().last().map(|c| c.to_ascii_uppercase()) {
+                    Some('K') => (&v[..v.len() - 1], 1usize << 10),
+                    Some('M') => (&v[..v.len() - 1], 1 << 20),
+                    Some('G') => (&v[..v.len() - 1], 1 << 30),
+                    _ => (v.as_str(), 1),
+                };
+                match num.parse::<usize>() {
+                    Ok(n) if n * mul >= 1 << 20 => pool_bytes = Some(n * mul),
+                    _ => {
+                        eprintln!("--buffer-pool は 1M 以上の大きさで書いてください（例：512M、2G）");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--slow-log" => cfg.slow_log = Some(need(it.next(), "--slow-log").into()),
             "--long-query-time" => {
                 let s: f64 = need(it.next(), "--long-query-time").parse().unwrap_or(-1.0);
@@ -102,6 +120,9 @@ fn serve(args: Vec<String>) {
     };
     if let Some(n) = db_name {
         db.set_database_name(&n);
+    }
+    if let Some(b) = pool_bytes {
+        db.set_buffer_pool_size(b);
     }
     if let Err(e) = db.set_flush_log_at_trx_commit(flush_mode) {
         eprintln!("{e}");

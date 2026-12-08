@@ -75,10 +75,8 @@ const DBLWR_MAGIC: &[u8; 8] = b"HAKODBLW";
 /// WAL がこれを超えたらチェックポイント
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
-/// これを超えたら、変更していないページをメモリから捨てる（32MB）
-const CACHE_MAX: usize = 8192;
-/// 読み取りの窓口どうしで共有するページの数の上限（64MB）
-const SHARED_MAX: usize = 16384;
+/// 書き手の手元に置くページの上限（16MB）。超えたら変更していないページを捨てる（バッファプールから読み直せる）
+const CACHE_MAX: usize = 4096;
 /// 本体にまだ書いていないページがこれを超えたら書く（32MB）
 const UNFLUSHED_MAX: usize = 8192;
 
@@ -231,8 +229,10 @@ pub struct Pager {
     wal_unsynced: Arc<std::sync::atomic::AtomicBool>,
     /// テスト用：閉じるときのチェックポイントをしない（落ちたことにする）
     crashed: bool,
-    /// 読み取りの窓口どうしで共有するページ
-    shared: SharedPages,
+    /// バッファプール（確定済みのページ。全部の接続で共有）
+    pool: Arc<crate::pool::Pool>,
+    /// 確定のたびに進む番号（読み手が表の定義を読み直すか決める）
+    generation: Arc<std::sync::atomic::AtomicU64>,
     /// 確定したが本体のファイルにまだ書いていないページ（読み手も書き手も、ファイルより先に見る）。
     /// 中身の変更は io_lock の書き込みの鍵を持っている間だけ（読み手は文の間ずっと同じ中身を見る）
     unflushed: SharedPages,
@@ -302,7 +302,8 @@ impl Pager {
             sync_mode: Arc::new(std::sync::atomic::AtomicU8::new(1)),
             wal_unsynced: Default::default(),
             crashed: false,
-            shared: Default::default(),
+            pool: Default::default(),
+            generation: Default::default(),
             unflushed: Default::default(),
             unflushed_max: UNFLUSHED_MAX,
             group: None,
@@ -585,23 +586,20 @@ impl Pager {
         if self.read_unflushed(id, b) {
             return Ok(());
         }
-        if let Some(p) = self.shared.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            b.copy_from_slice(&p[..]);
+        if self.pool.get(id, b) {
             return Ok(());
         }
         self.file.read_exact_at(b, id as u64 * PAGE_SIZE as u64)?;
-        let mut m = self.shared.write().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= SHARED_MAX {
-            m.clear();
-        }
-        let mut copy = Box::new([0u8; PAGE_SIZE]);
-        copy.copy_from_slice(b);
-        m.insert(id, copy);
+        self.pool.put(id, b);
         Ok(())
     }
 
-    pub fn shared_pages(&self) -> SharedPages {
-        self.shared.clone()
+    pub fn pool(&self) -> Arc<crate::pool::Pool> {
+        self.pool.clone()
+    }
+
+    pub fn generation(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.generation.clone()
     }
 
     pub fn unflushed_pages(&self) -> SharedPages {
@@ -732,19 +730,22 @@ impl Pager {
                 let dirty = &self.dirty;
                 self.cache.retain(|k, _| dirty.contains(k));
             }
+            // 書き手も読み手も、確定済みの中身はバッファプールから（無ければファイルから読んで入れる）
             let mut b = Box::new([0u8; PAGE_SIZE]);
-            if self.readonly {
-                self.read_shared(id, &mut b[..])?;
-            } else if !self.read_unflushed(id, &mut b[..]) {
-                self.file.read_exact_at(&mut b[..], id as u64 * PAGE_SIZE as u64)?;
-            }
+            self.read_shared(id, &mut b[..])?;
             self.cache.insert(id, b);
         }
         Ok(())
     }
 
     /// ほかの接続の読み取り用に、同じファイルを読む窓口を作る（確定済みの内容だけが見える）
-    pub fn open_reader(file: Arc<File>, sync_mode: Arc<std::sync::atomic::AtomicU8>, shared: SharedPages, unflushed: SharedPages) -> Result<Pager> {
+    pub fn open_reader(
+        file: Arc<File>,
+        sync_mode: Arc<std::sync::atomic::AtomicU8>,
+        pool: Arc<crate::pool::Pool>,
+        generation: Arc<std::sync::atomic::AtomicU64>,
+        unflushed: SharedPages,
+    ) -> Result<Pager> {
         let mut p = Pager {
             file,
             readonly: true,
@@ -765,7 +766,8 @@ impl Pager {
             sync_mode,
             wal_unsynced: Default::default(),
             crashed: false,
-            shared,
+            pool,
+            generation,
             unflushed,
             unflushed_max: UNFLUSHED_MAX,
             group: None,
@@ -1075,22 +1077,13 @@ impl Pager {
                 m.retain(|&k, _| k < count);
                 m.len() >= self.unflushed_max
             };
-            // 読み取りの窓口が共有しているページも書き換える
-            {
-                let mut m = self.shared.write().unwrap_or_else(|e| e.into_inner());
-                if !m.is_empty() {
-                    for id in &ids {
-                        if let Some(p) = m.get_mut(id) {
-                            p.copy_from_slice(&self.cache[id][..]);
-                        }
-                    }
-                    if let Some(p) = m.get_mut(&0) {
-                        p.copy_from_slice(&hdr[..]);
-                    }
-                    let count = self.h.page_count;
-                    m.retain(|&k, _| k < count);
-                }
+            // バッファプールにも確定した中身を入れる（よく使うページが残る）
+            for id in &ids {
+                self.pool.put(*id, &self.cache[id][..]);
             }
+            self.pool.update(0, &hdr[..]);
+            self.pool.truncate(self.h.page_count);
+            self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // ページ数が減った（OPTIMIZE で終わりが空いた）ら、ファイルを切り詰める
             let want = self.h.page_count as u64 * PAGE_SIZE as u64;
             if self.file.metadata()?.len() > want {

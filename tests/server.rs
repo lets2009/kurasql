@@ -1044,3 +1044,55 @@ fn deferred_page_writes_are_seen_by_readers_and_backups() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tiny_buffer_pool_with_concurrent_readers_and_writers() {
+    let dir = std::env::temp_dir().join(format!("hakodb-pool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut db = Database::open(dir.join("app.hdb")).unwrap();
+    db.set_buffer_pool_size(1024 * 1024);
+    // 確定したページをすぐ本体に書く（バッファプールとファイルから読む道を通す）
+    db.set_unflushed_max(16);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || serve(listener, db, ServerConfig { user: "root".into(), quiet: true, ..Default::default() }));
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("CREATE TABLE acc (id INT PRIMARY KEY, bal INT, pad VARCHAR(200))");
+    for b in 0..10 {
+        let vals: Vec<String> = (b * 1000..(b + 1) * 1000).map(|i| format!("({i}, 100, '{}')", "p".repeat(150))).collect();
+        c.one(&format!("INSERT INTO acc VALUES {}", vals.join(",")));
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|k| {
+            let st = stop.clone();
+            std::thread::spawn(move || {
+                let mut w = Client::connect(port, "root", "", "app").unwrap();
+                let mut n = 0u64;
+                while !st.load(Ordering::SeqCst) {
+                    let (a, b) = ((n * 7919 + k) % 10000, (n * 104729 + 3 * k) % 10000);
+                    w.query(&format!("BEGIN; UPDATE acc SET bal = bal - 1 WHERE id = {a}; UPDATE acc SET bal = bal + 1 WHERE id = {b}; COMMIT"));
+                    n += 1;
+                }
+            })
+        })
+        .collect();
+    // 読み手は何度読んでも合計が合う（確定の途中の状態や、古いページは見えない）
+    let mut r = Client::connect(port, "root", "", "app").unwrap();
+    for _ in 0..30 {
+        assert_eq!(r.value("SELECT SUM(bal) FROM acc").as_deref(), Some("1000000"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::SeqCst);
+    for h in writers {
+        h.join().unwrap();
+    }
+    assert_eq!(r.value("SELECT SUM(bal) FROM acc").as_deref(), Some("1000000"));
+    assert_eq!(r.value("SELECT COUNT(*) FROM acc").as_deref(), Some("10000"));
+    match r.one("SHOW STATUS LIKE 'Innodb_buffer_pool_reads'") {
+        Reply::Rows { rows, .. } => assert!(rows[0][1].as_deref().unwrap().parse::<u64>().unwrap() > 0),
+        o => panic!("{o:?}"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

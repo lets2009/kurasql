@@ -699,7 +699,10 @@ impl Parser {
             self.advance();
             return Ok(Statement::Select(Box::new(Parser::empty_select())));
         }
-        if self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
+        if self.eat_kw("STATUS") {
+            return Ok(Statement::ShowStatus);
+        }
+        if self.eat_kw("ERRORS") || self.eat_kw("ENGINES")
             || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
         {
             // 中身の無い結果を返すだけ

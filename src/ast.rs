@@ -50,6 +50,8 @@ pub enum Statement {
     Backup(String),
     /// SHOW [FULL] PROCESSLIST
     ShowProcesslist(bool),
+    /// SHOW [GLOBAL | SESSION] STATUS
+    ShowStatus,
     /// KILL [CONNECTION | QUERY] 番号（connection = false なら実行中の文だけ止める）
     Kill { connection: bool, id: u64 },
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
@@ -459,6 +461,7 @@ impl Statement {
             | Statement::Describe(_)
             | Statement::Backup(_)
             | Statement::ShowProcesslist(_)
+            | Statement::ShowStatus
             | Statement::Kill { .. } => true,
             Statement::ShowFiltered(inner, _) | Statement::Explain(inner) => inner.is_read_only(),
             Statement::Maintain { op, .. } => op != "OPTIMIZE",

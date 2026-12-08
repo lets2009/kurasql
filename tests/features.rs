@@ -759,3 +759,40 @@ fn torn_doublewrite_falls_back_to_the_wal() {
     assert_eq!(one(&mut db, "SELECT SUM(v) FROM t"), int(667 * 15));
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(2000));
 }
+
+#[test]
+fn tiny_buffer_pool_stays_correct() {
+    // バッファプールがとても小さく（1MB = 256 ページ）、入れ替えが絶えず起きても結果は同じ
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.set_buffer_pool_size(1024 * 1024);
+    db.set_unflushed_max(16);
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, cat INT, v VARCHAR(100), INDEX (cat))").unwrap();
+    for b in 0..20 {
+        let vals: Vec<String> = (b * 1000..(b + 1) * 1000).map(|i| format!("({i}, {}, '{}')", i % 50, "x".repeat(60))).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    }
+    for k in 0..10 {
+        db.execute(&format!("UPDATE t SET v = 'k{k}' WHERE cat = {k}")).unwrap();
+    }
+    db.execute("DELETE FROM t WHERE id % 7 = 0").unwrap();
+    let expect = 20000 - (0..20000).filter(|i| i % 7 == 0).count() as i64;
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(expect));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE v LIKE 'k%'"), int((0..20000).filter(|i| i % 50 < 10 && i % 7 != 0).count() as i64));
+    assert_eq!(one(&mut db, "SELECT SUM(id) FROM t WHERE cat = 3"), int((0..20000).filter(|i| i % 50 == 3 && i % 7 != 0).sum::<i64>()));
+    // 大きさは変えられ、状態に出る
+    assert_eq!(one(&mut db, "SELECT @@innodb_buffer_pool_size"), int(1024 * 1024));
+    db.execute("SET GLOBAL innodb_buffer_pool_size = 8388608").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@innodb_buffer_pool_size"), int(8 * 1024 * 1024));
+    assert!(db.execute("SET GLOBAL innodb_buffer_pool_size = 100").is_err());
+    match db.execute("SHOW STATUS LIKE 'Innodb_buffer_pool_pages_total'").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert_eq!(rows[0][1], text("2048")),
+        o => panic!("{o:?}"),
+    }
+    db.execute("SET GLOBAL innodb_buffer_pool_size = DEFAULT").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@innodb_buffer_pool_size"), int(128 * 1024 * 1024));
+    // 開き直しても同じ
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(expect));
+}
