@@ -379,7 +379,20 @@ fn needed_columns(s: &Select, srcs: &[Src], full: &Scope, all: bool) -> Vec<Opti
 }
 
 /// 2 つの表を結合する
-fn join(
+/// 2 つの表を結合する（結果を並べて返す）
+#[allow(clippy::too_many_arguments)]
+fn join(lscope: &Scope, left: Rows, rscope: &Scope, right: Rows, kind: JoinKind, on: Option<Expr>, note: &mut String) -> Result<Rows> {
+    let mut out = Vec::new();
+    join_into(lscope, left, rscope, right, kind, on, note, &mut |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// 2 つの表を結合し、結果の行を 1 行ずつ sink に渡す（並べて溜めない）
+#[allow(clippy::too_many_arguments)]
+fn join_into(
     lscope: &Scope,
     left: Rows,
     rscope: &Scope,
@@ -387,7 +400,8 @@ fn join(
     kind: JoinKind,
     on: Option<Expr>,
     note: &mut String,
-) -> Result<Rows> {
+    sink: &mut dyn FnMut(Vec<Value>) -> Result<()>,
+) -> Result<()> {
     let combined = lscope.concat(rscope);
     let (ln, rn) = (lscope.cols.len(), rscope.cols.len());
     let mut conj = Vec::new();
@@ -444,7 +458,6 @@ fn join(
         v.extend_from_slice(r);
         v
     };
-    let mut out = Vec::new();
     let mut rmatched = vec![false; right.len()];
     let outer_left = matches!(kind, JoinKind::Left | JoinKind::Full);
     if !lkeys.is_empty() {
@@ -472,12 +485,12 @@ fn join(
                     if check_rest(&row)? {
                         matched = true;
                         rmatched[i] = true;
-                        out.push(row);
+                        sink(row)?;
                     }
                 }
             }
             if !matched && outer_left {
-                out.push(concat(l, &vec![Value::Null; rn]));
+                sink(concat(l, &vec![Value::Null; rn]))?;
             }
         }
     } else {
@@ -490,26 +503,373 @@ fn join(
                 if check_rest(&row)? {
                     matched = true;
                     rmatched[i] = true;
-                    out.push(row);
+                    sink(row)?;
                 }
             }
             if !matched && outer_left {
-                out.push(concat(l, &vec![Value::Null; rn]));
+                sink(concat(l, &vec![Value::Null; rn]))?;
             }
         }
     }
     if matches!(kind, JoinKind::Right | JoinKind::Full) {
         for (i, r) in right.iter().enumerate() {
             if !rmatched[i] {
-                out.push(concat(&vec![Value::Null; ln], r));
+                sink(concat(&vec![Value::Null; ln], r))?;
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 残りの WHERE から LIMIT まで
-fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Sub) -> Result<(Vec<String>, Rows)> {
+/// 逐次集計：GROUP BY の集計（COUNT・SUM・AVG・MIN・MAX、DISTINCT なし）を、行を受け取るたびに足し込む。
+/// グループごとに残すのは最初の 1 行と集計の途中の値だけ（行を溜めない）。
+/// 窓関数・サブクエリ・ほかの集計があれば使わない（None）
+struct StreamAgg<'a> {
+    s: &'a Select,
+    scope: &'a Scope,
+    rest: Option<Expr>,
+    gexprs: Vec<Expr>,
+    /// 集計の引数（位置つき。COUNT(*) は None）と種類
+    aggs: Vec<(&'static str, Option<Expr>)>,
+    headers: Vec<String>,
+    /// 集計を「最初の行 + 集計の値」の列に置き換えた式
+    outs: Vec<Expr>,
+    having: Option<Expr>,
+    order: Vec<Expr>,
+    desc: Vec<bool>,
+    index: crate::fxhash::FxHashMap<Vec<u8>, usize>,
+    groups: Vec<(Vec<Value>, Vec<Acc>)>,
+    key: Vec<u8>,
+}
+
+/// 集計の途中の値
+#[derive(Clone)]
+enum Acc {
+    Count(i64),
+    /// 合計（Int(0) から足していく）と、NULL でない値の数
+    Sum(Value, i64),
+    /// MIN・MAX
+    Best(Option<Value>),
+}
+
+const STREAM_AGGS: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX"];
+
+/// 集計の呼び出しを集めて、「最初の行 + 集計の値」の列への参照に置き換える
+fn subst_aggs(e: &Expr, base: usize, aggs: &mut Vec<(String, &'static str, Option<Expr>)>) -> Option<Expr> {
+    if let Expr::Function { name, args, star, distinct } = e
+        && crate::ast::AGGREGATES.contains(&name.as_str())
+    {
+        let kind = *STREAM_AGGS.iter().find(|k| **k == name.as_str())?;
+        if *distinct || (*star && kind != "COUNT") || (!*star && args.len() != 1) {
+            return None;
+        }
+        let arg = if *star { None } else { Some(args[0].clone()) };
+        if arg.as_ref().is_some_and(|a| a.has_aggregate() || a.has_subquery() || a.has_window()) {
+            return None;
+        }
+        let text = e.to_string();
+        let k = match aggs.iter().position(|(t, _, _)| *t == text) {
+            Some(k) => k,
+            None => {
+                aggs.push((text.clone(), kind, arg));
+                aggs.len() - 1
+            }
+        };
+        return Some(Expr::ColumnAt { idx: base + k, table: None, name: text });
+    }
+    let mut e = e.clone();
+    for c in e.children_mut() {
+        *c = subst_aggs(c, base, aggs)?;
+    }
+    Some(e)
+}
+
+impl<'a> StreamAgg<'a> {
+    fn new(s: &'a Select, scope: &'a Scope, rest: Option<Expr>) -> Result<Option<StreamAgg<'a>>> {
+        if !s.windows.is_empty() || rest.as_ref().is_some_and(|e| e.has_window() || e.has_subquery()) {
+            return Ok(None);
+        }
+        let p = prelude(s, scope)?;
+        if !p.grouped
+            || p.gexprs.iter().any(|e| e.has_window())
+            || p.outs.iter().any(|(_, e)| e.has_window() || e.has_subquery())
+            || p.order.iter().any(|e| e.has_window() || e.has_subquery())
+            || p.having.as_ref().is_some_and(|e| e.has_window() || e.has_subquery())
+            || p.gexprs.iter().any(|e| e.has_subquery())
+        {
+            return Ok(None);
+        }
+        let base = scope.cols.len();
+        let mut aggs = Vec::new();
+        let mut sub = |e: &Expr| subst_aggs(e, base, &mut aggs);
+        let Some(outs) = p.outs.iter().map(|(_, e)| sub(e)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let Some(order) = p.order.iter().map(&mut sub).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let having = match &p.having {
+            Some(h) => match sub(h) {
+                Some(h) => Some(h),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let bind = |e: &Expr| crate::eval::bind(e, scope);
+        Ok(Some(StreamAgg {
+            s,
+            scope,
+            rest: rest.map(|r| bind(&r)),
+            gexprs: p.gexprs.iter().map(bind).collect(),
+            aggs: aggs.into_iter().map(|(_, k, a)| (k, a.map(|a| bind(&a)))).collect(),
+            headers: p.headers,
+            outs: outs.iter().map(bind).collect(),
+            having: having.map(|h| bind(&h)),
+            order: order.iter().map(bind).collect(),
+            desc: p.desc,
+            index: Default::default(),
+            groups: Vec::new(),
+            key: Vec::with_capacity(32),
+        }))
+    }
+
+    fn fresh(&self) -> Vec<Acc> {
+        self.aggs
+            .iter()
+            .map(|(k, _)| match *k {
+                "COUNT" => Acc::Count(0),
+                "SUM" | "AVG" => Acc::Sum(Value::Int(0), 0),
+                _ => Acc::Best(None),
+            })
+            .collect()
+    }
+
+    /// 1 行を足し込む
+    fn push(&mut self, r: Vec<Value>, sub: Sub) -> Result<()> {
+        let scope = self.scope;
+        if let Some(w) = &self.rest
+            && !is_true(&eval(w, &Ctx::row(scope, &r, sub))?)
+        {
+            return Ok(());
+        }
+        self.key.clear();
+        for g in &self.gexprs {
+            match g {
+                Expr::ColumnAt { idx, .. } => crate::eval::value_key_into(&r[*idx], &mut self.key),
+                g => crate::eval::value_key_into(&eval(g, &Ctx::row(scope, &r, sub))?, &mut self.key),
+            }
+        }
+        let gi = match self.index.get(self.key.as_slice()) {
+            Some(&i) => i,
+            None => {
+                let i = self.groups.len();
+                self.index.insert(self.key.clone(), i);
+                let fresh = self.fresh();
+                self.groups.push((Vec::new(), fresh));
+                i
+            }
+        };
+        for (k, (kind, arg)) in self.aggs.iter().enumerate() {
+            let v = match arg {
+                None => None,
+                Some(Expr::ColumnAt { idx, .. }) => Some(std::borrow::Cow::Borrowed(&r[*idx])),
+                Some(a) => Some(std::borrow::Cow::Owned(eval(a, &Ctx::row(scope, &r, sub))?)),
+            };
+            let acc = &mut self.groups[gi].1[k];
+            match (acc, v) {
+                (Acc::Count(n), None) => *n += 1,
+                (Acc::Count(n), Some(v)) => {
+                    if !v.is_null() {
+                        *n += 1
+                    }
+                }
+                (Acc::Sum(total, n), Some(v)) if !v.is_null() => {
+                    // 合計は sum_values と同じ（整数どうしは整数のまま、あふれたら DECIMAL）
+                    let cur = std::mem::replace(total, Value::Null);
+                    *total = match (&cur, &*v) {
+                        (Value::Int(a), Value::Int(b)) if a.checked_add(*b).is_some() => Value::Int(a + b),
+                        _ => crate::eval::add_values(cur, v.into_owned())?,
+                    };
+                    *n += 1;
+                }
+                (Acc::Best(best), Some(v)) if !v.is_null() => {
+                    let take = match best {
+                        None => true,
+                        Some(b) => {
+                            let o = v.compare(b).ok_or_else(|| crate::error::DbError::Exec(format!("{kind}: 型の違う値は比べられません")))?;
+                            if *kind == "MIN" { o == Ordering::Less } else { o == Ordering::Greater }
+                        }
+                    };
+                    if take {
+                        *best = Some(v.into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 最初の行だけ残す（集計の外の列は、グループの最初の行の値）
+        if self.groups[gi].0.is_empty() {
+            self.groups[gi].0 = r;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, sub: Sub) -> Result<(Vec<String>, Rows)> {
+        let ncols = self.scope.cols.len();
+        if self.gexprs.is_empty() && self.groups.is_empty() {
+            let fresh = self.fresh();
+            self.groups.push((Vec::new(), fresh));
+        }
+        // 「最初の行 + 集計の値」の列の範囲
+        let mut ext = self.scope.clone();
+        for (k, _) in self.aggs.iter().enumerate() {
+            ext.cols.push(ScopeCol { table: None, name: format!("__agg{k}"), hidden: true, using_dup: false });
+        }
+        let mut rows: Rows = Vec::with_capacity(self.groups.len());
+        for (mut first, accs) in std::mem::take(&mut self.groups) {
+            if first.is_empty() {
+                first = vec![Value::Null; ncols];
+            }
+            for (acc, (kind, _)) in accs.into_iter().zip(&self.aggs) {
+                first.push(match acc {
+                    Acc::Count(n) => Value::Int(n),
+                    Acc::Sum(_, 0) => Value::Null,
+                    Acc::Sum(total, n) => {
+                        if *kind == "AVG" {
+                            crate::eval::avg_of(total, n)?
+                        } else {
+                            total
+                        }
+                    }
+                    Acc::Best(b) => b.unwrap_or(Value::Null),
+                });
+            }
+            if let Some(h) = &self.having
+                && !is_true(&eval(h, &Ctx::row(&ext, &first, sub))?)
+            {
+                continue;
+            }
+            rows.push(first);
+        }
+        let s = self.s;
+        if !self.order.is_empty() {
+            let keys = rows
+                .iter()
+                .map(|r| self.order.iter().map(|e| eval(e, &Ctx::row(&ext, r, sub))).collect::<Result<Vec<_>>>())
+                .collect::<Result<Vec<_>>>()?;
+            let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
+            rows = sort_by_keys(rows, keys, &self.desc, keep);
+        }
+        let mut out: Rows = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(self.outs.iter().map(|e| eval(e, &Ctx::row(&ext, r, sub))).collect::<Result<Vec<_>>>()?);
+        }
+        if s.distinct {
+            out = dedupe(out);
+        }
+        Ok((self.headers, apply_limit(out, s.offset, s.limit)))
+    }
+}
+
+/// finish の下ごしらえ：出力の列・見出し・並べ方・HAVING・GROUP BY（ONLY_FULL_GROUP_BY の確かめも）
+struct Prelude {
+    outs: Vec<(String, Expr)>,
+    headers: Vec<String>,
+    order: Vec<Expr>,
+    desc: Vec<bool>,
+    having: Option<Expr>,
+    grouped: bool,
+    gexprs: Vec<Expr>,
+}
+
+fn prelude(s: &Select, scope: &Scope) -> Result<Prelude> {
+    // 表示する列を (見出し, 式) に展開する
+    let mut outs: Vec<(String, Expr)> = Vec::new();
+    for it in &s.items {
+        match it {
+            SelectItem::Wildcard => {
+                if scope.cols.is_empty() {
+                    return exec_err("* を使うには FROM でテーブルを指定してください");
+                }
+                for c in scope.cols.iter().filter(|c| !c.hidden) {
+                    outs.push((c.name.clone(), Expr::Column { table: c.table.clone(), name: c.name.clone() }));
+                }
+            }
+            SelectItem::TableWildcard(t) => {
+                let cols: Vec<&ScopeCol> = scope
+                    .cols
+                    .iter()
+                    .filter(|c| !c.hidden && c.table.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(t)))
+                    .collect();
+                if cols.is_empty() {
+                    return exec_err(format!("表 {t} がありません（{t}.*）"));
+                }
+                for c in cols {
+                    outs.push((c.name.clone(), Expr::Column { table: c.table.clone(), name: c.name.clone() }));
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                outs.push((alias.clone().unwrap_or_else(|| header_of(expr)), expr.clone()));
+            }
+        }
+    }
+    let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
+    let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| resolve_ref(e, &outs, scope)).collect();
+    let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
+    let having = s.having.clone().map(|mut h| {
+        subst_alias(&mut h, &outs, scope);
+        h
+    });
+    let grouped = !s.group_by.is_empty()
+        || having.is_some()
+        || outs.iter().any(|(_, e)| e.has_aggregate())
+        || order.iter().any(|e| e.has_aggregate());
+    let mut gexprs = Vec::new();
+    if grouped {
+        gexprs = s.group_by.iter().map(|g| resolve_ref(g, &outs, scope)).collect();
+        if gexprs.iter().any(|g| g.has_aggregate()) {
+            return exec_err("GROUP BY に集計関数は使えません");
+        }
+        let gidx: Vec<usize> = gexprs
+            .iter()
+            .filter_map(|g| match g {
+                Expr::Column { table, name } => scope.find(table.as_deref(), name).ok(),
+                _ => None,
+            })
+            .collect();
+        let gstr: Vec<String> = gexprs.iter().map(|g| g.to_string()).collect();
+        // sql_mode に ONLY_FULL_GROUP_BY が無ければ（mysqldump は '' にする）、MySQL と同じく確かめない
+        let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_uppercase().contains("ONLY_FULL_GROUP_BY"));
+        if strict {
+            for (_, e) in &outs {
+                check_grouped(e, scope, &gidx, &gstr)?;
+            }
+            if let Some(h) = &having {
+                check_grouped(h, scope, &gidx, &gstr)?;
+            }
+            for e in &order {
+                check_grouped(e, scope, &gidx, &gstr)?;
+            }
+        }
+    }
+    Ok(Prelude { outs, headers, order, desc, having, grouped, gexprs })
+}
+
+fn finish(s: &Select, scope: &Scope, rows: Rows, rest: Option<Expr>, sub: Sub) -> Result<(Vec<String>, Rows)> {
+    if rest.as_ref().is_some_and(|e| e.has_window())
+        || s.having.as_ref().is_some_and(|e| e.has_window())
+        || s.group_by.iter().any(|e| e.has_window())
+    {
+        return exec_err("窓関数（OVER）は WHERE・GROUP BY・HAVING では使えません（サブクエリにしてください）");
+    }
+    // 逐次集計できるなら、グループに行を溜めない
+    if let Some(mut agg) = StreamAgg::new(s, scope, rest.clone())? {
+        for r in rows {
+            agg.push(r, sub)?;
+        }
+        return agg.finish(sub);
+    }
+    finish_rows(s, scope, rows, rest, sub)
+}
+
+fn finish_rows(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Sub) -> Result<(Vec<String>, Rows)> {
     if rest.as_ref().is_some_and(|e| e.has_window())
         || s.having.as_ref().is_some_and(|e| e.has_window())
         || s.group_by.iter().any(|e| e.has_window())
@@ -1423,6 +1783,17 @@ impl Database {
             loaded.push(rows);
         }
 
+        // 6 の準備（残りの条件・サブクエリが要るか）
+        let rest = and_all(rest);
+        let needs_sub = s.exprs().iter().any(|e| e.has_subquery()) || rest.as_ref().is_some_and(|e| e.has_subquery());
+        // 結合して集計するとき：最後の結合の結果を溜めずに、そのまま逐次集計に流す
+        let final_scope = srcs.iter().fold(Scope::default(), |a, s| a.concat(&s.scope));
+        let mut stream = if n >= 2 && !needs_sub && !srcs.iter().any(|x| matches!(x.data, SrcData::Lateral(_))) {
+            StreamAgg::new(&s, &final_scope, rest.clone())?
+        } else {
+            None
+        };
+
         // 5. 結合
         let mut scope = Scope::default();
         let mut rows: Rows = vec![Vec::new()];
@@ -1438,6 +1809,12 @@ impl Database {
                 notes.push(format!("{} を左の行ごとに作る", src.alias));
             } else if j == 0 {
                 rows = right;
+            } else if j + 1 == n
+                && let Some(agg) = stream.as_mut()
+            {
+                let mut note = String::new();
+                join_into(&scope, std::mem::take(&mut rows), &src.scope, right, kind, src.on.take(), &mut note, &mut |r| agg.push(r, None))?;
+                notes.push(format!("{} と結合：{note}（結果を溜めずに集計する）", src.alias));
             } else {
                 let mut note = String::new();
                 rows = join(&scope, rows, &src.scope, right, kind, src.on.take(), &mut note)?;
@@ -1448,10 +1825,11 @@ impl Database {
         if let Some(ns) = &mut self.notes {
             ns.extend(notes);
         }
+        if let Some(agg) = stream {
+            return agg.finish(None);
+        }
 
         // 6. 残り（外側の列を参照するサブクエリはここで行ごとに動かす）
-        let rest = and_all(rest);
-        let needs_sub = s.exprs().iter().any(|e| e.has_subquery()) || rest.as_ref().is_some_and(|e| e.has_subquery());
         self.with_sub(needs_sub, |sub| finish(&s, &scope, rows, rest, sub))
     }
 

@@ -768,3 +768,53 @@ fn like_simple_shapes_do_not_mix() {
     assert_eq!(c(&mut db, "漢字かな"), int(1));
     assert_eq!(c(&mut db, "ABC%"), int(3));
 }
+
+#[test]
+fn streaming_aggregation_matches() {
+    // 逐次集計（行を溜めない）と、今までの集計（GROUP_CONCAT を混ぜると使う）の結果が同じ
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE s (id INT PRIMARY KEY, g INT, h VARCHAR(10), n BIGINT, d DECIMAL(10,2), r DOUBLE, t VARCHAR(10))").unwrap();
+    db.execute("CREATE TABLE k (g INT PRIMARY KEY, name VARCHAR(10))").unwrap();
+    let names = ["あ", "イ", "b", "A", "c"];
+    let vals: Vec<String> = (0..2000)
+        .map(|i| {
+            let n = if i % 9 == 0 { "NULL".to_string() } else { ((i as i64 * 37) % 101 - 50).to_string() };
+            let d = if i % 11 == 0 { "NULL".to_string() } else { format!("{}.{:02}", i % 97, i % 100) };
+            format!("({i}, {}, '{}', {n}, {d}, {}, '{}')", i % 13, names[i % 5], (i as f64) / 7.0, names[(i / 3) % 5])
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO s VALUES {}", vals.join(","))).unwrap();
+    db.execute("INSERT INTO k VALUES (0,'零'),(1,'一'),(2,'二'),(3,'三'),(5,'五'),(8,'八'),(20,'二十')").unwrap();
+    db.execute("INSERT INTO s VALUES (9000, 99, 'x', 9223372036854775807, 1, 1, 'z'), (9001, 99, 'x', 9223372036854775807, 1, 1, 'z')").unwrap();
+    let qs = [
+        "SELECT g, COUNT(*), COUNT(n), SUM(n), AVG(n), MIN(n), MAX(n) {X} FROM s GROUP BY g ORDER BY g",
+        "SELECT g, SUM(d), AVG(d), MIN(d), MAX(d), SUM(r), AVG(r) {X} FROM s GROUP BY g ORDER BY g",
+        "SELECT h, MIN(t), MAX(t), COUNT(DISTINCT 1) {X} FROM s GROUP BY h ORDER BY h",
+        "SELECT g, SUM(n) * 2 + COUNT(*) AS v {X} FROM s GROUP BY g HAVING SUM(n) > 0 AND MAX(d) > 10 ORDER BY v DESC, g LIMIT 5 OFFSET 1",
+        "SELECT g, COUNT(*) AS c {X} FROM s GROUP BY g HAVING c > 150 ORDER BY c DESC, g",
+        "SELECT COUNT(*), SUM(n), AVG(d), MIN(h), MAX(h) {X} FROM s WHERE id < 0",
+        "SELECT COUNT(*), SUM(n), MAX(r) {X} FROM s",
+        "SELECT k.name, COUNT(*), SUM(s.n), AVG(s.d) {X} FROM s JOIN k ON s.g = k.g GROUP BY k.name ORDER BY k.name",
+        "SELECT k.name, COUNT(s.id), MAX(s.t) {X} FROM k LEFT JOIN s ON s.g = k.g GROUP BY k.name ORDER BY k.name",
+        "SELECT s.h, k.name, COUNT(*) {X} FROM s JOIN k ON s.g = k.g WHERE s.n > 0 GROUP BY s.h, k.name ORDER BY COUNT(*) DESC, s.h, k.name LIMIT 7",
+        "SELECT g + 1 AS gg, MIN(n + 1) {X} FROM s WHERE g <> 99 GROUP BY gg ORDER BY gg",
+        "SELECT g, SUM(n) {X} FROM s WHERE g = 99 GROUP BY g",
+    ];
+    for q in qs {
+        let fast = rows(&mut db, &q.replace(" {X}", ""));
+        let slow: Vec<Vec<Value>> = rows(&mut db, &q.replace(" {X}", ", GROUP_CONCAT(NULL)"))
+            .into_iter()
+            .map(|mut r| {
+                r.pop();
+                r
+            })
+            .collect();
+        assert_eq!(fast, slow, "{q}");
+        assert!(!fast.is_empty() || q.contains("id < 0"), "{q}");
+    }
+    // DISTINCT 1 は逐次集計を使わない側（上の 3 つ目）。エラーも同じ
+    assert!(db.execute("SELECT g, MIN(n) FROM s GROUP BY g HAVING MIN(t) < 1").is_err() == db.execute("SELECT g, MIN(n), GROUP_CONCAT(NULL) FROM s GROUP BY g HAVING MIN(t) < 1").is_err());
+    let e = db.execute("SELECT h, n FROM s GROUP BY h").unwrap_err();
+    assert!(e.to_string().contains("GROUP BY"), "{e}");
+}
