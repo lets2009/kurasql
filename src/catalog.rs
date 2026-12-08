@@ -148,6 +148,8 @@ pub struct TableMeta {
     pub fulltext: Vec<FtIndex>,
     /// 履歴のインデックス（主キー → 終わった版）の根。0 = 無い
     pub hist_root: PageId,
+    /// HISTORY = OFF：終わった版を残さない（だれも読まなくなったら消す。履歴のインデックスも持たない）
+    pub no_history: bool,
 }
 
 impl TableMeta {
@@ -423,6 +425,12 @@ impl Catalog {
             }
             w.u8(q.cycle as u8);
         }
+        // 履歴を残さない表（後ろに足した。前の版の hakodb は読み飛ばす）
+        let nh: Vec<&TableMeta> = self.tables.iter().filter(|t| t.no_history).collect();
+        w.u32(nh.len() as u32);
+        for t in nh {
+            w.str(&t.name);
+        }
         w.0
     }
 
@@ -561,6 +569,7 @@ impl Catalog {
                 comment,
                 fulltext,
                 hist_root,
+                no_history: false,
             });
         }
         let nv = r.u32()?;
@@ -610,6 +619,15 @@ impl Catalog {
                 }
                 let cycle = r.u8()? != 0;
                 sequences.push(SeqMeta { name, id, start: n[0], origin: n[1], increment: n[2], min: n[3], max: n[4], cache: n[5], cycle });
+            }
+        }
+        // 履歴を残さない表（無ければ読まない：前の版の hakodb が書いたファイル）
+        if v == VERSION && r.p < r.b.len() {
+            for _ in 0..r.u32()? {
+                let name = r.str()?;
+                if let Some(t) = tables.iter_mut().find(|t| t.name == name) {
+                    t.no_history = true;
+                }
             }
         }
         Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION && !v11 && !v10, changes, sequences })

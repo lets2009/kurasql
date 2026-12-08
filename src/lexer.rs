@@ -198,7 +198,8 @@ pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
             let digits: String = cs[i + 3..j].iter().collect();
             let ok = match digits.len() {
                 0 => true,
-                5 | 6 => digits.parse::<u32>().is_ok_and(|v| v <= 80036),
+                // 999999 は hakodb だけが読む印（MySQL は版が新しすぎて読み飛ばす。SHOW CREATE TABLE の HISTORY=OFF など）
+                5 | 6 => digits.parse::<u32>().is_ok_and(|v| v <= 80036 || v == 999_999),
                 _ => false,
             };
             if ok {

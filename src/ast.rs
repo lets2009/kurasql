@@ -166,6 +166,8 @@ pub struct CreateTable {
     pub like: Option<String>,
     /// CREATE TABLE t AS SELECT ...
     pub as_select: Option<Box<Select>>,
+    /// HISTORY = OFF（hakodb 独自：終わった版を残さない）
+    pub no_history: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +229,8 @@ pub enum AlterAction {
     DropConstraint(String),
     AutoIncrement(i64),
     Comment(String),
+    /// HISTORY = ON / OFF（hakodb 独自。true = 残す）
+    History(bool),
 }
 
 #[derive(Debug, Clone)]

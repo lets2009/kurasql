@@ -83,6 +83,7 @@ fn holder_table(st: &ChangeStore) -> crate::catalog::TableMeta {
         comment: String::new(),
         fulltext: Vec::new(),
         hist_root: 0,
+        no_history: false,
     }
 }
 

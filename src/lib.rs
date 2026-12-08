@@ -443,6 +443,7 @@ impl Database {
                 self.session.txn.isolation = Some(self.session.next_isolation.take().unwrap_or(self.session.isolation));
                 if snapshot {
                     self.session.txn.snapshot = self.pager.last_ts();
+                    self.session.txn.register_snapshot(&mut self.txns);
                 }
                 Ok(Output::Message("トランザクションを始めました".into()))
             }
@@ -544,6 +545,7 @@ impl Database {
                         txn::REPEATABLE_READ => {
                             if self.session.txn.snapshot == 0 {
                                 self.session.txn.snapshot = self.pager.last_ts().max(1);
+                                self.session.txn.register_snapshot(&mut self.txns);
                             }
                             snap = self.session.txn.snapshot;
                         }

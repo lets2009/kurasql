@@ -205,6 +205,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - `INSERT INTO t SELECT * FROM t AS OF '...' WHERE id = 1` … 消した行を戻す
 - `PURGE HISTORY t [BEFORE '2026-11-01']` … 古い履歴を消す
 - 同じトランザクションの中での途中の値は残さない。値が変わらない UPDATE は版を作らない
+- 履歴の要らない表は `CREATE TABLE ... HISTORY = OFF`・`ALTER TABLE t HISTORY = OFF`（`ON` で戻す）。書き換え・削除で終わった版は、ほかのトランザクション（REPEATABLE READ で見る時点を決めているもの）が読まなくなった確定のときに消し、履歴のインデックスも持たない。`AS OF`・`ALL VERSIONS` はエラーになる。1000 行の UPDATE が 9.5 → 5.9 ミリ秒、WAL が半分以下（Linux）。MySQL と同じ使い方をする表（セッション・キャッシュ・キューなど）向け。`SHOW CREATE TABLE` には `/*!999999 HISTORY=OFF */` と出す（MySQL は読み飛ばし、hakodb は読む）
 
 ## 速さの工夫
 

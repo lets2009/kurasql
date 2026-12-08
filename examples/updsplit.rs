@@ -10,7 +10,9 @@ fn main() {
     let dir = std::env::temp_dir().join(format!("hakodb-upd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Database::open(dir.join("p.hdb")).unwrap();
-    db.execute("CREATE TABLE item (id INT PRIMARY KEY, cat INT, name VARCHAR(50), price INT, note TEXT, INDEX (cat))").unwrap();
+    // HIST=off：履歴を残さない表で測る
+    let opt = if std::env::var("HIST").is_ok_and(|v| v == "off") { " HISTORY = OFF" } else { "" };
+    db.execute(&format!("CREATE TABLE item (id INT PRIMARY KEY, cat INT, name VARCHAR(50), price INT, note TEXT, INDEX (cat)){opt}")).unwrap();
     db.execute("BEGIN").unwrap();
     for b in 0..n / 1000 {
         db.execute(&format!("INSERT INTO item VALUES {}", (b * 1000..(b + 1) * 1000)

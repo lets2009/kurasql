@@ -1145,6 +1145,7 @@ impl Parser {
             comment: None,
             like: None,
             as_select: None,
+            no_history: false,
         };
         if self.eat_kw("LIKE") {
             ct.like = Some(self.table_name()?);
@@ -1178,6 +1179,8 @@ impl Parser {
             } else if self.eat_kw("COMMENT") {
                 self.eat(&Token::Eq);
                 ct.comment = Some(self.string()?);
+            } else if self.eat_kw("HISTORY") {
+                ct.no_history = !self.on_off()?;
             } else if self.eat_kw("DEFAULT") || self.is_kw("ENGINE") || self.is_kw("CHARSET") || self.is_kw("COLLATE")
                 || self.is_kw("ROW_FORMAT") || self.is_kw("CHARACTER")
             {
@@ -1199,6 +1202,18 @@ impl Parser {
             return syntax_err("列が 1 つもありません");
         }
         Ok(Statement::CreateTable(Box::new(ct)))
+    }
+
+    /// [=] ON / OFF / 1 / 0
+    fn on_off(&mut self) -> Result<bool> {
+        self.eat(&Token::Eq);
+        match self.advance() {
+            Token::Int(1) => Ok(true),
+            Token::Int(0) => Ok(false),
+            Token::Ident(s) if s.eq_ignore_ascii_case("ON") => Ok(true),
+            Token::Ident(s) if s.eq_ignore_ascii_case("OFF") => Ok(false),
+            t => syntax_err(format!("ON か OFF が必要ですが '{t}' がありました")),
+        }
     }
 
     fn string(&mut self) -> Result<String> {
@@ -1517,6 +1532,8 @@ impl Parser {
             } else if self.eat_kw("COMMENT") {
                 self.eat(&Token::Eq);
                 AlterAction::Comment(self.string()?)
+            } else if self.eat_kw("HISTORY") {
+                AlterAction::History(self.on_off()?)
             } else if self.is_kw("ENGINE") || self.is_kw("CHARSET") || self.is_kw("COLLATE") || self.is_kw("ROW_FORMAT") || self.is_kw("DEFAULT") || self.is_kw("CONVERT") {
                 // 受け取って捨てる
                 while !matches!(self.peek(), Token::Comma | Token::Semi | Token::Eof) {

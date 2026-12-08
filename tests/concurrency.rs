@@ -331,3 +331,58 @@ fn repeatable_read_sees_old_versions_after_swap() {
     t.b("COMMIT").unwrap();
     assert_eq!(t.col(false, "SELECT SUM(v) FROM q WHERE cat = 1"), ["32"]);
 }
+
+#[test]
+fn history_off_tables_drop_old_versions_once_nobody_reads_them() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE t (id INT PRIMARY KEY, v INT, c INT, INDEX (c)) HISTORY = OFF").unwrap();
+    t.a("INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)").unwrap();
+    // 履歴の問い合わせは使えない
+    assert!(t.a("SELECT * FROM t ALL VERSIONS").unwrap_err().to_string().contains("HISTORY = OFF"));
+    // b が REPEATABLE READ で見る時点を決める
+    t.b("BEGIN").unwrap();
+    assert_eq!(t.col(false, "SELECT v FROM t WHERE id = 1"), vec!["10"]);
+    // a が更新・削除して確定（索引の付け替えあり・なし、削除）
+    t.a("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    t.a("UPDATE t SET c = 9 WHERE id = 2").unwrap();
+    t.a("DELETE FROM t WHERE id = 3").unwrap();
+    // b にはまだ古い版が見える（消していない）
+    assert_eq!(t.col(false, "SELECT v FROM t ORDER BY id"), vec!["10", "20", "30"]);
+    assert_eq!(t.col(false, "SELECT id FROM t WHERE c = 2"), vec!["2"]);
+    t.b("COMMIT").unwrap();
+    // b が終わった後の確定で、古い版を消す
+    t.a("UPDATE t SET v = 12 WHERE id = 1").unwrap();
+    assert_eq!(t.col(true, "SELECT v FROM t ORDER BY id"), vec!["12", "20"]);
+    assert_eq!(t.col(true, "SELECT id FROM t WHERE c = 9"), vec!["2"]);
+    // 置き場に残っている版は、今の 2 行だけ（PURGE HISTORY で消すものが無い）
+    t.switch(true);
+    match t.db.execute("PURGE HISTORY t").unwrap().pop().unwrap() {
+        Output::Affected(n) => assert_eq!(n, 0),
+        o => panic!("{o:?}"),
+    }
+    // SHOW CREATE TABLE は MySQL が読み飛ばす印で出し、hakodb は読み直せる
+    let ct = match t.db.execute("SHOW CREATE TABLE t").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows[0][1].to_string(),
+        o => panic!("{o:?}"),
+    };
+    assert!(ct.ends_with("/*!999999 HISTORY=OFF */"), "{ct}");
+    t.a(&ct.replace("`t`", "`t2`")).unwrap();
+    assert!(t.a("SELECT * FROM t2 ALL VERSIONS").is_err());
+    // 履歴を残すように戻すと、AS OF も使える
+    t.a("ALTER TABLE t HISTORY = ON").unwrap();
+    t.a("UPDATE t SET v = 13 WHERE id = 1").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM t ALL VERSIONS WHERE id = 1"), vec!["2"]);
+    // また OFF にすると、残っている履歴は消える
+    t.a("ALTER TABLE t HISTORY = OFF").unwrap();
+    t.a("UPDATE t SET v = 14 WHERE id = 2").unwrap();
+    t.switch(true);
+    match t.db.execute("PURGE HISTORY t").unwrap().pop().unwrap() {
+        Output::Affected(n) => assert_eq!(n, 0),
+        o => panic!("{o:?}"),
+    }
+    // 開き直しても OFF のまま
+    drop(t);
+    let mut db = Database::open(&f.0).unwrap();
+    assert!(db.execute("SELECT * FROM t ALL VERSIONS").is_err());
+}

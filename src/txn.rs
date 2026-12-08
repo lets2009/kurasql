@@ -61,6 +61,8 @@ pub struct TxnState {
     pub(crate) renames: Vec<(String, String)>,
     /// REPEATABLE READ：見る時点（この時刻までに確定した内容。0 = まだ決めていない）
     pub(crate) snapshot: i64,
+    /// 見る時点を台帳に登録したときの番号（0 = 登録していない）
+    pub(crate) snap_key: u64,
     /// このトランザクションの分離レベル（None = 接続の設定）
     pub(crate) isolation: Option<u8>,
     /// 書き込んだ行の主キー（表の名前（小文字）, キー）。REPEATABLE READ では、この行の古い版を見せない
@@ -74,6 +76,16 @@ pub struct TxnState {
 }
 
 impl TxnState {
+    /// 見る時点を決めたので、台帳に登録する番号を振る
+    pub(crate) fn register_snapshot(&mut self, table: &mut TxnTable) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.snap_key == 0 {
+            self.snap_key = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        table.snapshots.insert(self.snap_key, self.snapshot);
+    }
+
     pub(crate) fn touch(&mut self, table: String, rid: RowId, insert: bool) {
         self.touches.push(Touch { table, rid, insert });
     }
@@ -87,6 +99,10 @@ pub(crate) struct TxnTable {
     pub next: i64,
     /// ひとり占めしているトランザクション
     pub exclusive: Option<i64>,
+    /// REPEATABLE READ で見る時点を決めているトランザクション（登録の番号 → 時点）。この時点より後に終わった版は消さない
+    pub snapshots: std::collections::HashMap<u64, i64>,
+    /// 履歴を残さない表の、終わった版（表, 位置, 終わった時刻）。だれも読まなくなったら消す
+    pub purge: Vec<(String, RowId, i64)>,
 }
 
 /// 表の形を変える文の、対象の表と変え方（変更の通知用）
@@ -171,6 +187,7 @@ impl Database {
 
     /// 番号を手放す（確定・取り消しの後）
     fn finish_txn(&mut self) {
+        self.txns.snapshots.remove(&self.session.txn.snap_key);
         let me = self.session.txn.id;
         if me != 0 {
             self.txns.active.remove(&me);
@@ -225,7 +242,10 @@ impl Database {
             // 終わらせた版のインデックスは、ここで消す。履歴のインデックスへ移す
             unindex_version(&mut self.pager, &self.catalog.tables[ti], &r.vals, rid)?;
             let t = &self.catalog.tables[ti];
-            if !mine_in
+            if !mine_in && t.no_history {
+                // 履歴を残さない表：だれも読まなくなったら消す
+                self.txns.purge.push((t.name.clone(), rid, ts));
+            } else if !mine_in
                 && t.hist_root != 0
                 && let Some(pk) = t.primary()
             {
@@ -310,10 +330,41 @@ impl Database {
                 self.table_commits.insert(n, ts);
             }
             self.record_changes(col, ts, schema)?;
+            self.purge_ended()?;
             self.catalog.save(&mut self.pager)?;
         }
         self.finish_txn();
         self.session.txn.in_txn = false;
+        Ok(())
+    }
+
+    /// 履歴を残さない表の、終わった版を消す（ほかの接続が見る時点より前に終わった版だけ。残りは次の確定で）
+    fn purge_ended(&mut self) -> Result<()> {
+        if self.txns.purge.is_empty() {
+            return Ok(());
+        }
+        let me = self.session.txn.snap_key;
+        let oldest = self.txns.snapshots.iter().filter(|(k, _)| **k != me).map(|(_, s)| *s).min();
+        let pending = std::mem::take(&mut self.txns.purge);
+        let mut keep = Vec::new();
+        for (name, rid, until) in pending {
+            // 見る時点 s からは since <= s < until の版が見える。until <= s ならもう見えない
+            if oldest.is_some_and(|s| until > s) {
+                keep.push((name, rid, until));
+                continue;
+            }
+            // 取り消した ALTER などで、履歴を残す表に戻っていたら消さない
+            if !self.catalog.find(&name).is_some_and(|ti| self.catalog.tables[ti].no_history) {
+                continue;
+            }
+            // 同じ版のままか確かめてから消す（位置がほかの行に使い回されていたら消さない）
+            if let Some((_, u)) = crate::executor::version_times(&mut self.pager, rid)?
+                && u == until
+            {
+                heap::delete(&mut self.pager, rid)?;
+            }
+        }
+        self.txns.purge = keep;
         Ok(())
     }
 
@@ -408,6 +459,12 @@ impl Database {
         };
         col.add(&t.name, pk_of(&xr.vals), false, true);
         col.add(&t.name, pk_of(&yr.vals), true, false);
+        if t.no_history {
+            // 履歴を残さない表：古い版（y）は、だれも読まなくなったら消す
+            let name = t.name.clone();
+            self.txns.purge.push((name, y, ts));
+            return Ok(());
+        }
         if t.hist_root != 0
             && let Some(pk) = t.primary()
         {

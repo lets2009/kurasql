@@ -1477,6 +1477,9 @@ impl Database {
                         .catalog
                         .find(&name)
                         .ok_or_else(|| DbError::Exec(format!("テーブル {name} がありません")))?;
+                    if self.catalog.tables[ti].no_history && !matches!(version, VersionSpec::Current) {
+                        return exec_err(format!("表 {name} は履歴を残しません（HISTORY = OFF）。AS OF・ALL VERSIONS は使えません"));
+                    }
                     let ver = self.version_of(&version)?;
                     let t = &self.catalog.tables[ti];
                     let alias = f.alias.unwrap_or_else(|| t.name.clone());

@@ -545,6 +545,7 @@ impl Database {
             comment: ct.comment.unwrap_or_default(),
             fulltext: Vec::new(),
             hist_root: 0,
+            no_history: ct.no_history,
         };
         constraints.sort_by_key(constraint_order);
         for c in constraints {
@@ -614,7 +615,8 @@ impl Database {
     /// 履歴のインデックス（主キー → 終わった版）を、主キーがあれば作る・無ければ消す
     pub(crate) fn ensure_history_index(&mut self, ti: usize) -> Result<()> {
         let t = &self.catalog.tables[ti];
-        let pk = t.primary().map(|p| p.columns.clone());
+        // 履歴を残さない表は、履歴のインデックスを持たない
+        let pk = if t.no_history { None } else { t.primary().map(|p| p.columns.clone()) };
         match (pk, t.hist_root) {
             (None, 0) | (Some(_), 1..) => Ok(()),
             (None, root) => {
@@ -1052,6 +1054,7 @@ impl Database {
                 }
                 AlterAction::AutoIncrement(n) => set_ai = Some(n),
                 AlterAction::Comment(s) => t.comment = s,
+                AlterAction::History(on) => t.no_history = !on,
             }
         }
         let mut check_data = false;
@@ -1116,6 +1119,16 @@ impl Database {
                 None => 0,
             };
             self.catalog.tables[ti].auto_inc = (n - 1).max(max);
+        }
+        // 履歴を残さないことにした：今ある終わった版は、だれも読まなくなったら消す（確定のとき）
+        if self.catalog.tables[ti].no_history && !orig.no_history {
+            let t = &self.catalog.tables[ti];
+            let name = t.name.clone();
+            for r in scan_versions(&mut self.pager, t, &Version::All)? {
+                if r.until >= 0 && r.until != CURRENT {
+                    self.txns.purge.push((name.clone(), r.rid, r.until));
+                }
+            }
         }
         self.validate_table(ti, check_data || rebuild)?;
         self.catalog.save(&mut self.pager)?;
@@ -1450,6 +1463,10 @@ impl Database {
         }
         if !t.comment.is_empty() {
             sql.push_str(&format!(" COMMENT='{}'", t.comment.replace('\'', "''")));
+        }
+        // hakodb だけが読む印（MySQL は読み飛ばす）
+        if t.no_history {
+            sql.push_str(" /*!999999 HISTORY=OFF */");
         }
         Ok(Output::Rows {
             columns: vec!["Table".into(), "Create Table".into()],
