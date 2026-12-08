@@ -9,7 +9,7 @@
 use crate::ast::*;
 use crate::error::{exec_err, DbError, Result};
 use crate::eval::{eval, first_column, is_true, scalar, value_key, Ctx, Scope, ScopeCol, Sub, SubRunner};
-use crate::executor::{ext_values, fetch, plan, describe_plan, scan_versions, Version, ROWID, SINCE, UNTIL};
+use crate::executor::{ext_values, plan, describe_plan, scan_versions, Plan, Version, ROWID, SINCE, UNTIL};
 use crate::value::{sort_cmp, Value};
 use crate::Database;
 use std::cell::RefCell;
@@ -213,19 +213,43 @@ fn apply_limit<T>(v: Vec<T>, offset: u64, limit: Option<u64>) -> Vec<T> {
     }
 }
 
-fn sort_by_keys<T>(items: Vec<T>, keys: Vec<Vec<Value>>, desc: &[bool]) -> Vec<T> {
-    let mut pairs: Vec<(Vec<Value>, T)> = keys.into_iter().zip(items).collect();
-    pairs.sort_by(|a, b| {
+/// 並べ替える。keep があれば、先頭の keep 件だけを正しく並べて返す（ORDER BY ... LIMIT）。
+/// 同じ値どうしは元の順（安定な並べ替えと同じ結果）
+fn sort_by_keys<T>(items: Vec<T>, keys: Vec<Vec<Value>>, desc: &[bool], keep: Option<u64>) -> Vec<T> {
+    // 文字は比べる形を先に 1 回だけ作る（比べるたびに作らない）
+    let folded: Vec<Vec<Option<String>>> = keys
+        .iter()
+        .map(|k| k.iter().map(|v| if let Value::Text(s) = v { Some(crate::value::fold(s)) } else { None }).collect())
+        .collect();
+    let cmp = |a: usize, b: usize| -> Ordering {
         for (i, d) in desc.iter().enumerate() {
-            let o = sort_cmp(&a.0[i], &b.0[i]);
+            let o = match (&folded[a][i], &folded[b][i]) {
+                (Some(x), Some(y)) => x.cmp(y),
+                _ => sort_cmp(&keys[a][i], &keys[b][i]),
+            };
             let o = if *d { o.reverse() } else { o };
             if o != Ordering::Equal {
                 return o;
             }
         }
-        Ordering::Equal
-    });
-    pairs.into_iter().map(|(_, t)| t).collect()
+        a.cmp(&b)
+    };
+    let n = items.len();
+    let mut idx: Vec<usize> = (0..n).collect();
+    match keep {
+        Some(k) if (k as usize) < n / 2 => {
+            let k = k as usize;
+            if k == 0 {
+                return Vec::new();
+            }
+            idx.select_nth_unstable_by(k - 1, |&a, &b| cmp(a, b));
+            idx.truncate(k);
+            idx.sort_unstable_by(|&a, &b| cmp(a, b));
+        }
+        _ => idx.sort_unstable_by(|&a, &b| cmp(a, b)),
+    }
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    idx.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
 /// ORDER BY 2・ORDER BY 別名・GROUP BY 別名 を元の式に直す
@@ -294,6 +318,40 @@ enum SrcData {
     Rows(Rows),
     /// 左の行ごとに作る（LATERAL・JSON_TABLE）
     Lateral(Source),
+}
+
+/// 各表で使う列（false の列は読み飛ばす）。None はその表の列を全部読む。
+/// 列の参照をすべて確かめられないとき（* ・相関サブクエリ・窓関数・USING・LATERAL・別名の参照など）は全部読む
+fn needed_columns(s: &Select, srcs: &[Src], full: &Scope, all: bool) -> Vec<Option<Vec<bool>>> {
+    let n = srcs.len();
+    if all || !s.windows.is_empty() || srcs.iter().any(|x| matches!(x.data, SrcData::Lateral(_))) {
+        return vec![None; n];
+    }
+    let mut whole = vec![false; n];
+    for it in &s.items {
+        match it {
+            SelectItem::Wildcard => return vec![None; n],
+            SelectItem::TableWildcard(t) => match srcs.iter().position(|x| x.alias.eq_ignore_ascii_case(t)) {
+                Some(j) => whole[j] = true,
+                None => return vec![None; n],
+            },
+            SelectItem::Expr { .. } => {}
+        }
+    }
+    let mut refs = Vec::new();
+    for e in s.exprs().into_iter().chain(srcs.iter().filter_map(|x| x.on.as_ref())) {
+        if e.has_subquery() || e.has_window() || col_refs(e, full, &mut refs).is_err() {
+            return vec![None; n];
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut off = 0;
+    for (j, src) in srcs.iter().enumerate() {
+        let len = src.scope.cols.len();
+        out.push((!whole[j]).then(|| (0..len).map(|k| refs.contains(&(off + k))).collect()));
+        off += len;
+    }
+    out
 }
 
 /// 2 つの表を結合する
@@ -570,7 +628,8 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
                 .iter()
                 .map(|g| order_w.iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
                 .collect::<Result<Vec<_>>>()?;
-            groups = sort_by_keys(groups, keys, &desc);
+            let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
+            groups = sort_by_keys(groups, keys, &desc, keep);
         }
         out = Vec::with_capacity(groups.len());
         for g in &groups {
@@ -589,7 +648,8 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
                 .iter()
                 .map(|r| order_w.iter().map(|e| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>())
                 .collect::<Result<Vec<_>>>()?;
-            rows = sort_by_keys(rows, keys, &desc);
+            let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
+            rows = sort_by_keys(rows, keys, &desc, keep);
         }
         if !s.distinct {
             rows = apply_limit(rows, s.offset, s.limit);
@@ -773,7 +833,7 @@ impl Database {
                 }
                 keys.push(k);
             }
-            acc = sort_by_keys(acc, keys, &desc);
+            acc = sort_by_keys(acc, keys, &desc, s.limit.map(|l| l.saturating_add(s.offset)));
         }
         Ok((headers, apply_limit(acc, s.offset, s.limit)))
     }
@@ -959,6 +1019,10 @@ impl Database {
             }
         }
 
+        // 使う列だけを読む（文字列の列などを作らずに済む）
+        let fast = !history && !self.rowid_mode && !s.locking;
+        let mut needs = needed_columns(&s, &srcs, &full, !fast || usings.iter().any(|(u, nat)| !u.is_empty() || *nat));
+
         // 3. 1 つの表だけに関わる条件を、その表に先に当てる
         let n = srcs.len();
         let mut nullable = vec![false; n];
@@ -1012,9 +1076,19 @@ impl Database {
         let mut loaded: Vec<Rows> = Vec::with_capacity(n);
         for (j, src) in srcs.iter_mut().enumerate() {
             let cond = and_all(std::mem::take(&mut pushed[j]));
+            let mut cond_applied = false;
             let rows: Rows = match &mut src.data {
                 SrcData::Table { ti, ver } => {
                     let ti = *ti;
+                    // 主キーの列は、REPEATABLE READ で自分の書いた行を見分けるのに使うので読む
+                    if let (Some(nd), Some(pk)) = (needs[j].as_mut(), self.catalog.tables[ti].primary()) {
+                        for &c in &pk.columns {
+                            if let Some(x) = nd.get_mut(c) {
+                                *x = true;
+                            }
+                        }
+                    }
+                    let need = needs[j].as_deref();
                     // REPEATABLE READ で、見る時点より後に変わった表：インデックスには古い版が無いので全件を読む
                     let snap = crate::executor::SNAPSHOT.with(|v| v.get());
                     let stale = snap != 0
@@ -1049,7 +1123,17 @@ impl Database {
                         Version::Current => {
                             let p = plan(t, cond.as_ref());
                             notes.push(describe_plan(t, &p));
-                            fetch(&mut self.pager, t, &p)?
+                            match (&p, &cond) {
+                                // 全件を読むとき：読みながら条件で絞る（合わない行を並べない）
+                                (Plan::Full, Some(c)) if fast => {
+                                    cond_applied = true;
+                                    let scope = &src.scope;
+                                    crate::executor::scan_select(&mut self.pager, t, &Version::Current, need, &mut |vals| {
+                                        Ok(is_true(&eval(c, &Ctx::row(scope, vals, None))?))
+                                    })?
+                                }
+                                _ => crate::executor::fetch_need(&mut self.pager, t, &p, need)?,
+                            }
                         }
                         v => {
                             let p = plan(t, cond.as_ref());
@@ -1108,6 +1192,7 @@ impl Database {
             };
             let rows = match &cond {
                 None => rows,
+                Some(_) if cond_applied => rows,
                 Some(c) => {
                     let mut kept = Vec::new();
                     for r in rows {

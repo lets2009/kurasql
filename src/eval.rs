@@ -73,6 +73,18 @@ impl Scope {
     }
 
     pub fn find(&self, table: Option<&str>, name: &str) -> Result<usize> {
+        // よくある形（ちょうど 1 つ当たる）は、メモリを確保せずに探す
+        let mut hit = None;
+        let mut count = 0;
+        for (i, c) in self.cols.iter().enumerate() {
+            if c.name.eq_ignore_ascii_case(name) && table.is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t))) {
+                count += 1;
+                hit.get_or_insert(i);
+            }
+        }
+        if count == 1 {
+            return Ok(hit.unwrap());
+        }
         let m = self.matches(table, name);
         match m.len() {
             1 => Ok(m[0]),
@@ -377,7 +389,8 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
             }
-            let hit = if exact_mode() { like_exact(&v.to_string(), &p.to_string(), esc) } else { like(&v.to_string(), &p.to_string(), esc) };
+            let (vs, ps) = (text_cow(&v), text_cow(&p));
+            let hit = if exact_mode() { like_exact(&vs, &ps, esc) } else { like(&vs, &ps, esc) };
             Ok(Value::Bool(hit != *negated))
         }
         Expr::InList {
@@ -673,22 +686,51 @@ fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
 
 /// 完全に一致の LIKE（hakodb_exact_compare）：比べる形にしないで照らす
 fn like_exact(s: &str, p: &str, esc: Option<char>) -> bool {
-    like_with(s.chars().collect(), p.chars().collect(), esc)
+    with_pattern(p, esc, true, |toks| like_toks(s.chars(), toks))
 }
 
 /// LIKE（% は 0 文字以上、_ は 1 文字。英字の大小は区別しない。esc の次の文字はそのまま）
 fn like(s: &str, p: &str, esc: Option<char>) -> bool {
-    like_with(crate::value::fold_chars(s).collect(), crate::value::fold(p).chars().collect(), esc)
+    with_pattern(p, esc, false, |toks| like_toks(crate::value::fold_chars(s), toks))
 }
 
-/// LIKE の照らし合わせ（s・p は比べる形にしたもの）
-fn like_with(s: Vec<char>, p: Vec<char>, esc: Option<char>) -> bool {
-    #[derive(PartialEq)]
-    enum T {
-        Lit(char),
-        One,
-        Many,
+/// 文字の値はコピーせずに、それ以外は文字にして
+fn text_cow(x: &Value) -> std::borrow::Cow<'_, str> {
+    match x {
+        Value::Text(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        x => std::borrow::Cow::Owned(x.to_string()),
     }
+}
+
+#[derive(PartialEq, Clone)]
+enum LikeTok {
+    Lit(char),
+    One,
+    Many,
+}
+
+/// 直前に使った LIKE のパターン：(パターン, エスケープ, 完全一致か, 組み立てたもの)
+type LikeCache = Option<(String, Option<char>, bool, Vec<LikeTok>)>;
+
+thread_local! {
+    /// 行ごとにパターンを読み直さない
+    static LIKE_CACHE: RefCell<LikeCache> = const { RefCell::new(None) };
+}
+
+fn with_pattern<R>(p: &str, esc: Option<char>, exact: bool, f: impl FnOnce(&[LikeTok]) -> R) -> R {
+    LIKE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let hit = matches!(&*c, Some((cp, ce, cx, _)) if cp == p && *ce == esc && *cx == exact);
+        if !hit {
+            let chars: Vec<char> = if exact { p.chars().collect() } else { crate::value::fold(p).chars().collect() };
+            *c = Some((p.to_string(), esc, exact, like_tokens(chars, esc)));
+        }
+        f(&c.as_ref().unwrap().3)
+    })
+}
+
+fn like_tokens(p: Vec<char>, esc: Option<char>) -> Vec<LikeTok> {
+    use LikeTok as T;
     let mut toks = Vec::new();
     let mut it = p.into_iter();
     while let Some(c) = it.next() {
@@ -705,6 +747,26 @@ fn like_with(s: Vec<char>, p: Vec<char>, esc: Option<char>) -> bool {
             toks.push(T::Lit(c));
         }
     }
+    toks
+}
+
+/// LIKE の照らし合わせ（s は比べる形にした文字の並び）
+fn like_toks(mut s_it: impl Iterator<Item = char>, toks: &[LikeTok]) -> bool {
+    use LikeTok as T;
+    // よくある形「前方一致」（'abc%'）：先頭だけ比べて打ち切る
+    if let Some(T::Many) = toks.last()
+        && toks[..toks.len() - 1].iter().all(|t| matches!(t, T::Lit(_) | T::One))
+    {
+        for t in &toks[..toks.len() - 1] {
+            match (t, s_it.next()) {
+                (_, None) => return false,
+                (T::Lit(c), Some(x)) if *c != x => return false,
+                _ => {}
+            }
+        }
+        return true;
+    }
+    let s: Vec<char> = s_it.collect();
     let (mut i, mut j) = (0, 0);
     let mut star: Option<usize> = None;
     let mut mark = 0;

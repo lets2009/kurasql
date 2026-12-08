@@ -242,6 +242,33 @@ pub fn delete(pager: &mut Pager, rid: RowId) -> Result<()> {
     Ok(())
 }
 
+/// テーブルの全行を 1 行ずつ f に渡す（行ごとのコピーをしない。ページを 1 枚ずつ写して読む）
+pub fn scan_each(pager: &mut Pager, first: PageId, f: &mut dyn FnMut(RowId, &[u8]) -> Result<()>) -> Result<()> {
+    let mut page = Box::new([0u8; PAGE_SIZE]);
+    let mut pid = first;
+    while pid != 0 {
+        page.copy_from_slice(&pager.page(pid)?[..]);
+        let b = &page[..];
+        let n = get_u16(b, 4) as usize;
+        let next = get_u32(b, 0);
+        for i in 0..n {
+            let (off, len, big) = slot_raw(b, i);
+            if off == 0 {
+                continue;
+            }
+            let rid = RowId { page: pid, slot: i as u16 };
+            if big {
+                let v = whole(pager, b[off..off + len].to_vec(), true)?;
+                f(rid, &v)?;
+            } else {
+                f(rid, &b[off..off + len])?;
+            }
+        }
+        pid = next;
+    }
+    Ok(())
+}
+
 /// テーブルの全行を読む
 pub fn scan(pager: &mut Pager, first: PageId) -> Result<Vec<(RowId, Vec<u8>)>> {
     let mut out = Vec::new();

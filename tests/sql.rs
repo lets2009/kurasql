@@ -613,3 +613,41 @@ UNLOCK TABLES;
     assert_eq!(one(&mut db, "SELECT @@autocommit"), int(0));
     db.execute("SET autocommit = ON").unwrap();
 }
+
+#[test]
+fn like_patterns() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE w (s TEXT)").unwrap();
+    db.execute("INSERT INTO w VALUES ('ガラス'), ('カラス'), ('abc'), ('ABCD'), ('a_c'), ('ab'), (''), ('İstanbul'), ('りんご100%'), (NULL)").unwrap();
+    let n = |db: &mut Database, sql: &str| -> i64 {
+        match one(db, sql) {
+            Value::Int(i) => i,
+            v => panic!("{v:?}"),
+        }
+    };
+    // 前方一致（_ も入る）・半角カナの濁点・ひらがな
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'ｶﾞ%'"), 1);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'が_す%'"), 1);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'ab%'"), 3);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'ab_%'"), 2);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'abcde%'"), 0);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE '%'"), 9);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE ''"), 1);
+    // エスケープ
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'a\\_c'"), 1);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'a!_%' ESCAPE '!'"), 1);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE '%100!%' ESCAPE '!'"), 1);
+    // 途中・後ろ・完全一致
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE '%ラス'"), 2);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE '%B%'"), 4);
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'abc'"), 1);
+    // 小文字にすると 2 文字になる文字
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'i̇st%'"), 1);
+    // 完全に一致の比較・否定・パターンが行ごとに変わる
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s NOT LIKE 'ab%'"), 6);
+    db.execute("SET hakodb_exact_compare = 1").unwrap();
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'ab%'"), 2);
+    db.execute("SET hakodb_exact_compare = 0").unwrap();
+    assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w a, w b WHERE a.s LIKE CONCAT(b.s, '%') AND b.s = 'ab'"), 3);
+}

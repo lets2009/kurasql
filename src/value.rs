@@ -280,17 +280,35 @@ fn fold_one(c: char, next: Option<char>) -> (char, usize) {
 
 /// 比べるための形（大文字・小文字、全角・半角の英数字、ひらがな・カタカナ、半角カナを区別しない）
 pub fn fold_chars(s: &str) -> impl Iterator<Item = char> + '_ {
-    let cs: Vec<char> = s.chars().collect();
-    let mut i = 0;
+    let mut it = s.chars().peekable();
+    let mut extra: Option<std::char::ToLowercase> = None;
     std::iter::from_fn(move || {
-        if i >= cs.len() {
-            return None;
+        if let Some(x) = extra.as_mut() {
+            if let Some(c) = x.next() {
+                return Some(c);
+            }
+            extra = None;
         }
-        let (c, used) = fold_one(cs[i], cs.get(i + 1).copied());
-        i += used;
-        Some(c)
+        let c = it.next()?;
+        // ASCII は速く（よくある）
+        if c.is_ascii() {
+            return Some(c.to_ascii_lowercase());
+        }
+        let (f, used) = fold_one(c, it.peek().copied());
+        if used == 2 {
+            it.next();
+        }
+        // かな・漢字などには大文字・小文字が無いので表を引かない
+        if f.is_ascii() || (0x2E80..=0xFE4F).contains(&(f as u32)) {
+            return Some(f.to_ascii_lowercase());
+        }
+        let mut lo = f.to_lowercase();
+        let first = lo.next();
+        if lo.len() > 0 {
+            extra = Some(lo);
+        }
+        first
     })
-    .flat_map(|c| c.to_lowercase())
 }
 
 /// fold と同じ形にし、それぞれの文字が元の何文字目から来たかも返す（INSTR などの位置用）
@@ -425,6 +443,7 @@ impl Value {
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
         use Value::*;
         match (self, other) {
+            (Int(a), Int(b)) => Some(a.cmp(b)),
             (Null, _) | (_, Null) => None,
             (Text(a), Text(b)) => Some(text_cmp(a, b)),
             (Bool(a), Bool(b)) => Some(a.cmp(b)),
@@ -709,6 +728,11 @@ pub fn encode_row(vals: &[Value]) -> Vec<u8> {
 }
 
 pub fn decode_row(buf: &[u8], ncols: usize) -> Result<Vec<Value>> {
+    decode_row_some(buf, ncols, None)
+}
+
+/// need が false の列は読み飛ばして NULL にする（使わない列の文字列を作らない）
+pub fn decode_row_some(buf: &[u8], ncols: usize, need: Option<&[bool]>) -> Result<Vec<Value>> {
     let corrupt = || DbError::Corrupt("行データを読めません".into());
     let mut p = 0usize;
     let mut vals = Vec::with_capacity(ncols);
@@ -717,8 +741,25 @@ pub fn decode_row(buf: &[u8], ncols: usize) -> Result<Vec<Value>> {
         *p += n;
         Ok(s)
     };
-    for _ in 0..ncols {
+    for col in 0..ncols {
         let tag = take(1, &mut p)?[0];
+        if need.is_some_and(|n| !n.get(col).copied().unwrap_or(true)) {
+            let skip = match tag {
+                0 => 0,
+                1 | 2 | 6..=8 => 8,
+                4 => 1,
+                5 => 17,
+                3 | 9 | 10 => 4 + u32::from_le_bytes(take(4, &mut p)?.try_into().unwrap()) as usize,
+                _ => return Err(corrupt()),
+            };
+            if matches!(tag, 3 | 9 | 10) {
+                take(skip - 4, &mut p)?;
+            } else {
+                take(skip, &mut p)?;
+            }
+            vals.push(Value::Null);
+            continue;
+        }
         let v = match tag {
             0 => Value::Null,
             1 => Value::Int(i64::from_le_bytes(take(8, &mut p)?.try_into().unwrap())),

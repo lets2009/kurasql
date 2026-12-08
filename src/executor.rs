@@ -130,14 +130,51 @@ pub(crate) enum Version {
 
 impl Version {
     pub(crate) fn sees(&self, r: &VRow) -> bool {
+        self.sees_times(r.since, r.until)
+    }
+
+    pub(crate) fn sees_times(&self, since: i64, until: i64) -> bool {
         match self {
-            Version::Current => visible_now(r.since, r.until),
+            Version::Current => visible_now(since, until),
             // 履歴は確定した版だけ（確定していない終わりは、まだ今の行）
-            Version::AsOf(t) => r.since >= 0 && r.since <= *t && (r.until < 0 || *t < r.until),
-            Version::All => r.since >= 0,
+            Version::AsOf(t) => since >= 0 && since <= *t && (until < 0 || *t < until),
+            Version::All => since >= 0,
             Version::Raw => true,
         }
     }
+}
+
+/// 版の時刻だけ先に読む（見えない版は中身を読まない）
+fn times_of(b: &[u8]) -> Result<(i64, i64)> {
+    if b.len() < 16 {
+        return Err(DbError::Corrupt("行の版の情報が足りません".into()));
+    }
+    Ok((i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap())))
+}
+
+/// 全件を読む：見える版の、need の列だけを読み、keep が true の行を返す
+pub(crate) fn scan_select(
+    pager: &mut Pager,
+    t: &TableMeta,
+    ver: &Version,
+    need: Option<&[bool]>,
+    keep: &mut dyn FnMut(&[Value]) -> Result<bool>,
+) -> Result<Vec<VRow>> {
+    let mut out = Vec::new();
+    let ncols = t.columns.len();
+    heap::scan_each(pager, t.first_page, &mut |rid, bytes| {
+        check_interrupt()?;
+        let (since, until) = times_of(bytes)?;
+        if !ver.sees_times(since, until) {
+            return Ok(());
+        }
+        let vals = crate::value::decode_row_some(&bytes[16..], ncols, need)?;
+        if keep(&vals)? {
+            out.push(VRow { rid, since, until, vals });
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// 実行中の文を止めるための印と期限（文を始めるときに execute_statement が置く）
@@ -175,15 +212,7 @@ pub(crate) fn check_interrupt_now() -> Result<()> {
 }
 
 pub(crate) fn scan_versions(pager: &mut Pager, t: &TableMeta, ver: &Version) -> Result<Vec<VRow>> {
-    let mut out = Vec::new();
-    for (rid, bytes) in heap::scan(pager, t.first_page)? {
-        check_interrupt()?;
-        let r = decode_version(rid, &bytes, t.columns.len())?;
-        if ver.sees(&r) {
-            out.push(r);
-        }
-    }
-    Ok(out)
+    scan_select(pager, t, ver, None, &mut |_| Ok(true))
 }
 
 /// 1 つの表の列（history なら見えない列 _since・_until も付ける）
@@ -582,17 +611,22 @@ pub(crate) fn describe_plan(t: &TableMeta, p: &Plan) -> String {
 
 /// 計画に従って今の版を集める（WHERE の残りの条件は呼び出し側で確かめる）
 pub(crate) fn fetch(pager: &mut Pager, t: &TableMeta, p: &Plan) -> Result<Vec<VRow>> {
+    fetch_need(pager, t, p, None)
+}
+
+/// fetch の、使う列だけを読む形
+pub(crate) fn fetch_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Option<&[bool]>) -> Result<Vec<VRow>> {
     let Plan::Index { ix, eq, lo, hi } = p else {
-        return scan_versions(pager, t, &Version::Current);
+        return scan_select(pager, t, &Version::Current, need, &mut |_| Ok(true));
     };
     let ixm = &t.indexes[*ix];
     let rids = index_rids(pager, t, &ixm.columns, ixm.root, eq, lo, hi)?;
     let mut out = Vec::with_capacity(rids.len());
     for rid in rids {
         let bytes = heap::get(pager, rid)?.ok_or_else(|| DbError::Corrupt("インデックスが消えた行を指しています".into()))?;
-        let r = decode_version(rid, &bytes, t.columns.len())?;
-        if visible_now(r.since, r.until) {
-            out.push(r);
+        let (since, until) = times_of(&bytes)?;
+        if visible_now(since, until) {
+            out.push(VRow { rid, since, until, vals: crate::value::decode_row_some(&bytes[16..], t.columns.len(), need)? });
         }
     }
     Ok(out)
