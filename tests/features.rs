@@ -475,3 +475,50 @@ fn old_change_notifications_are_trimmed() {
     assert!(rows.len() <= 12_000 && rows.len() >= 10_000, "{}", rows.len());
     assert_eq!(rows.last().unwrap()[0], Value::Int(12_600));
 }
+
+#[test]
+fn large_values_use_overflow_pages() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE doc (id INT PRIMARY KEY, title VARCHAR(50), body LONGTEXT, img LONGBLOB)").unwrap();
+    // 小さい行と大きい行（1MB）をまぜる
+    db.execute("INSERT INTO doc VALUES (1, 'small', 'a', NULL)").unwrap();
+    db.execute("INSERT INTO doc VALUES (2, 'big', REPEAT('あいう', 350000), REPEAT('x', 200000))").unwrap();
+    db.execute("INSERT INTO doc VALUES (3, 'mid', REPEAT('b', 3000), NULL)").unwrap();
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 2"), int(3_150_000));
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(img) FROM doc WHERE id = 2"), int(200_000));
+    assert_eq!(one(&mut db, "SELECT SUBSTRING(body, 349999 * 3 + 1, 3) FROM doc WHERE id = 2"), text("あいう"));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc WHERE body LIKE 'b%'"), int(1));
+    // 変更すると古い版は履歴に残り、新しい版も読める
+    db.execute("UPDATE doc SET body = CONCAT(body, 'おわり') WHERE id = 2").unwrap();
+    assert_eq!(one(&mut db, "SELECT RIGHT(body, 3) FROM doc WHERE id = 2"), text("おわり"));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc ALL VERSIONS WHERE id = 2"), int(2));
+    // 取り消しでは元に戻る
+    db.execute("BEGIN; UPDATE doc SET body = 'x' WHERE id = 2; DELETE FROM doc WHERE id = 3; ROLLBACK").unwrap();
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 2"), int(3_150_009));
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 3"), int(3000));
+    db.execute("BEGIN; INSERT INTO doc VALUES (9, 'tmp', REPEAT('t', 100000), NULL); ROLLBACK").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc WHERE id = 9"), int(0));
+    // 開き直しても同じ
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 2"), int(3_150_009));
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(img) FROM doc WHERE id = 2"), int(200_000));
+    // 消して、履歴も消して詰めると、ファイルが小さくなる（あふれページも空きに戻る）
+    let before = std::fs::metadata(&f.0).unwrap().len();
+    db.execute("DELETE FROM doc WHERE id = 2; PURGE HISTORY FROM doc; VACUUM").unwrap();
+    let after = std::fs::metadata(&f.0).unwrap().len();
+    assert!(after * 10 < before, "{before} → {after}");
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc"), int(2));
+    // 空いたページを使って、また大きな値を書ける
+    db.execute("INSERT INTO doc VALUES (4, 'again', REPEAT('z', 500000), NULL)").unwrap();
+    db.execute("ALTER TABLE doc ADD COLUMN memo TEXT").unwrap();
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 4"), int(500_000));
+    db.execute("OPTIMIZE TABLE doc").unwrap();
+    assert_eq!(one(&mut db, "SELECT OCTET_LENGTH(body) FROM doc WHERE id = 4"), int(500_000));
+    // 上限を超える行はエラー
+    assert_eq!(one(&mut db, "SELECT REPEAT('q', 70000000) IS NULL"), Value::Bool(true));
+    let e = db.execute("INSERT INTO doc VALUES (5, 'huge', REPEAT('q', 40000000), REPEAT('r', 40000000), NULL)").unwrap_err();
+    assert!(e.to_string().contains("大きすぎ"), "{e}");
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc"), int(3));
+}

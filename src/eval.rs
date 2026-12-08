@@ -1572,8 +1572,13 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             if any_null {
                 return Ok(Value::Null);
             }
-            let n = int_arg(name, &vals[1])?.clamp(0, 1_000_000) as usize;
-            Ok(Value::Text(vals[0].to_string().repeat(n)))
+            // MySQL と同じく、結果が max_allowed_packet（64MB）を超えるなら NULL
+            let n = int_arg(name, &vals[1])?.max(0) as usize;
+            let s = vals[0].to_string();
+            if s.len().saturating_mul(n) > crate::heap::MAX_ROW {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Text(s.repeat(n)))
         }
         "CONCAT" => {
             if any_null {

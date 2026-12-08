@@ -132,22 +132,37 @@ impl Client {
         }
     }
 
+    /// 16MB を超える返事は、いくつかのパケットに分かれて届く
     fn read(&mut self) -> Vec<u8> {
-        let mut h = [0u8; 4];
-        self.s.read_exact(&mut h).unwrap();
-        let n = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
-        self.seq = h[3].wrapping_add(1);
-        let mut b = vec![0u8; n];
-        self.s.read_exact(&mut b).unwrap();
-        b
+        let mut out = Vec::new();
+        loop {
+            let mut h = [0u8; 4];
+            self.s.read_exact(&mut h).unwrap();
+            let n = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
+            self.seq = h[3].wrapping_add(1);
+            let start = out.len();
+            out.resize(start + n, 0);
+            self.s.read_exact(&mut out[start..]).unwrap();
+            if n < 0xFFFFFF {
+                return out;
+            }
+        }
     }
 
     fn write(&mut self, b: &[u8]) {
-        let mut h = (b.len() as u32).to_le_bytes();
-        h[3] = self.seq;
-        self.seq = self.seq.wrapping_add(1);
-        self.s.write_all(&h).unwrap();
-        self.s.write_all(b).unwrap();
+        let mut rest = b;
+        loop {
+            let n = rest.len().min(0xFFFFFF);
+            let mut h = (n as u32).to_le_bytes();
+            h[3] = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+            self.s.write_all(&h).unwrap();
+            self.s.write_all(&rest[..n]).unwrap();
+            rest = &rest[n..];
+            if n < 0xFFFFFF {
+                return;
+            }
+        }
     }
 
     /// 返事を 1 つ読む。続きがあるか（SERVER_MORE_RESULTS_EXISTS）も返す
@@ -673,4 +688,20 @@ fn admin_web_ui() {
     let r = req("GET", "/api/table?name=t", "", &cookie, false);
     assert!(r.contains("\"rows\": [[2, 30]]"), "{r}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn large_values_over_16mb() {
+    let (port, _dir) = start("", Duration::from_secs(5));
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("CREATE TABLE f (id INT PRIMARY KEY, data LONGBLOB)");
+    // 20MB の値を SQL の文で送る（パケットが 2 つに分かれる）
+    let big: String = (0..20_000_000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let r = c.one(&format!("INSERT INTO f VALUES (1, '{big}')"));
+    assert!(matches!(r, Reply::Ok { affected: 1, .. }), "{r:?}");
+    assert_eq!(c.value("SELECT OCTET_LENGTH(data) FROM f").as_deref(), Some("20000000"));
+    // 読み出しも 16MB を超える
+    let got = c.value("SELECT data FROM f WHERE id = 1").unwrap();
+    assert!(got == big, "長さ {}", got.len());
+    assert_eq!(c.value("SELECT 1").as_deref(), Some("1"));
 }
