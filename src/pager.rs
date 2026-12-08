@@ -66,10 +66,12 @@ const WAL2_MAGIC: &[u8; 8] = b"HAKOWAL2";
 const WAL2_HEAD: usize = 8 + 8 + 4;
 /// 今の形の WAL の記録：目印 8 + 通し番号 8 + 中身の長さ 4 + 項目の数 4 + 項目… + WAL_END 8 + チェックサム 8。
 /// 項目：ページ番号 4 + 種類 1（0 = ページ丸ごと 4096、1 = 差分：範囲の数 2 +（位置 2 + 長さ 2 + バイト）…）。
-/// 差分は、同じ WAL ファイルの前の記録にそのページの丸ごとがあるときだけ使う
-/// （本体のページが書きかけで壊れていても、丸ごとから戻せる。PostgreSQL の full_page_writes と同じ考え）
+/// 差分は「その範囲の新しいバイト」なので、本体のページがチェックポイント以降のどの版でも、順に当てれば最新になる。
+/// 書きかけで壊れたページは、本体に書く前に -dblwr に書いて同期しておく写し（ダブルライト。InnoDB と同じ考え）から戻す
 const WAL3_MAGIC: &[u8; 8] = b"HAKOWAL3";
 const WAL3_HEAD: usize = 8 + 8 + 4 + 4;
+/// ダブルライトの写し：目印 8 + ページ数 4 +（ページ番号 4 + ページ）… + チェックサム 8
+const DBLWR_MAGIC: &[u8; 8] = b"HAKODBLW";
 /// WAL がこれを超えたらチェックポイント
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
@@ -240,8 +242,6 @@ pub struct Pager {
     group: Option<Arc<GroupSync>>,
     /// この確定の前の中身（変えたページの、最初に変える前。差分を作るため）
     before: HashMap<PageId, Box<PageBuf>>,
-    /// 今の WAL ファイルに丸ごとを書いたページ（これらは差分で書ける）
-    logged: HashSet<PageId>,
     /// 前の確定で書いたヘッダー（差分を作るため）
     last_hdr: Option<Box<PageBuf>>,
 }
@@ -307,7 +307,6 @@ impl Pager {
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
-            logged: HashSet::default(),
             last_hdr: None,
         };
         p.recover()?;
@@ -339,6 +338,39 @@ impl Pager {
     }
 
     /// 前回、確定の途中で落ちていたら WAL から本体を直す
+    /// ダブルライトの写し（本体へまとめて書く前に、同じページをここに書いて同期する）
+    fn dblwr_path(&self) -> PathBuf {
+        let mut p = self.wal_path.clone().into_os_string();
+        let s = p.to_string_lossy().trim_end_matches("-wal").to_string();
+        p.clear();
+        p.push(s);
+        p.push("-dblwr");
+        PathBuf::from(p)
+    }
+
+    /// ダブルライトの写しが完全なら、そのページを本体に書き戻す（書きかけで壊れたページを直す）
+    fn restore_dblwr(&mut self) -> Result<()> {
+        let d = match std::fs::read(self.dblwr_path()) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        const REC: usize = 4 + PAGE_SIZE;
+        if d.len() < 12 + 8 || &d[..8] != DBLWR_MAGIC {
+            return Ok(());
+        }
+        let n = get_u32(&d, 8) as usize;
+        let body = 12 + n * REC;
+        if d.len() != body + 8 || sum64(&d[..body]) != u64::from_le_bytes(d[body..body + 8].try_into().unwrap()) {
+            // 写しを書いている途中で落ちた：本体にはまだ書いていないので、そのままでよい
+            return Ok(());
+        }
+        for c in d[12..body].chunks(REC) {
+            self.file.write_all_at(&c[4..], get_u32(c, 0) as u64 * PAGE_SIZE as u64)?;
+        }
+        Ok(())
+    }
+
     fn wal_path2(&self) -> PathBuf {
         let mut p = self.wal_path.clone().into_os_string();
         p.push("2");
@@ -346,6 +378,7 @@ impl Pager {
     }
 
     fn recover(&mut self) -> Result<()> {
+        self.restore_dblwr()?;
         let mut datas = Vec::new();
         for wp in [self.wal_path.clone(), self.wal_path2()] {
             match std::fs::read(&wp) {
@@ -407,7 +440,7 @@ impl Pager {
             }
             self.file.sync_all()?;
         }
-        for wp in [self.wal_path.clone(), self.wal_path2()] {
+        for wp in [self.wal_path.clone(), self.wal_path2(), self.dblwr_path()] {
             if let Ok(w) = OpenOptions::new().write(true).open(&wp) {
                 w.set_len(0)?;
                 w.sync_all()?;
@@ -442,7 +475,6 @@ impl Pager {
         self.wal_active = 1 - self.wal_active;
         self.wal_len = 0;
         // 新しい WAL には、どのページもまず丸ごと書く
-        self.logged.clear();
         self.last_hdr = None;
         let data = self.file.clone();
         self.ckpt = Some(std::thread::spawn(move || {
@@ -488,13 +520,16 @@ impl Pager {
         }
         self.flush_unflushed()?;
         self.file.sync_all()?;
+        // 本体が届いたので、ダブルライトの写しも要らない
+        if let Ok(d) = OpenOptions::new().write(true).open(self.dblwr_path()) {
+            d.set_len(0)?;
+        }
         for w in &self.wal {
             w.set_len(0)?;
             // 空にしたことも届けておく（届かないまま新しい記録を足すと、古い記録が後ろに残ることがある）
             w.sync_all()?;
         }
         self.wal_len = 0;
-        self.logged.clear();
         self.last_hdr = None;
         self.wal_unsynced.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(g) = &self.group {
@@ -598,6 +633,21 @@ impl Pager {
         }
         let mut ids: Vec<PageId> = m.keys().copied().collect();
         ids.sort_unstable();
+        // まずダブルライトの写しに書いて同期する（本体のページが書きかけで壊れても、ここから戻せる）
+        {
+            let mut d = Vec::with_capacity(12 + ids.len() * (4 + PAGE_SIZE) + 8);
+            d.extend_from_slice(DBLWR_MAGIC);
+            d.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            for id in &ids {
+                d.extend_from_slice(&id.to_le_bytes());
+                d.extend_from_slice(&m[id][..]);
+            }
+            let sum = sum64(&d);
+            d.extend_from_slice(&sum.to_le_bytes());
+            let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(self.dblwr_path())?;
+            f.write_all(&d)?;
+            f.sync_data()?;
+        }
         let mut i = 0;
         let mut buf = Vec::new();
         while i < ids.len() {
@@ -720,7 +770,6 @@ impl Pager {
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
-            logged: HashSet::default(),
             last_hdr: None,
         };
         p.read_header()?;
@@ -824,9 +873,7 @@ impl Pager {
         self.note(id);
         if self.dirty.insert(id) {
             // 確定済みの中身を控える（WAL に差分で書くため）
-            if self.logged.contains(&id) {
-                self.before.insert(id, self.cache[&id].clone());
-            }
+            self.before.insert(id, self.cache[&id].clone());
         }
         Ok(self.cache.get_mut(&id).unwrap())
     }
@@ -964,13 +1011,10 @@ impl Pager {
         w.extend_from_slice(&0u32.to_le_bytes()); // 中身の長さ（後で書く）
         w.extend_from_slice(&(ids.len() as u32 + 1).to_le_bytes());
         let hdr_before = self.last_hdr.take();
-        put_entry(&mut w, 0, &hdr[..], if self.logged.contains(&0) { hdr_before.as_deref().map(|b| &b[..]) } else { None });
-        self.logged.insert(0);
+        put_entry(&mut w, 0, &hdr[..], hdr_before.as_deref().map(|b| &b[..]));
         self.last_hdr = Some(hdr.clone());
         for id in &ids {
-            let before = if self.logged.contains(id) { self.before.get(id).map(|b| &b[..]) } else { None };
-            put_entry(&mut w, *id, &self.cache[id][..], before);
-            self.logged.insert(*id);
+            put_entry(&mut w, *id, &self.cache[id][..], self.before.get(id).map(|b| &b[..]));
         }
         self.before.clear();
         let body = (w.len() - WAL3_HEAD) as u32;

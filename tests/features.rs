@@ -24,6 +24,7 @@ impl TempFile {
         let _ = std::fs::remove_file(&self.0);
         let _ = std::fs::remove_file(self.wal());
         let _ = std::fs::remove_file(format!("{}2", self.wal().display()));
+        let _ = std::fs::remove_file(format!("{}-dblwr", self.0.display()));
     }
 }
 impl Drop for TempFile {
@@ -732,4 +733,29 @@ fn deferred_page_writes_survive_crashes() {
     assert_eq!(std::fs::metadata(f.wal()).unwrap().len(), 0);
     let mut db = Database::open(&f.0).unwrap();
     assert_eq!(one(&mut db, "SELECT v FROM t WHERE id = 500"), text("z"));
+}
+
+#[test]
+fn torn_doublewrite_falls_back_to_the_wal() {
+    // ダブルライトの写しを書いている途中で落ちた（写しが欠けていて、本体は古いまま）：WAL の差分から戻る
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    let vals: Vec<String> = (0..2000).map(|i| format!("({i}, 0)")).collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    db.checkpoint().unwrap();
+    let old = std::fs::read(&f.0).unwrap();
+    for k in 1..=5 {
+        db.execute(&format!("UPDATE t SET v = v + {k} WHERE id % 3 = 0")).unwrap();
+    }
+    db.flush_pages().unwrap();
+    db.simulate_crash();
+    let dblwr = PathBuf::from(format!("{}-dblwr", f.0.display()));
+    let d = std::fs::read(&dblwr).unwrap();
+    assert!(d.len() > 4096);
+    std::fs::write(&dblwr, &d[..d.len() / 2]).unwrap();
+    std::fs::write(&f.0, &old).unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT SUM(v) FROM t"), int(667 * 15));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(2000));
 }
