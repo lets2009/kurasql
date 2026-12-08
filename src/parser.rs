@@ -371,6 +371,16 @@ impl Parser {
             }
             return Ok(Statement::Revoke { privs, level, users });
         }
+        // LOCK TABLES・UNLOCK TABLES（mysqldump の出力にある）、LOCK INSTANCE FOR BACKUP は何もしない。
+        // 書き込みどうしは行のロックで守られている
+        if (self.is_kw("LOCK") && (self.is_kw_at(1, "TABLES") || self.is_kw_at(1, "TABLE") || self.is_kw_at(1, "INSTANCE")))
+            || self.is_kw("UNLOCK")
+        {
+            while !matches!(self.peek(), Token::Semi | Token::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Set(Vec::new()));
+        }
         if self.eat_kw("FLUSH") {
             // FLUSH PRIVILEGES などは何もしない
             while !matches!(self.peek(), Token::Semi | Token::Eof) {
@@ -421,6 +431,14 @@ impl Parser {
                 None
             };
             return Ok(Statement::WaitChanges { since, timeout: t });
+        }
+        if self.is_kw("BACKUP") && self.is_kw_at(1, "TO") {
+            self.advance();
+            self.advance();
+            return match self.advance() {
+                Token::Str(s) => Ok(Statement::Backup(s)),
+                t => syntax_err(format!("BACKUP TO の後はファイル名を '...' で書いてください（'{t}'）")),
+            };
         }
         if self.eat_kw("VACUUM") {
             return Ok(Statement::Maintain { op: "OPTIMIZE".into(), tables: Vec::new() });
@@ -649,12 +667,31 @@ impl Parser {
         if self.eat_kw("WARNINGS") {
             return Ok(Statement::ShowWarnings);
         }
+        // SHOW TABLE STATUS：information_schema.TABLES から MySQL と同じ列名で返す
+        if self.is_kw("TABLE") && self.is_kw_at(1, "STATUS") {
+            self.advance();
+            self.advance();
+            from_db(self)?;
+            let sql = "SELECT TABLE_NAME AS Name, ENGINE AS Engine, VERSION AS Version, ROW_FORMAT AS Row_format, \
+                TABLE_ROWS AS `Rows`, AVG_ROW_LENGTH AS Avg_row_length, DATA_LENGTH AS Data_length, 0 AS Max_data_length, \
+                INDEX_LENGTH AS Index_length, 0 AS Data_free, AUTO_INCREMENT AS `Auto_increment`, CREATE_TIME AS Create_time, \
+                UPDATE_TIME AS Update_time, NULL AS Check_time, TABLE_COLLATION AS `Collation`, NULL AS `Checksum`, \
+                '' AS Create_options, TABLE_COMMENT AS `Comment` FROM information_schema.TABLES ORDER BY TABLE_NAME";
+            let mut p = Parser { toks: tokenize(sql)?, pos: 0, params: 0 };
+            return Ok(Statement::Select(Box::new(p.select()?)));
+        }
         if self.eat_kw("CHANGES") {
             let since = if self.eat_kw("SINCE") { Some(self.uint()?) } else { None };
             return Ok(Statement::ShowChanges(since));
         }
+        // SHOW FUNCTION STATUS・SHOW PROCEDURE STATUS（hakodb にはまだ無いので空）
+        if (self.is_kw("FUNCTION") || self.is_kw("PROCEDURE")) && self.is_kw_at(1, "STATUS") {
+            self.advance();
+            self.advance();
+            return Ok(Statement::Select(Box::new(Parser::empty_select())));
+        }
         if self.eat_kw("ERRORS") || self.eat_kw("STATUS") || self.eat_kw("ENGINES")
-            || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS")
+            || self.eat_kw("PROCESSLIST") || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
         {
             // 中身の無い結果を返すだけ
             from_db(self)?;
@@ -1333,6 +1370,12 @@ impl Parser {
 
     fn alter_table(&mut self) -> Result<Statement> {
         let table = self.table_name()?;
+        // DISABLE KEYS・ENABLE KEYS（mysqldump の出力にある）は何もしない
+        if (self.is_kw("DISABLE") || self.is_kw("ENABLE")) && self.is_kw_at(1, "KEYS") {
+            self.advance();
+            self.advance();
+            return Ok(Statement::Set(Vec::new()));
+        }
         let mut actions = Vec::new();
         loop {
             let a = if self.eat_kw("ADD") {
@@ -1733,12 +1776,19 @@ impl Parser {
             return Ok(s);
         }
         self.expect_kw("SELECT")?;
-        let distinct = if self.eat_kw("DISTINCT") {
-            true
-        } else {
-            self.eat_kw("ALL");
-            false
-        };
+        // DISTINCT・ALL と、結果に関係しない修飾語（SQL_NO_CACHE など。mysqldump が使う）
+        let mut distinct = false;
+        loop {
+            if self.eat_kw("DISTINCT") || self.eat_kw("DISTINCTROW") {
+                distinct = true;
+            } else if !(self.eat_kw("ALL")
+                || ["SQL_NO_CACHE", "SQL_CACHE", "HIGH_PRIORITY", "STRAIGHT_JOIN", "SQL_SMALL_RESULT", "SQL_BIG_RESULT", "SQL_BUFFER_RESULT"]
+                    .iter()
+                    .any(|k| self.eat_kw(k)))
+            {
+                break;
+            }
+        }
         let mut items = Vec::new();
         loop {
             let qualified_star = matches!(self.peek(), Token::Ident(_) | Token::QIdent(_))
@@ -2444,6 +2494,16 @@ impl Parser {
             Token::Ident(s) => {
                 self.advance();
                 let up = s.to_ascii_uppercase();
+                // 文字コードの指定 _binary '...'・_utf8mb4 '...'（mysqldump の出力にある）
+                if up.starts_with('_') && matches!(self.peek(), Token::Str(_) | Token::Hex(_)) {
+                    return Ok(Expr::Literal(match (self.advance(), up == "_BINARY") {
+                        (Token::Str(v), true) => Value::Blob(crate::lexer::raw_bytes(&v)),
+                        (Token::Str(v), false) => Value::Text(v),
+                        (Token::Hex(b), true) => Value::Blob(b),
+                        (Token::Hex(b), false) => Value::Text(String::from_utf8_lossy(&b).into_owned()),
+                        _ => unreachable!(),
+                    }));
+                }
                 match up.as_str() {
                     "NULL" => return Ok(Expr::Literal(Value::Null)),
                     "TRUE" => return Ok(Expr::Literal(Value::Bool(true))),

@@ -46,6 +46,8 @@ pub enum Statement {
     ShowChanges(Option<u64>),
     /// WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]
     WaitChanges { since: Option<u64>, timeout: Option<f64> },
+    /// BACKUP TO 'ファイル'（動かしたまま、確定済みの内容を写す）
+    Backup(String),
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
     Maintain { op: String, tables: Vec<String> },
     ShowVariables,
@@ -448,7 +450,8 @@ impl Statement {
             | Statement::ShowCreateView(_)
             | Statement::ShowColumns(_)
             | Statement::ShowIndex(_)
-            | Statement::Describe(_) => true,
+            | Statement::Describe(_)
+            | Statement::Backup(_) => true,
             Statement::ShowFiltered(inner, _) | Statement::Explain(inner) => inner.is_read_only(),
             Statement::Maintain { op, .. } => op != "OPTIMIZE",
             _ => false,

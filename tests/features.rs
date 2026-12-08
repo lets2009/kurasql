@@ -522,3 +522,40 @@ fn large_values_use_overflow_pages() {
     assert!(e.to_string().contains("大きすぎ"), "{e}");
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM doc"), int(3));
 }
+
+#[test]
+fn backup_to_file() {
+    let f = TempFile::new();
+    let b = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20), body LONGTEXT, INDEX (name))").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'a', REPEAT('x', 100000)), (2, 'b', 'y')").unwrap();
+    db.execute("UPDATE t SET name = 'c' WHERE id = 2").unwrap();
+    // 確定していないトランザクションの行は、写しには入らない
+    db.execute("BEGIN; INSERT INTO t VALUES (3, 'pending', 'z'); UPDATE t SET name = 'zz' WHERE id = 1").unwrap();
+    let out = db.execute(&format!("BACKUP TO '{}'", b.0.display())).unwrap().pop().unwrap();
+    match out {
+        Output::Rows { columns, rows } => {
+            assert_eq!(columns, vec!["file", "bytes", "seconds"]);
+            assert_eq!(rows[0][1], int(std::fs::metadata(&b.0).unwrap().len() as i64));
+        }
+        o => panic!("{o:?}"),
+    }
+    // 同じ名前には上書きしない
+    assert!(db.execute(&format!("BACKUP TO '{}'", b.0.display())).is_err());
+    db.execute("COMMIT").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(3));
+    // 写しを開くと、写した時点の確定済みの内容（履歴も）
+    let mut copy = Database::open(&b.0).unwrap();
+    assert_eq!(one(&mut copy, "SELECT COUNT(*) FROM t"), int(2));
+    assert_eq!(one(&mut copy, "SELECT name FROM t WHERE id = 1"), text("a"));
+    assert_eq!(one(&mut copy, "SELECT id FROM t WHERE name = 'c'"), int(2));
+    assert_eq!(one(&mut copy, "SELECT OCTET_LENGTH(body) FROM t WHERE id = 1"), int(100_000));
+    assert_eq!(one(&mut copy, "SELECT COUNT(*) FROM t ALL VERSIONS WHERE id = 2"), int(2));
+    // 写しはそのまま使える
+    copy.execute("INSERT INTO t VALUES (10, 'new', '')").unwrap();
+    assert_eq!(one(&mut copy, "SELECT COUNT(*) FROM t"), int(3));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE id = 10"), int(0));
+    // 文の誤り
+    assert!(db.execute("BACKUP TO t").is_err());
+}

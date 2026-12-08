@@ -102,12 +102,56 @@ impl fmt::Display for Token {
     }
 }
 
+/// UTF-8 として読めないバイトを置く文字の先頭（私用の面の終わり近く）。
+/// mysqldump の _binary '...' のように、SQL の文の中にバイナリの値がそのまま入っていることがあるため
+const RAW_BASE: u32 = 0x10FE00;
+
+/// 受け取った SQL のバイト列を文字列にする。UTF-8 として読めないバイトは、1 バイトずつ私用の文字に置く
+pub fn decode_sql(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    let mut rest = b;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let ok = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&rest[..ok]).unwrap_or_default());
+                let bad = e.error_len().unwrap_or(rest.len() - ok);
+                for &x in &rest[ok..ok + bad] {
+                    out.push(char::from_u32(RAW_BASE + x as u32).unwrap_or('\u{FFFD}'));
+                }
+                rest = &rest[ok + bad..];
+            }
+        }
+    }
+}
+
+/// decode_sql の逆：私用の文字に置いたバイトを元に戻す（バイナリの値に入れるとき）
+pub fn raw_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let u = c as u32;
+        if (RAW_BASE..RAW_BASE + 256).contains(&u) {
+            out.push((u - RAW_BASE) as u8);
+        } else {
+            let mut b = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        }
+    }
+    out
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     let cs: Vec<char> = src.chars().collect();
     let n = cs.len();
     let mut i = 0;
     let mut out = Vec::new();
     let at = |k: usize| -> char { if k < n { cs[k] } else { '\0' } };
+    // 版つきコメント /*!40101 ... */ の中にいるか（中身は SQL として読む。mysqldump が使う）
+    let mut in_versioned = false;
 
     while i < n {
         let c = cs[i];
@@ -121,6 +165,29 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
             continue;
+        }
+        if in_versioned && c == '*' && at(i + 1) == '/' {
+            in_versioned = false;
+            i += 2;
+            continue;
+        }
+        // /*!版 ... */：MySQL の版が「版」以上なら中身を実行する（hakodb は 8.0.36 として振る舞う）
+        if c == '/' && at(i + 1) == '*' && at(i + 2) == '!' && !in_versioned {
+            let mut j = i + 3;
+            while j < n && j < i + 9 && cs[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits: String = cs[i + 3..j].iter().collect();
+            let ok = match digits.len() {
+                0 => true,
+                5 | 6 => digits.parse::<u32>().is_ok_and(|v| v <= 80036),
+                _ => false,
+            };
+            if ok {
+                in_versioned = true;
+                i = j;
+                continue;
+            }
         }
         if c == '/' && at(i + 1) == '*' {
             i += 2;

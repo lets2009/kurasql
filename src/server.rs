@@ -1224,7 +1224,7 @@ impl Conn {
                     }
                 }
                 0x03 => {
-                    let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+                    let sql = crate::lexer::decode_sql(&pkt[1..]);
                     self.handle_query(&sql)?;
                 }
                 0x04 => self.handle_field_list(&pkt)?,
@@ -1234,7 +1234,7 @@ impl Conn {
                 }
                 0x0e => self.send_ok(0, 0, false)?,
                 0x16 => {
-                    let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+                    let sql = crate::lexer::decode_sql(&pkt[1..]);
                     self.handle_prepare(&sql)?;
                 }
                 0x17 => self.handle_execute(&pkt)?,

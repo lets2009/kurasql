@@ -335,6 +335,20 @@ impl Database {
             }
             Statement::Listen(t) => self.listen(t),
             Statement::Unlisten(t) => self.unlisten(t),
+            Statement::Backup(ref dest) => {
+                self.check_privileges(&stmt)?;
+                let t0 = std::time::Instant::now();
+                let dest = std::path::PathBuf::from(dest);
+                let bytes = self.pager.copy_to(&dest)?;
+                Ok(Output::Rows {
+                    columns: vec!["file".into(), "bytes".into(), "seconds".into()],
+                    rows: vec![vec![
+                        Value::Text(dest.display().to_string()),
+                        Value::Int(bytes as i64),
+                        Value::Real((t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+                    ]],
+                })
+            }
             Statement::ShowChanges(since) | Statement::WaitChanges { since, .. } => {
                 if let Some(n) = since {
                     self.session.seen = n;

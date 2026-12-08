@@ -512,14 +512,20 @@ fn finish(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, sub: Su
             })
             .collect();
         let gstr: Vec<String> = gexprs.iter().map(|g| g.to_string()).collect();
-        for (_, e) in &outs {
-            check_grouped(e, scope, &gidx, &gstr)?;
-        }
-        if let Some(h) = &having {
-            check_grouped(h, scope, &gidx, &gstr)?;
-        }
-        for e in &order {
-            check_grouped(e, scope, &gidx, &gstr)?;
+        // sql_mode に ONLY_FULL_GROUP_BY が無ければ（mysqldump は '' にする）、MySQL と同じく確かめない
+        let strict = crate::eval::SYS_VARS.with(|m| {
+            m.borrow().get("sql_mode").is_none_or(|v| v.to_string().to_uppercase().contains("ONLY_FULL_GROUP_BY"))
+        });
+        if strict {
+            for (_, e) in &outs {
+                check_grouped(e, scope, &gidx, &gstr)?;
+            }
+            if let Some(h) = &having {
+                check_grouped(h, scope, &gidx, &gstr)?;
+            }
+            for e in &order {
+                check_grouped(e, scope, &gidx, &gstr)?;
+            }
         }
 
         let mut groups: Vec<Rows> = Vec::new();

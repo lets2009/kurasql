@@ -52,6 +52,19 @@ HAKODB_PASSWORD=himitsu ./target/release/hakodb serve app.hdb --port 3306 --http
 - 既定は `127.0.0.1` だけ。ほかのマシンから開くとき（`--http-bind 0.0.0.0`）は、MySQL の口と同じ証明書で HTTPS になる
 - 外部のライブラリは使わない（HTTP も Rust の標準だけ）。クッキーは `HttpOnly`・`SameSite=Strict`、書き換えの要求は専用のヘッダーが無いと断る
 
+### バックアップ
+
+```sql
+BACKUP TO '/var/backups/app-20261208.hdb';   -- 動かしたまま、確定済みの内容を 1 つのファイルに写す
+```
+
+- ほかの接続の書き込みを止めずに写す（写している間に確定したものは入らない。確定していないトランザクションの変更も入らない）。履歴もそのまま入る
+- 写しはそのまま hakodb のファイルとして開ける（戻すときは、サーバーを止めて元のファイルと置き換える）
+- 同じ名前のファイルがあれば上書きしない。サーバーの上にファイルを書くので、`SELECT` と `FILE` の権限（`*.*`）が要る
+- MySQL の `mysqldump` でも書き出せる（`mysqldump -h ... -u root データベース名`・`--single-transaction`・`--hex-blob`・`--routines`・`--triggers`・`--events`・`--databases 名前`）。書き出したものは hakodb にも MySQL 8.0 にも戻せる（逆に MySQL で書き出したものも hakodb に戻せる）
+  - `--all-databases` は空になる（mysqldump は `mysql` データベースが見つかるまで書き出さない作りで、hakodb は 1 ファイル 1 データベースのため）。データベース名を指定して使う
+  - Docker の中の `mysql`・`mysqldump` は、文字コードを決められずに日本語の最後のバイトを削ることがある（本物の MySQL でも同じ）。`--default-character-set=utf8mb4` を付ける
+
 ### 日本語で問い合わせる（別のツール）
 
 「商品から値段が100円以下のものを先頭10件出して」のような日本語のお願いを SQL に直すツールは、
@@ -120,7 +133,8 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
 | 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
-| 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ） |
+| 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ）、`BACKUP TO 'ファイル'`（動かしたままのバックアップ） |
+| mysqldump の形 | 版つきコメント `/*!40101 ... */`（8.0.36 以下の版の中身を実行）、`_binary '...'`・`_utf8mb4 '...'`（SQL の文の中のバイナリのバイトもそのまま受け取る）、`SHOW TABLE STATUS`、ビューへの `SHOW CREATE TABLE`・`SHOW FIELDS`、`SELECT SQL_NO_CACHE` などの修飾語、`LOCK TABLES`・`UNLOCK TABLES`・`ALTER TABLE ... DISABLE KEYS`（受け付けるだけ）、`information_schema.FILES`・`COLUMN_STATISTICS`（空）、`SET 変数 = 名前`（`SET character_set_client = utf8mb4`） |
 | hakodb 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES [SINCE 番号]`・`WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]`、ファイルにも残す）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
@@ -154,7 +168,9 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
 - 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割るとエラー（MySQL は NULL）
-- `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ）
+- `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ。`SET sql_mode = ''` など `ONLY_FULL_GROUP_BY` を外すと、MySQL と同じく確かめない）
+- `LOCK TABLES`・`UNLOCK TABLES` は受け付けるだけ（書き込みどうしは行のロックで守る）
+- `TIME(3)`・`DATETIME(2)` などの小数は、値は桁で丸めるが、表示は 6 桁（MySQL は指定の桁）
 - `USING`・`NATURAL` で重なった列は左の表の値を使う（`RIGHT`・`FULL` では右の値にならない）
 
 ## 履歴の使い方（hakodb 独自）

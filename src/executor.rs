@@ -821,7 +821,14 @@ impl Database {
                 })
             }
             Statement::Describe(name) => self.describe(&name),
+            // ビューなら SHOW CREATE VIEW と同じ（MySQL と同じ。mysqldump が使う）
+            Statement::ShowCreateTable(name) if self.catalog.views.iter().any(|v| v.name.eq_ignore_ascii_case(&name)) => {
+                self.show_create_view(&name)
+            }
             Statement::ShowCreateTable(name) => self.show_create_table(&name),
+            Statement::ShowColumns(name) if self.catalog.views.iter().any(|v| v.name.eq_ignore_ascii_case(&name)) => {
+                self.show_view_columns(&name)
+            }
             Statement::ShowColumns(name) => self.show_columns(&name),
             Statement::ShowIndex(name) => self.show_index(&name),
             Statement::CreateIndex { name, table, columns, unique } => self.create_index(name, &table, columns, unique),
@@ -844,7 +851,7 @@ impl Database {
             Statement::Truncate(name) => self.truncate(&name),
             Statement::Explain(inner) => self.explain(*inner),
             Statement::PurgeHistory { table, before } => self.purge_history(&table, before),
-            Statement::Listen(_) | Statement::Unlisten(_) | Statement::ShowChanges(_) | Statement::WaitChanges { .. } => {
+            Statement::Listen(_) | Statement::Unlisten(_) | Statement::ShowChanges(_) | Statement::WaitChanges { .. } | Statement::Backup(_) => {
                 exec_err("LISTEN・SHOW CHANGES はここでは使えません")
             }
             Statement::Begin { .. }

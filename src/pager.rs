@@ -542,6 +542,43 @@ impl Pager {
         Ok(())
     }
 
+    /// 確定済みの内容を、別のファイルにそのまま写す（動かしたままのバックアップ）。
+    /// 確定していないトランザクションの版は、開くときに掃除されるので写しには残らない。
+    /// 書き込み側の io_lock の読み取りの鍵を持って呼ぶこと（確定の反映と重ならないように）。
+    /// 写し終わるまでは仮の名前で書き、最後に名前を変える。写したバイト数を返す
+    pub fn copy_to(&self, dest: &Path) -> Result<u64> {
+        if dest.exists() {
+            return Err(DbError::Exec(format!("{} はすでにあります（上書きはしません）", dest.display())));
+        }
+        // ファイルには、いつも最後に確定した内容が入っている（確定していない変更はメモリの中だけ）。
+        // ページ数もメモリの中ではなく、ファイルのヘッダーから読む
+        let mut h = [0u8; 12];
+        self.file.read_exact_at(&mut h, 0)?;
+        let total = get_u32(&h, 8) as u64 * PAGE_SIZE as u64;
+        let mut tmp = dest.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let res = (|| -> Result<()> {
+            let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            // 1MB ずつ写す
+            let mut buf = vec![0u8; 256 * PAGE_SIZE];
+            let mut pos = 0u64;
+            while pos < total {
+                let n = (total - pos).min(buf.len() as u64) as usize;
+                self.file.read_exact_at(&mut buf[..n], pos)?;
+                out.write_all(&buf[..n])?;
+                pos += n as u64;
+            }
+            out.sync_all()?;
+            std::fs::rename(&tmp, dest)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res.map(|_| total)
+    }
+
     /// 確定していない変更をすべて捨てる
     pub fn rollback(&mut self) -> Result<()> {
         self.undo = None;

@@ -532,7 +532,7 @@ impl Value {
             },
             DataType::Blob => match self {
                 Blob(b) => Blob(b),
-                Text(t) => Blob(t.into_bytes()),
+                Text(t) => Blob(crate::lexer::raw_bytes(&t)),
                 v => Blob(v.to_string().into_bytes()),
             },
             DataType::Json => match self {

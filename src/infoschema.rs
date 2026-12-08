@@ -98,6 +98,14 @@ impl Database {
         put("protocol_version", Value::Int(10));
         put("socket", t(""));
         put("block_encryption_mode", t("aes-128-ecb"));
+        // mysqldump の出力が読み書きするもの
+        put("sql_notes", Value::Int(1));
+        put("sql_log_bin", Value::Int(1));
+        put("sql_quote_show_create", Value::Int(1));
+        put("innodb_stats_auto_recalc", Value::Int(1));
+        put("gtid_mode", t("OFF"));
+        put("gtid_purged", t(""));
+        put("gtid_executed", t(""));
         put("max_execution_time", Value::Int(0));
         put("big_tables", Value::Int(0));
         put("sql_safe_updates", Value::Int(0));
@@ -121,6 +129,10 @@ impl Database {
     /// SET @x = 1, autocommit = 0, NAMES utf8mb4 ...
     pub(crate) fn set_vars(&mut self, items: Vec<(SetTarget, crate::ast::Expr)>) -> Result<Output> {
         for (target, mut e) in items {
+            // システム変数には、名前のままの値も書ける（SET character_set_client = utf8mb4）
+            if let (SetTarget::System(_), crate::ast::Expr::Column { table: None, name }) = (&target, &e) {
+                e = crate::ast::Expr::Literal(Value::Text(name.clone()));
+            }
             self.resolve_subqueries(&mut e, &Scope::default())?;
             let v = eval(&e, &Ctx::none())?;
             match target {
@@ -129,7 +141,7 @@ impl Database {
                 }
                 SetTarget::System(n) => {
                     let key = sysvar_name(&n);
-                    let is_default = matches!(&v, Value::Text(s) if s == "DEFAULT");
+                    let is_default = matches!(&v, Value::Text(s) if s.eq_ignore_ascii_case("DEFAULT"));
                     match key.as_str() {
                         "hakodb_exact_compare" => {
                             self.session.exact_compare = !is_default
@@ -507,6 +519,8 @@ impl Database {
                 }
                 cols(&["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "CHECK_OPTION", "IS_UPDATABLE", "DEFINER", "SECURITY_TYPE"])
             }
+            "files" => cols(&["FILE_ID", "FILE_NAME", "FILE_TYPE", "TABLESPACE_NAME", "LOGFILE_GROUP_NAME", "TOTAL_EXTENTS", "INITIAL_SIZE", "ENGINE", "EXTRA"]),
+            "column_statistics" => cols(&["SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "HISTOGRAM"]),
             "routines" => cols(&["ROUTINE_SCHEMA", "ROUTINE_NAME", "ROUTINE_TYPE", "DATA_TYPE", "ROUTINE_DEFINITION"]),
             "triggers" => cols(&["TRIGGER_SCHEMA", "TRIGGER_NAME", "EVENT_MANIPULATION", "EVENT_OBJECT_TABLE", "ACTION_STATEMENT"]),
             "partitions" => cols(&["TABLE_SCHEMA", "TABLE_NAME", "PARTITION_NAME", "TABLE_ROWS"]),

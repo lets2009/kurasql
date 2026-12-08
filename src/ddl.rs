@@ -1253,6 +1253,52 @@ impl Database {
         })
     }
 
+    /// ビューの列（SHOW COLUMNS）。型は、同じ名前の表の列があればその型、無ければ値から決める
+    pub(crate) fn show_view_columns(&mut self, name: &str) -> Result<Output> {
+        let q = crate::parser::parse(&format!("SELECT * FROM `{}` LIMIT 1", name.replace('`', "``")))?;
+        let Some(crate::ast::Statement::Select(s)) = q.into_iter().next() else {
+            return exec_err("ビューを読めません");
+        };
+        let (cols, rows) = self.query(*s)?;
+        let out = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let from_table = self
+                    .catalog
+                    .tables
+                    .iter()
+                    .flat_map(|t| t.columns.iter())
+                    .find(|x| x.name.eq_ignore_ascii_case(c))
+                    .map(|x| x.info.display.to_lowercase());
+                let ty = from_table.unwrap_or_else(|| {
+                    match rows.first().map(|r| &r[i]) {
+                        Some(Value::Int(_)) | Some(Value::Bool(_)) => "bigint",
+                        Some(Value::Decimal(_)) => "decimal(65,30)",
+                        Some(Value::Real(_)) => "double",
+                        Some(Value::Date(_)) => "date",
+                        Some(Value::Blob(_)) => "longblob",
+                        Some(Value::Json(_)) => "json",
+                        _ => "longtext",
+                    }
+                    .to_string()
+                });
+                vec![
+                    Value::Text(c.clone()),
+                    Value::Text(ty),
+                    Value::Text("YES".into()),
+                    Value::Text(String::new()),
+                    Value::Null,
+                    Value::Text(String::new()),
+                ]
+            })
+            .collect();
+        Ok(Output::Rows {
+            columns: ["Field", "Type", "Null", "Key", "Default", "Extra"].iter().map(|s| s.to_string()).collect(),
+            rows: out,
+        })
+    }
+
     pub(crate) fn show_index(&self, name: &str) -> Result<Output> {
         let t = &self.catalog.tables[self.table_index(name)?];
         let mut rows = Vec::new();

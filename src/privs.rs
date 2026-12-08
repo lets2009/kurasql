@@ -196,6 +196,8 @@ impl Database {
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
             Statement::Maintain { op, tables } if tables.is_empty() => vec![global(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" })],
             Statement::Maintain { op, tables } => tables.iter().map(|t| need(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" }, t)).collect(),
+            // サーバーの上にファイルを書くので FILE 権限も
+            Statement::Backup(_) => vec![global("SELECT"), global("FILE")],
             Statement::LoadData(ld) => {
                 let mut v = vec![need("INSERT", &ld.table)];
                 if ld.replace {

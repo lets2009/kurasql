@@ -537,3 +537,78 @@ fn compound_intervals_regex_and_set() {
     assert_eq!(col(&mut db, "SELECT s FROM t ORDER BY id"), ["a,c", ""]);
     assert!(err(&mut db, "INSERT INTO t VALUES (3, 'a,x')").contains("選択肢"));
 }
+
+#[test]
+fn mysqldump_output_can_be_loaded() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    // MySQL 8.0 の mysqldump が出す形（版つきコメント・LOCK TABLES・DISABLE KEYS・_binary・仮のビュー）
+    let dump = r#"
+-- MySQL dump 10.13  Distrib 8.0.46, for Linux (aarch64)
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!50503 SET NAMES utf8mb4 */;
+/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
+/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
+/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
+DROP TABLE IF EXISTS `商品`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `商品` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `名前` varchar(100) COLLATE utf8mb4_bin NOT NULL,
+  `画像` blob,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+LOCK TABLES `商品` WRITE;
+/*!40000 ALTER TABLE `商品` DISABLE KEYS */;
+INSERT INTO `商品` VALUES (1,'りんご',_binary '\0A\n'),(2,'It\'s',NULL);
+/*!40000 ALTER TABLE `商品` ENABLE KEYS */;
+UNLOCK TABLES;
+/*!50001 DROP VIEW IF EXISTS `v`*/;
+/*!50001 CREATE VIEW `v` AS SELECT
+ 1 AS `名前`*/;
+/*!50001 DROP VIEW IF EXISTS `v`*/;
+/*!50001 CREATE ALGORITHM=UNDEFINED */
+/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */
+/*!50001 VIEW `v` AS select `商品`.`名前` AS `名前` from `商品` */;
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
+/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
+/*!99999 THIS IS NOT RUN */;
+"#;
+    db.execute(dump).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(one(&mut db, "SELECT HEX(画像) FROM 商品 WHERE id = 1"), text("00410A"));
+    assert_eq!(one(&mut db, "SELECT 名前 FROM 商品 WHERE id = 2"), text("It's"));
+    assert_eq!(rows(&mut db, "SELECT * FROM v ORDER BY 名前").len(), 2);
+    assert_eq!(one(&mut db, "SELECT @@foreign_key_checks"), int(1));
+    // mysqldump が書き出すときに使う文
+    db.execute("SET SQL_MODE = ''").unwrap();
+    let (cols, r) = table(&mut db, "SHOW TABLE STATUS LIKE '商品'");
+    assert_eq!(cols[0], "Name");
+    assert_eq!(cols[17], "Comment");
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0][1], text("hakodb"));
+    assert_eq!(rows(&mut db, "SHOW TABLE STATUS").len(), 2);
+    let (cols, r) = table(&mut db, "SHOW CREATE TABLE v");
+    assert_eq!(cols[0], "View");
+    assert_eq!(r[0][0], text("v"));
+    assert_eq!(col(&mut db, "SHOW FIELDS FROM v"), vec!["名前"]);
+    assert_eq!(rows(&mut db, "SELECT /*!40001 SQL_NO_CACHE */ * FROM `商品`").len(), 2);
+    assert_eq!(rows(&mut db, "SELECT SQL_NO_CACHE DISTINCT 名前 FROM 商品").len(), 2);
+    assert!(rows(&mut db, "SELECT * FROM information_schema.FILES").is_empty());
+    assert!(rows(&mut db, "SELECT * FROM information_schema.COLUMN_STATISTICS").is_empty());
+    assert!(rows(&mut db, "SHOW EVENTS").is_empty());
+    assert!(rows(&mut db, "SHOW FUNCTION STATUS WHERE Db = 'x'").is_empty());
+    db.execute("LOCK TABLES `商品` READ /*!32311 LOCAL */; UNLOCK TABLES").unwrap();
+    // sql_mode に ONLY_FULL_GROUP_BY が無ければ、GROUP BY に無い列も使える（MySQL と同じ）
+    assert_eq!(rows(&mut db, "SELECT 名前, COUNT(*) FROM 商品 GROUP BY id").len(), 2);
+    db.execute("SET sql_mode = default").unwrap();
+    assert!(db.execute("SELECT 名前, COUNT(*) FROM 商品 GROUP BY id").is_err());
+    db.execute("SET autocommit = OFF").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@autocommit"), int(0));
+    db.execute("SET autocommit = ON").unwrap();
+}

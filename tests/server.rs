@@ -228,6 +228,15 @@ impl Client {
         }
     }
 
+    /// UTF-8 ではないバイトを含む文を送る（mysqldump の _binary '...'）
+    fn query_raw(&mut self, sql: &[u8]) -> Reply {
+        self.seq = 0;
+        let mut b = vec![0x03];
+        b.extend_from_slice(sql);
+        self.write(&b);
+        self.reply().0
+    }
+
     fn one(&mut self, sql: &str) -> Reply {
         self.query(sql).pop().unwrap()
     }
@@ -704,4 +713,79 @@ fn large_values_over_16mb() {
     let got = c.value("SELECT data FROM f WHERE id = 1").unwrap();
     assert!(got == big, "長さ {}", got.len());
     assert_eq!(c.value("SELECT 1").as_deref(), Some("1"));
+}
+
+#[test]
+fn backup_while_writing() {
+    let (port, dir) = start("root-pw", Duration::from_secs(5));
+    let mut root = Client::connect(port, "root", "root-pw", "app").unwrap();
+    root.one("CREATE TABLE acc (id INT PRIMARY KEY, bal INT)");
+    let vals: Vec<String> = (0..200).map(|i| format!("({i}, 100)")).collect();
+    root.one(&format!("INSERT INTO acc VALUES {}", vals.join(",")));
+    // 別の接続が振り替えを続けている間に、何度も写す
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = stop.clone();
+    let writer = std::thread::spawn(move || {
+        let mut w = Client::connect(port, "root", "root-pw", "app").unwrap();
+        let mut n = 0;
+        while !st.load(Ordering::SeqCst) {
+            let (a, b) = (n % 200, (n * 7 + 3) % 200);
+            w.query(&format!("BEGIN; UPDATE acc SET bal = bal - 1 WHERE id = {a}; UPDATE acc SET bal = bal + 1 WHERE id = {b}; COMMIT"));
+            n += 1;
+        }
+        n
+    });
+    let mut files = Vec::new();
+    for k in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        let p = dir.join(format!("copy{k}.hdb"));
+        let r = root.one(&format!("BACKUP TO '{}'", p.display()));
+        assert!(matches!(r, Reply::Rows { .. }), "{r:?}");
+        files.push(p);
+    }
+    stop.store(true, Ordering::SeqCst);
+    let n = writer.join().unwrap();
+    assert!(n > 0);
+    // どの写しも、合計が合っている（振り替えの途中の状態は入らない）
+    for p in &files {
+        let mut db = Database::open(p).unwrap();
+        let out = db.execute("SELECT SUM(bal), COUNT(*) FROM acc").unwrap().pop().unwrap();
+        match out {
+            hakodb::Output::Rows { rows, .. } => {
+                assert_eq!(rows[0][0].to_string(), "20000", "{}", p.display());
+                assert_eq!(rows[0][1].to_string(), "200");
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+    // FILE 権限の無いユーザーは写せない
+    root.one("CREATE USER 'ro'@'%' IDENTIFIED BY 'ro-pw'");
+    root.one("GRANT SELECT ON *.* TO 'ro'@'%'");
+    let mut ro = Client::connect(port, "ro", "ro-pw", "app").unwrap();
+    let p = dir.join("ro.hdb");
+    assert!(matches!(ro.one(&format!("BACKUP TO '{}'", p.display())), Reply::Err { .. }));
+    assert!(!p.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn binary_bytes_in_sql_text() {
+    let (port, dir) = start("", Duration::from_secs(5));
+    let mut c = Client::connect(port, "root", "", "app").unwrap();
+    c.one("CREATE TABLE b (id INT PRIMARY KEY, data BLOB, t TEXT)");
+    // 0x80〜0xFF を含む、UTF-8 として読めないバイト列をそのまま送る
+    let mut sql = b"INSERT INTO b VALUES (1, _binary '".to_vec();
+    let bytes: Vec<u8> = (0u8..=255).filter(|&x| x != b'\\' && x != b'\'' && x != 0).collect();
+    sql.extend_from_slice(&bytes);
+    sql.extend_from_slice("', 'あ')".as_bytes());
+    let r = c.query_raw(&sql);
+    assert!(matches!(r, Reply::Ok { affected: 1, .. }), "{r:?}");
+    let hex: String = bytes.iter().map(|x| format!("{x:02X}")).collect();
+    assert_eq!(c.value("SELECT HEX(data) FROM b").unwrap(), hex);
+    assert_eq!(c.value("SELECT t FROM b").unwrap(), "あ");
+    // 文字の列に入れても、BLOB に変えればバイトが戻る
+    let r = c.query_raw(b"INSERT INTO b VALUES (2, '\xff\xfe', NULL)");
+    assert!(matches!(r, Reply::Ok { .. }), "{r:?}");
+    assert_eq!(c.value("SELECT HEX(data) FROM b WHERE id = 2").unwrap(), "FFFE");
+    let _ = std::fs::remove_dir_all(dir);
 }
