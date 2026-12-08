@@ -289,6 +289,115 @@ fn resolve_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Expr {
     }
 }
 
+/// GROUP BY ... WITH ROLLUP：グループの列の順に並べ、前の列が変わるところに小計、最後に総計の行を足す。
+/// 小計の行では、まとめた列は NULL、GROUPING(列) は 1（集計は元の値で計算する）
+#[allow(clippy::too_many_arguments)]
+fn rollup_rows(
+    s: &Select,
+    scope: &Scope,
+    sub: Sub,
+    groups: Vec<Rows>,
+    gexprs: &[Expr],
+    outs: &[(String, Expr)],
+    having: Option<&Expr>,
+    order: &[Expr],
+    desc: &[bool],
+) -> Result<Rows> {
+    let n = gexprs.len();
+    let gb: Vec<Expr> = gexprs.iter().map(|g| crate::eval::bind(g, scope)).collect();
+    // グループの値（並べる用）と比べる形
+    let mut keys = Vec::with_capacity(groups.len());
+    let mut cmp = Vec::with_capacity(groups.len());
+    for g in &groups {
+        let vals = gb.iter().map(|e| eval(e, &Ctx::row(scope, &g[0], sub))).collect::<Result<Vec<_>>>()?;
+        cmp.push(
+            vals.iter()
+                .map(|v| {
+                    let mut k = Vec::new();
+                    crate::eval::value_key_into(v, &mut k);
+                    k
+                })
+                .collect::<Vec<_>>(),
+        );
+        keys.push(vals);
+    }
+    let sorted = sort_by_keys(groups.into_iter().zip(cmp).collect(), keys, &vec![false; n], None);
+    // (行, 残す列の数)。小計は前の列が変わったところで出す
+    let mut entries: Vec<(Rows, usize)> = Vec::new();
+    let mut acc: Vec<Rows> = vec![Vec::new(); n];
+    let mut prev: Option<Vec<Vec<u8>>> = None;
+    for (g, k) in sorted {
+        if let Some(p) = &prev {
+            let d = (0..n).find(|&i| p[i] != k[i]).unwrap_or(n);
+            for l in (d + 1..n).rev() {
+                entries.push((std::mem::take(&mut acc[l]), l));
+            }
+        }
+        for a in acc.iter_mut() {
+            a.extend(g.iter().cloned());
+        }
+        entries.push((g, n));
+        prev = Some(k);
+    }
+    if prev.is_some() {
+        for l in (0..n).rev() {
+            entries.push((std::mem::take(&mut acc[l]), l));
+        }
+    }
+    // 残す列の数ごとの式（まとめた列は NULL、GROUPING は定数に）
+    let lv = |e: &Expr, l: usize| crate::eval::bind(&rollup_expr(e, gexprs, l), scope);
+    let outs_l: Vec<Vec<Expr>> = (0..=n).map(|l| outs.iter().map(|(_, e)| lv(e, l)).collect()).collect();
+    let having_l: Vec<Option<Expr>> = (0..=n).map(|l| having.map(|h| lv(h, l))).collect();
+    let order_l: Vec<Vec<Expr>> = (0..=n).map(|l| order.iter().map(|e| lv(e, l)).collect()).collect();
+    let mut kept = Vec::new();
+    for (g, l) in entries {
+        if let Some(h) = &having_l[l]
+            && !is_true(&eval(h, &Ctx::group(scope, &g, sub))?)
+        {
+            continue;
+        }
+        kept.push((g, l));
+    }
+    if !order.is_empty() {
+        let keys = kept
+            .iter()
+            .map(|(g, l)| order_l[*l].iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
+            .collect::<Result<Vec<_>>>()?;
+        let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
+        kept = sort_by_keys(kept, keys, desc, keep);
+    }
+    kept.iter()
+        .map(|(g, l)| outs_l[*l].iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
+        .collect()
+}
+
+/// 小計の行の式：まとめた（level 番目から後の）グループの列を NULL に、GROUPING(...) を定数にする。集計関数の中は変えない
+fn rollup_expr(e: &Expr, gexprs: &[Expr], level: usize) -> Expr {
+    let same = |a: &Expr, b: &Expr| match (a, b) {
+        (Expr::Column { name: x, .. }, Expr::Column { name: y, .. }) => x.eq_ignore_ascii_case(y),
+        _ => a.to_string() == b.to_string(),
+    };
+    let rolled = |x: &Expr| gexprs.iter().skip(level).any(|g| same(x, g));
+    if let Expr::Function { name, args, .. } = e {
+        if name == "GROUPING" {
+            // GROUPING(a, b) は (a のしるし << 1) | b のしるし（MySQL と同じ）
+            let m = args.iter().fold(0i64, |m, a| (m << 1) | rolled(a) as i64);
+            return Expr::Literal(Value::Int(m));
+        }
+        if AGGREGATES.contains(&name.as_str()) {
+            return e.clone();
+        }
+    }
+    if rolled(e) {
+        return Expr::Literal(Value::Null);
+    }
+    let mut c = e.clone();
+    for ch in c.children_mut() {
+        *ch = rollup_expr(ch, gexprs, level);
+    }
+    c
+}
+
 /// ORDER BY 2・ORDER BY 別名 が指す列の番号
 fn out_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Option<usize> {
     match e {
@@ -324,7 +433,7 @@ fn check_grouped(e: &Expr, scope: &Scope, gidx: &[usize], gstr: &[String]) -> Re
         return Ok(());
     }
     match e {
-        Expr::Function { name, .. } if AGGREGATES.contains(&name.as_str()) => Ok(()),
+        Expr::Function { name, .. } if AGGREGATES.contains(&name.as_str()) || name == "ANY_VALUE" => Ok(()),
         Expr::Column { table, name } => {
             let i = scope.find(table.as_deref(), name)?;
             if gidx.contains(&i) {
@@ -602,7 +711,7 @@ fn subst_aggs(e: &Expr, base: usize, aggs: &mut Vec<(String, &'static str, Optio
 
 impl<'a> StreamAgg<'a> {
     fn new(s: &'a Select, scope: &'a Scope, rest: Option<Expr>) -> Result<Option<StreamAgg<'a>>> {
-        if !s.windows.is_empty() || rest.as_ref().is_some_and(|e| e.has_window() || e.has_subquery()) {
+        if s.rollup || !s.windows.is_empty() || rest.as_ref().is_some_and(|e| e.has_window() || e.has_subquery()) {
             return Ok(None);
         }
         let p = prelude(s, scope)?;
@@ -1019,37 +1128,44 @@ fn finish_rows(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, su
                 }
             }
         }
-        if let Some(h) = &having {
-            let mut kept = Vec::new();
-            for g in groups {
-                if is_true(&eval(h, &Ctx::group(scope, &g, sub))?) {
-                    kept.push(g);
+        if s.rollup {
+            if !specs.is_empty() {
+                return exec_err("WITH ROLLUP と窓関数（OVER）は一緒に使えません");
+            }
+            out = rollup_rows(s, scope, sub, groups, &gexprs, &outs, having.as_ref(), &order, &desc)?;
+        } else {
+            if let Some(h) = &having {
+                let mut kept = Vec::new();
+                for g in groups {
+                    if is_true(&eval(h, &Ctx::group(scope, &g, sub))?) {
+                        kept.push(g);
+                    }
+                }
+                groups = kept;
+            }
+            if !specs.is_empty() {
+                let vals = calc(crate::window::Units::Groups(&groups))?;
+                for (k, g) in groups.iter_mut().enumerate() {
+                    for r in g.iter_mut() {
+                        r.extend(vals.iter().map(|w| w[k].clone()));
+                    }
                 }
             }
-            groups = kept;
-        }
-        if !specs.is_empty() {
-            let vals = calc(crate::window::Units::Groups(&groups))?;
-            for (k, g) in groups.iter_mut().enumerate() {
-                for r in g.iter_mut() {
-                    r.extend(vals.iter().map(|w| w[k].clone()));
-                }
+            let scope = &wscope;
+            let order_w: Vec<Expr> = order_w.iter().map(|e| crate::eval::bind(e, scope)).collect();
+            let outs_w: Vec<(String, Expr)> = outs_w.iter().map(|(h, e)| (h.clone(), crate::eval::bind(e, scope))).collect();
+            if !order_w.is_empty() {
+                let keys = groups
+                    .iter()
+                    .map(|g| order_w.iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
+                    .collect::<Result<Vec<_>>>()?;
+                let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
+                groups = sort_by_keys(groups, keys, &desc, keep);
             }
-        }
-        let scope = &wscope;
-        let order_w: Vec<Expr> = order_w.iter().map(|e| crate::eval::bind(e, scope)).collect();
-        let outs_w: Vec<(String, Expr)> = outs_w.iter().map(|(h, e)| (h.clone(), crate::eval::bind(e, scope))).collect();
-        if !order_w.is_empty() {
-            let keys = groups
-                .iter()
-                .map(|g| order_w.iter().map(|e| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>())
-                .collect::<Result<Vec<_>>>()?;
-            let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
-            groups = sort_by_keys(groups, keys, &desc, keep);
-        }
-        out = Vec::with_capacity(groups.len());
-        for g in &groups {
-            out.push(outs_w.iter().map(|(_, e)| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>()?);
+            out = Vec::with_capacity(groups.len());
+            for g in &groups {
+                out.push(outs_w.iter().map(|(_, e)| eval(e, &Ctx::group(scope, g, sub))).collect::<Result<Vec<_>>>()?);
+            }
         }
     } else {
         if !specs.is_empty() {

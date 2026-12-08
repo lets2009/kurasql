@@ -130,7 +130,8 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可）、`INSERT`・`UPDATE`・`DELETE` の `IGNORE`（失敗した行は飛ばして `SHOW WARNINGS` に残す）、`LOAD DATA [LOCAL] INFILE`（`FIELDS`・`LINES`・`IGNORE n LINES`・`(列, @変数)`・`SET`） |
 | SELECT | 別名の無い列の見出しは書いたまま（`count(*)`・`1+1`・`'あ'` → `あ`。MySQL と同じ。ビューも）、MySQL の通信では表の列の型・長さ・`NOT NULL`・主キー・`AUTO_INCREMENT`・インデックスの印・元の表名と列名を表の定義どおりに返す（式の列は値から決める）、`DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合、`LATERAL (SELECT ...)`、`JSON_TABLE(...)`（`FOR ORDINALITY`・`EXISTS PATH`・`NESTED PATH`・`ON EMPTY`・`ON ERROR`） |
-| 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
+| 集計 | `GROUP BY`（式・別名・位置）、`WITH ROLLUP`・`GROUPING(...)`、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)`、`ANY_VALUE` |
+| 行の比較 | `(a, b) = (1, 2)`・`<`・`>`・`<=>`・`(a, b) IN ((1, 2), (3, 4))`（列ごとの比較に直すので、インデックスも使う） |
 | 窓関数 | `ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE LAG LEAD FIRST_VALUE LAST_VALUE NTH_VALUE`、集計関数 `... OVER (...)`、`PARTITION BY`・`ORDER BY`、`ROWS BETWEEN ... AND ...`・`RANGE`（`UNBOUNDED`・`CURRENT ROW`・`n PRECEDING`・`INTERVAL 7 DAY PRECEDING`）、`WINDOW w AS (...)`、`GROUP BY` との組み合わせ（`SUM(SUM(x)) OVER ()`） |
 | シーケンス（MariaDB の書き方） | `CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] s [START WITH n] [INCREMENT BY n] [MINVALUE n \| NO MINVALUE] [MAXVALUE n \| NO MAXVALUE] [CACHE n \| NOCACHE] [CYCLE \| NOCYCLE]`、`ALTER SEQUENCE ...`（`RESTART [WITH n]`）、`DROP SEQUENCE [IF EXISTS]`、`SHOW CREATE SEQUENCE`、`NEXTVAL(s)`・`NEXT VALUE FOR s`・`LASTVAL(s)`・`PREVIOUS VALUE FOR s`・`SETVAL(s, n [, 使ったか])`。取り消しても番号は戻らない（MariaDB と同じ）。落ちても同じ番号は二度と出さない（下の「シーケンスの番号の守り方」） |
 | ビュー | `CREATE [OR REPLACE] VIEW 名前 [(列)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、`SHOW CREATE VIEW`、`SHOW FULL TABLES`、`information_schema.views`、`RENAME TABLE`、1 つの表から選ぶだけのビューへの `INSERT`・`UPDATE`・`DELETE`（`WITH CHECK OPTION` も） |
@@ -186,7 +187,8 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
-- 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割るとエラー（MySQL は NULL）
+- 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割ると NULL と警告 1365、INSERT・UPDATE の値なら厳格モードでエラー（MySQL と同じ）
+- `SHOW CREATE TABLE` は MySQL と同じ形（型は小文字、`ENGINE=InnoDB`・`COLLATE=utf8mb4_0900_ai_ci`、CHECK は名前の順）。mysqldump の出力をそのまま MySQL に戻せる
 - `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ。`SET sql_mode = ''` など `ONLY_FULL_GROUP_BY` を外すと、MySQL と同じく確かめない）
 - `LOCK TABLES`・`UNLOCK TABLES` は受け付けるだけ（書き込みどうしは行のロックで守る）
 - `TIME(3)`・`DATETIME(2)` などの小数：MySQL の通信では列の桁どおりに送る（MySQL と同じ）。内蔵の対話画面・式の結果では、小数があるときだけ 6 桁で表示する

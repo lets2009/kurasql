@@ -356,9 +356,13 @@ impl Database {
                 .session
                 .warnings
                 .iter()
-                .map(|m| {
-                    let code = server::error_code(&DbError::Exec(m.clone())).0;
-                    vec![Value::Text("Warning".into()), Value::Int(code as i64), Value::Text(m.clone())]
+                .map(|m| match m.strip_prefix('\u{1}').and_then(|r| r.split_once('\u{1}')) {
+                    // 失敗した文のエラー（MySQL と同じく Error として出す）
+                    Some((code, msg)) => vec![Value::Text("Error".into()), Value::Int(code.parse().unwrap_or(1105)), Value::Text(msg.to_string())],
+                    None => {
+                        let code = server::error_code(&DbError::Exec(m.clone())).0;
+                        vec![Value::Text("Warning".into()), Value::Int(code as i64), Value::Text(m.clone())]
+                    }
                 })
                 .collect();
             return Ok(Output::Rows { columns: vec!["Level".into(), "Code".into(), "Message".into()], rows });
@@ -411,6 +415,10 @@ impl Database {
         }
         executor::INTERRUPT.with(|i| *i.borrow_mut() = prev);
         self.session.warnings = eval::WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        if let Err(e) = &res {
+            // 失敗した文は、SHOW WARNINGS でエラーとして見せる（MySQL と同じ）
+            self.session.warnings.push(format!("\u{1}{}\u{1}{e}", server::error_code(e).0));
+        }
         self.session.user_vars = eval::USER_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         self.session.row_count = match &res {
             Ok(Output::Affected(n)) => *n as i64,

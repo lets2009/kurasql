@@ -409,6 +409,8 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1452, "23000")
             } else if (has("主キー") || has("一意インデックス")) && has("既にあります") {
                 (1062, "23000")
+            } else if has("Operand should contain") {
+                (1241, "21000")
             } else if has("Recursive query aborted") {
                 (3636, "HY000")
             } else if has("Not unique table/alias") {
@@ -435,6 +437,8 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (3819, "HY000")
             } else if has("0 で割る") {
                 (1365, "22012")
+            } else if has("Truncated incorrect") {
+                (1292, "22007")
             } else if has("Data truncated") {
                 (1265, "01000")
             } else if has("文字まで") || has("バイトまで") {

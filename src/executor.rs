@@ -1037,6 +1037,15 @@ impl Database {
     }
 
     pub(crate) fn run(&mut self, stmt: Statement) -> Result<Output> {
+        // 書き込みの値を作る文か（0 で割ったときの扱いが変わる）
+        let writing = matches!(stmt, Statement::Insert(_) | Statement::Update { .. } | Statement::UpdateMulti { .. } | Statement::LoadData(_));
+        let prev = crate::eval::WRITING.with(|w| w.replace(writing));
+        let r = self.run_writing(stmt);
+        crate::eval::WRITING.with(|w| w.set(prev));
+        r
+    }
+
+    fn run_writing(&mut self, stmt: Statement) -> Result<Output> {
         // ビューへの INSERT・UPDATE・DELETE は元の表への文に書き換える
         let stmt = match stmt {
             Statement::Insert(_) | Statement::Update { .. } | Statement::Delete { .. } => {
@@ -1236,6 +1245,7 @@ impl Database {
             from: from.to_vec(),
             where_,
             group_by: Vec::new(),
+            rollup: false,
             having: None,
             windows: Vec::new(),
             compound: Vec::new(),

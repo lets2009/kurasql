@@ -70,6 +70,42 @@ fn column_from_def(d: &ColumnDef) -> Result<Column> {
     Ok(c)
 }
 
+/// 型名を MySQL の SHOW CREATE TABLE と同じく小文字にする（'...' の中はそのまま）
+pub(crate) fn mysql_type_name(display: &str) -> String {
+    let mut out = String::with_capacity(display.len());
+    let mut in_str = false;
+    for ch in display.chars() {
+        if ch == '\'' {
+            in_str = !in_str;
+        }
+        out.push(if in_str { ch } else { ch.to_ascii_lowercase() });
+    }
+    out
+}
+
+/// 式の中の列名を `` で囲む（SHOW CREATE TABLE の CHECK・生成列）
+fn quote_columns(text: &str) -> String {
+    fn walk(e: &mut crate::ast::Expr) {
+        if let crate::ast::Expr::Column { table, name } = e {
+            *name = quote(name);
+            if let Some(t) = table {
+                *t = quote(t);
+            }
+            return;
+        }
+        for c in e.children_mut() {
+            walk(c);
+        }
+    }
+    match parse_expr(text) {
+        Ok(mut e) => {
+            walk(&mut e);
+            e.to_string()
+        }
+        Err(_) => text.to_string(),
+    }
+}
+
 /// シーケンスの関数を使う式か
 fn uses_sequence(e: &crate::ast::Expr) -> bool {
     matches!(e, crate::ast::Expr::Function { name, .. } if matches!(name.as_str(), "NEXTVAL" | "LASTVAL" | "SETVAL"))
@@ -1369,7 +1405,7 @@ impl Database {
         let t = &self.catalog.tables[self.table_index(name)?];
         let mut lines = Vec::new();
         for c in &t.columns {
-            let mut l = format!("  {} {}", quote(&c.name), c.info.display);
+            let mut l = format!("  {} {}", quote(&c.name), mysql_type_name(&c.info.display));
             if c.not_null {
                 l.push_str(" NOT NULL");
             }
@@ -1419,10 +1455,18 @@ impl Database {
             }
             lines.push(l);
         }
-        for ch in &t.checks {
-            lines.push(format!("  CONSTRAINT {} CHECK ({})", quote(&ch.name), ch.expr));
+        // CHECK は名前の順に、列名を `` で囲んで（MySQL と同じ形）
+        let mut checks: Vec<_> = t.checks.iter().collect();
+        checks.sort_by(|a, b| a.name.cmp(&b.name));
+        for ch in checks {
+            lines.push(format!("  CONSTRAINT {} CHECK (({}))", quote(&ch.name), quote_columns(&ch.expr)));
         }
-        let mut sql = format!("CREATE TABLE {} (\n{}\n) ENGINE=hakodb DEFAULT CHARSET=utf8mb4", quote(&t.name), lines.join(",\n"));
+        // ENGINE・照合順序は MySQL に戻せるように InnoDB として出す
+        let mut sql = format!(
+            "CREATE TABLE {} (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+            quote(&t.name),
+            lines.join(",\n")
+        );
         if t.auto_inc > 0 {
             sql.push_str(&format!(" AUTO_INCREMENT={}", t.auto_inc + 1));
         }

@@ -844,3 +844,56 @@ fn with_before_update_delete_and_recursion_limit() {
     db.execute("SET cte_max_recursion_depth = 5000").unwrap();
     assert_eq!(one(&mut db, deep), int(2000));
 }
+
+#[test]
+fn rollup_row_compare_and_mysql_functions() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE s (y INT, q INT, amt INT); INSERT INTO s VALUES (2025,1,10),(2025,1,20),(2025,2,5),(2026,1,7),(2026,2,3),(2026,2,4)").unwrap();
+    // GROUP BY ... WITH ROLLUP：小計と総計。まとめた列は NULL、GROUPING は 1
+    assert_eq!(
+        rows(&mut db, "SELECT y, q, SUM(amt), GROUPING(y, q) FROM s GROUP BY y, q WITH ROLLUP"),
+        vec![
+            vec![int(2025), int(1), int(30), int(0)],
+            vec![int(2025), int(2), int(5), int(0)],
+            vec![int(2025), Value::Null, int(35), int(1)],
+            vec![int(2026), int(1), int(7), int(0)],
+            vec![int(2026), int(2), int(7), int(0)],
+            vec![int(2026), Value::Null, int(14), int(1)],
+            vec![Value::Null, Value::Null, int(49), int(3)],
+        ]
+    );
+    assert_eq!(rows(&mut db, "SELECT y, SUM(amt) t FROM s GROUP BY y WITH ROLLUP HAVING t > 20 ORDER BY t DESC").len(), 2);
+    // 行どうしの比較
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM s WHERE (y, q) = (2025, 1)"), int(2));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM s WHERE (y, q) > (2025, 2)"), int(3));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM s WHERE (y, q) IN ((2025, 2), (2026, 1))"), int(2));
+    assert_eq!(one(&mut db, "SELECT (2, NULL) = (2, 1)"), Value::Null);
+    assert!(err(&mut db, "SELECT (1, 2) = 1").contains("Operand should contain"));
+    // 関数
+    assert_eq!(one(&mut db, "SELECT BIN(10)"), Value::Text("1010".into()));
+    assert_eq!(one(&mut db, "SELECT CONV('ff', 16, 10)"), Value::Text("255".into()));
+    assert_eq!(one(&mut db, "SELECT ORD('あ')"), int(14909826));
+    assert_eq!(one(&mut db, "SELECT BIT_COUNT(255)"), int(8));
+    assert_eq!(one(&mut db, "SELECT CAST('12abc' AS UNSIGNED)"), int(12));
+    assert_eq!(one(&mut db, "SELECT CAST(-1 AS UNSIGNED) = 18446744073709551615"), Value::Bool(true));
+    assert_eq!(
+        one(&mut db, "SELECT BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1)"),
+        Value::Text("6ccd780c-baba-1026-9564-5b8c656024db".into())
+    );
+    assert_eq!(one(&mut db, "SELECT TIMEDIFF('10:00:00', '08:30:00')"), Value::Text("01:30:00".into()).coerce(hakodb::DataType::Time).unwrap());
+    // 0 で割る：SELECT は NULL（警告）、書き込みの値は厳格モードでエラー
+    assert_eq!(one(&mut db, "SELECT 1 / 0"), Value::Null);
+    assert!(err(&mut db, "INSERT INTO s VALUES (1 / 0, 1, 1)").contains("Division by 0"));
+    // 失敗した文は SHOW WARNINGS にエラーとして出る
+    let w = rows(&mut db, "SHOW WARNINGS");
+    assert_eq!((w[0][0].clone(), w[0][1].clone()), (Value::Text("Error".into()), int(1365)));
+    // SHOW CREATE TABLE は MySQL と同じ形（MySQL へ戻せる）
+    db.execute("CREATE TABLE ck (a INT CHECK (a > 0), b VARCHAR(5), CONSTRAINT bc CHECK (b <> 'x'))").unwrap();
+    let ct = rows(&mut db, "SHOW CREATE TABLE ck").remove(0).remove(1).to_string();
+    assert!(ct.contains("`a` int DEFAULT NULL") && ct.contains("`b` varchar(5)"), "{ct}");
+    assert!(ct.contains("CONSTRAINT `bc` CHECK ((`b` <> 'x')),\n  CONSTRAINT `ck_chk_1` CHECK ((`a` > 0))"), "{ct}");
+    assert!(ct.ends_with("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"), "{ct}");
+    // 自分の出力を読み直せる
+    db.execute(&ct.replace("`ck`", "`ck2`")).unwrap();
+}

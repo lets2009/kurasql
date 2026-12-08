@@ -443,6 +443,8 @@ pub struct Select {
     pub compound: Vec<(SetOp, bool, Box<Select>)>,
     /// (式, 降順か)
     pub order_by: Vec<(Expr, bool)>,
+    /// GROUP BY ... WITH ROLLUP（小計・総計の行を足す）
+    pub rollup: bool,
     pub limit: Option<u64>,
     pub offset: u64,
     /// FOR UPDATE・FOR SHARE・LOCK IN SHARE MODE（書き込みと同じ順番待ちで実行する）

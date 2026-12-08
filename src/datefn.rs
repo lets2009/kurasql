@@ -31,6 +31,18 @@ pub fn to_dt(v: &Value) -> Result<Option<i64>> {
     })
 }
 
+/// 日付の無い時刻か（TIME の値、'10:00:00'・'-1:30' のような文字列）
+fn is_time_like(v: &Value) -> bool {
+    match v {
+        Value::Time(_) => true,
+        Value::Text(t) => {
+            let t = t.trim();
+            t.contains(':') && !t.contains('-') || t.starts_with('-') && !t[1..].contains('-') && t.contains(':')
+        }
+        _ => false,
+    }
+}
+
 pub fn to_time(v: &Value) -> Result<Option<i64>> {
     Ok(match v {
         Value::Null => None,
@@ -530,6 +542,13 @@ pub fn call(name: &str, vals: &[Value]) -> Option<Result<Value>> {
             }
             "TIMEDIFF" => {
                 need(2)?;
+                // 時刻どうし（'10:00:00' など日付の無いもの）は時刻の差
+                if is_time_like(&arg(0)) && is_time_like(&arg(1)) {
+                    return Ok(match (to_time(&arg(0))?, to_time(&arg(1))?) {
+                        (Some(a), Some(b)) => Value::Time(a - b),
+                        _ => Value::Null,
+                    });
+                }
                 match (to_dt(&arg(0))?, to_dt(&arg(1))?) {
                     (Some(a), Some(b)) => Value::Time(a - b),
                     _ => Value::Null,
@@ -633,6 +652,10 @@ pub fn call(name: &str, vals: &[Value]) -> Option<Result<Value>> {
                 match arg(0) {
                     Value::Null => Value::Null,
                     Value::Time(a) => Value::Time(a + sign * t),
+                    v if is_time_like(&v) => match to_time(&v)? {
+                        Some(a) => Value::Time(a + sign * t),
+                        None => Value::Null,
+                    },
                     v => match to_dt(&v)? {
                         Some(n) => Value::DateTime(n + sign * t),
                         None => Value::Null,

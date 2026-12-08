@@ -35,6 +35,59 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     Ok(e)
 }
 
+fn is_row(e: &Expr) -> bool {
+    matches!(e, Expr::Function { name, .. } if name == "ROW")
+}
+
+/// 行どうしの比較を、列ごとの比較に直す（MySQL と同じ意味。インデックスもそのまま使える）
+///   (a, b) = (x, y) → a = x AND b = y、(a, b) < (x, y) → a < x OR (a = x AND b < y)
+fn row_compare(op: BinaryOp, l: Expr, r: Expr) -> Result<Expr> {
+    let items = |e: Expr| match e {
+        Expr::Function { name, args, .. } if name == "ROW" => Some(args),
+        _ => None,
+    };
+    let (a, b) = match (items(l.clone()), items(r.clone())) {
+        (None, None) => return Ok(Expr::binary(op, l, r)),
+        (Some(a), Some(b)) if a.len() == b.len() => (a, b),
+        (Some(a), _) => return Err(DbError::Exec(format!("Operand should contain {} column(s)（行の列の数が合いません）", a.len()))),
+        (None, Some(_)) => return Err(DbError::Exec("Operand should contain 1 column(s)（行と値は比べられません）".into())),
+    };
+    let pairs: Vec<(Expr, Expr)> = a.into_iter().zip(b).collect();
+    let and_all = |op: BinaryOp, pairs: &[(Expr, Expr)]| -> Result<Expr> {
+        let mut e: Option<Expr> = None;
+        for (x, y) in pairs {
+            let c = row_compare(op, x.clone(), y.clone())?;
+            e = Some(match e {
+                None => c,
+                Some(p) => Expr::binary(BinaryOp::And, p, c),
+            });
+        }
+        Ok(e.unwrap_or(Expr::Literal(Value::Bool(true))))
+    };
+    match op {
+        BinaryOp::Eq | BinaryOp::NullSafeEq | BinaryOp::ExactEq => and_all(op, &pairs),
+        BinaryOp::Ne | BinaryOp::ExactNe => Ok(Expr::negate(and_all(if op == BinaryOp::Ne { BinaryOp::Eq } else { BinaryOp::ExactEq }, &pairs)?)),
+        _ => {
+            // 前の列から順に：前の列が等しいときだけ次の列で決める
+            let strict = match op {
+                BinaryOp::Le => BinaryOp::Lt,
+                BinaryOp::Ge => BinaryOp::Gt,
+                o => o,
+            };
+            fn lex(op: BinaryOp, strict: BinaryOp, pairs: &[(Expr, Expr)]) -> Result<Expr> {
+                let (x, y) = pairs[0].clone();
+                if pairs.len() == 1 {
+                    return row_compare(op, x, y);
+                }
+                let first = row_compare(strict, x.clone(), y.clone())?;
+                let eq = row_compare(BinaryOp::Eq, x, y)?;
+                Ok(Expr::binary(BinaryOp::Or, first, Expr::binary(BinaryOp::And, eq, lex(op, strict, &pairs[1..])?)))
+            }
+            lex(op, strict, &pairs)
+        }
+    }
+}
+
 /// SQL（; 区切りで複数可）を解析する
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
     Ok(parse_with_params(sql)?.0)
@@ -1852,6 +1905,12 @@ impl Parser {
                 }
             }
         }
+        // GROUP BY ... WITH ROLLUP
+        let rollup = !group_by.is_empty() && self.is_kw("WITH") && self.is_kw_at(1, "ROLLUP");
+        if rollup {
+            self.advance();
+            self.advance();
+        }
         let having = if self.eat_kw("HAVING") { Some(self.expr()?) } else { None };
         let mut windows = Vec::new();
         if self.eat_kw("WINDOW") {
@@ -1874,6 +1933,7 @@ impl Parser {
             from,
             where_,
             group_by,
+            rollup,
             having,
             windows,
             compound: Vec::new(),
@@ -2401,7 +2461,7 @@ impl Parser {
                     continue;
                 }
                 let r = self.bitor_expr()?;
-                l = Expr::binary(op, l, r);
+                l = row_compare(op, l, r)?;
                 continue;
             }
             if self.eat_kw("IS") {
@@ -2476,6 +2536,20 @@ impl Parser {
                     }
                 }
                 self.expect(&Token::RParen)?;
+                if is_row(&l) {
+                    // (a, b) IN ((1, 2), (3, 4))：行ごとの = を OR でつなぐ
+                    let mut e: Option<Expr> = None;
+                    for item in list {
+                        let c = row_compare(BinaryOp::Eq, l.clone(), item)?;
+                        e = Some(match e {
+                            None => c,
+                            Some(prev) => Expr::binary(BinaryOp::Or, prev, c),
+                        });
+                    }
+                    let e = e.unwrap_or(Expr::Literal(Value::Bool(false)));
+                    l = if negated { Expr::negate(e) } else { e };
+                    continue;
+                }
                 l = Expr::InList {
                     expr: Box::new(l),
                     list,
@@ -2685,6 +2759,15 @@ impl Parser {
                     return Ok(Expr::Subquery(Box::new(q)));
                 }
                 let e = self.expr()?;
+                // (a, b, ...)：行（比較・IN でだけ使える）
+                if self.peek() == &Token::Comma {
+                    let mut items = vec![e];
+                    while self.eat(&Token::Comma) {
+                        items.push(self.expr()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    return Ok(Self::func("ROW", items));
+                }
                 self.expect(&Token::RParen)?;
                 Ok(e)
             }

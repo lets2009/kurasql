@@ -169,6 +169,8 @@ thread_local! {
     pub static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// SET hakodb_exact_compare = 1：文字の比較を完全に一致で行う（= も == と同じ）
     pub static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// INSERT・UPDATE の値を作っている（0 で割ると、厳格モードではエラー。それ以外は NULL と警告）
+    pub static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// @@システム変数
     pub(crate) static SYS_VARS: RefCell<crate::infoschema::DynVars> = RefCell::new(Default::default());
 }
@@ -361,7 +363,7 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
                 }),
                 UnaryOp::BitNot => match bits(&v)? {
                     None => Ok(Value::Null),
-                    Some(x) => Ok(Value::Int(!x)),
+                    Some(x) => Ok(unsigned_value(!(x as u64))),
                 },
             }
         }
@@ -546,14 +548,27 @@ fn to_num(v: Value) -> Result<Value> {
     })
 }
 
+/// ビット演算の値（MySQL と同じく 64 ビットの符号なしとして扱う）
 fn bits(v: &Value) -> Result<Option<i64>> {
     Ok(match to_num(v.clone())? {
         Value::Null => None,
         Value::Int(i) => Some(i),
         Value::Real(r) => Some(r.round() as i64),
-        Value::Decimal(d) => Some(d.round_i64().ok_or_else(overflow)?),
+        Value::Decimal(d) => match d.round_i64() {
+            Some(i) => Some(i),
+            // BIGINT UNSIGNED の範囲（i64 を超える）
+            None => Some(d.round_to(0, true).and_then(|x| x.to_string().parse::<u64>().ok()).ok_or_else(overflow)? as i64),
+        },
         _ => unreachable!(),
     })
+}
+
+/// 64 ビットの符号なしの値（i64 に入らなければ DECIMAL で）
+pub(crate) fn unsigned_value(x: u64) -> Value {
+    match i64::try_from(x) {
+        Ok(i) => Value::Int(i),
+        Err(_) => Decimal::parse(&x.to_string()).map(Value::Decimal).unwrap_or(Value::Null),
+    }
 }
 
 fn to_dec(v: &Value) -> Decimal {
@@ -631,22 +646,22 @@ pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
         BinaryOp::Concat => Ok(Value::Text(format!("{a}{b}"))),
         BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
             let (x, y) = (bits(&a)?.unwrap(), bits(&b)?.unwrap());
-            Ok(Value::Int(match op {
-                BinaryOp::BitAnd => x & y,
-                BinaryOp::BitOr => x | y,
-                BinaryOp::BitXor => x ^ y,
+            Ok(unsigned_value(match op {
+                BinaryOp::BitAnd => (x & y) as u64,
+                BinaryOp::BitOr => (x | y) as u64,
+                BinaryOp::BitXor => (x ^ y) as u64,
                 BinaryOp::Shl => {
                     if !(0..64).contains(&y) {
                         0
                     } else {
-                        ((x as u64) << y) as i64
+                        (x as u64) << y
                     }
                 }
                 _ => {
                     if !(0..64).contains(&y) {
                         0
                     } else {
-                        ((x as u64) >> y) as i64
+                        (x as u64) >> y
                     }
                 }
             }))
@@ -657,7 +672,15 @@ pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
 
 fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
     let (a, b) = (to_num(a)?, to_num(b)?);
-    let zero = || exec_err("0 で割ることはできません");
+    // 0 で割る：MySQL と同じく、書き込みの値を作るときに厳格モードならエラー、ほかは NULL と警告（1365）
+    let zero = || {
+        let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_ascii_uppercase().contains("STRICT_"));
+        if WRITING.with(|w| w.get()) && strict {
+            return exec_err("Division by 0（0 で割ることはできません）");
+        }
+        WARNINGS.with(|w| w.borrow_mut().push("Division by 0（0 で割りました。NULL にします）".into()));
+        Ok(Value::Null)
+    };
     match (&a, &b) {
         (Value::Int(x), Value::Int(y)) => {
             let (x, y) = (*x, *y);
@@ -1027,11 +1050,37 @@ fn cast(v: Value, ty: &str) -> Result<Value> {
     let unsigned = name == "UNSIGNED";
     let (dt, mut info) = TypeInfo::from_parts(name, &nums, &[], unsigned).map_err(DbError::Exec)?;
     let shown = v.to_sql();
+    // 数への変換で、文字列の先頭だけが数のとき（'12abc'）は、その部分にして警告（MySQL と同じ）
+    let v = match (&v, dt) {
+        (Value::Text(t), DataType::Int | DataType::Decimal | DataType::Real) if v.clone().coerce(dt).is_none() => {
+            let t = t.trim_start();
+            let b = t.as_bytes();
+            let mut end = 0;
+            if end < b.len() && (b[end] == b'-' || b[end] == b'+') {
+                end += 1;
+            }
+            while end < b.len() && b[end].is_ascii_digit() {
+                end += 1;
+            }
+            if dt != DataType::Int && end < b.len() && b[end] == b'.' {
+                end += 1;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
+            }
+            let head = &t[..end];
+            let kind = if dt == DataType::Int { "INTEGER" } else { "DECIMAL" };
+            WARNINGS.with(|w| w.borrow_mut().push(format!("Truncated incorrect {kind} value: '{}'（数として読める先頭だけにしました）", t)));
+            Value::Text(if head.is_empty() || head == "-" || head == "+" { "0".into() } else { head.trim_end_matches('.').to_string() })
+        }
+        _ => v,
+    };
     if unsigned {
+        // 負の数は 2^64 を足した値になる（MySQL と同じ：CAST(-1 AS UNSIGNED) = 18446744073709551615）
         if let Some(Value::Int(i)) = v.clone().coerce(DataType::Int)
             && i < 0
         {
-            return exec_err(format!("{shown} は UNSIGNED にできません"));
+            return Ok(unsigned_value(i as u64));
         }
         info.int_bits = 64;
         info.unsigned = false;
@@ -1703,7 +1752,11 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 "RTRIM" => Value::Text(s.trim_end_matches(' ').into()),
                 "REVERSE" => Value::Text(s.chars().rev().collect()),
                 "ASCII" => Value::Int(s.bytes().next().unwrap_or(0) as i64),
-                "ORD" => Value::Int(s.chars().next().map(|c| c as i64).unwrap_or(0)),
+                // 先頭の文字の UTF-8 のバイトを並べた値（MySQL と同じ：ORD('あ') = 0xE38182）
+                "ORD" => Value::Int(s.chars().next().map(|c| {
+                    let mut b = [0u8; 4];
+                    c.encode_utf8(&mut b).bytes().fold(0i64, |a, x| a * 256 + x as i64)
+                }).unwrap_or(0)),
                 "HEX" => match v {
                     Value::Int(i) => Value::Text(format!("{:X}", i)),
                     Value::Blob(b) => Value::Text(b.iter().map(|x| format!("{x:02X}")).collect()),
@@ -2245,6 +2298,110 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 &h[20..32]
             )))
         }
+        // BIN・OCT・CONV（数の書き方を変える。MySQL と同じく 64 ビットの符号なし）
+        "BIN" | "OCT" | "CONV" => {
+            let (from, to) = match name {
+                "BIN" => {
+                    arg_count(name, &vals, 1, 1)?;
+                    (10, 2)
+                }
+                "OCT" => {
+                    arg_count(name, &vals, 1, 1)?;
+                    (10, 8)
+                }
+                _ => {
+                    arg_count(name, &vals, 3, 3)?;
+                    let b = |v: &Value| match v.clone().coerce(DataType::Int) {
+                        Some(Value::Int(i)) => i.unsigned_abs() as u32,
+                        _ => 0,
+                    };
+                    (b(&vals[1]), b(&vals[2]))
+                }
+            };
+            if any_null || !(2..=36).contains(&from) || !(2..=36).contains(&to) {
+                return Ok(Value::Null);
+            }
+            let text = vals[0].to_string();
+            let t = text.trim();
+            let (neg, digits) = match t.strip_prefix('-') {
+                Some(d) => (true, d),
+                None => (false, t),
+            };
+            // 読める先頭の部分だけ（MySQL と同じ）
+            let mut n: u64 = 0;
+            for c in digits.chars() {
+                match c.to_digit(from) {
+                    Some(d) => n = n.wrapping_mul(from as u64).wrapping_add(d as u64),
+                    None => break,
+                }
+            }
+            if neg {
+                n = n.wrapping_neg();
+            }
+            let mut out = Vec::new();
+            loop {
+                out.push(std::char::from_digit((n % to as u64) as u32, to).unwrap().to_ascii_uppercase());
+                n /= to as u64;
+                if n == 0 {
+                    break;
+                }
+            }
+            Ok(Value::Text(out.iter().rev().collect()))
+        }
+        // UUID の文字列 ⇔ 16 バイト（2 つ目が真なら時刻の部分を前に入れ替える。MySQL と同じ）
+        "UUID_TO_BIN" => {
+            arg_count(name, &vals, 1, 2)?;
+            if vals[0].is_null() {
+                return Ok(Value::Null);
+            }
+            let hex: String = vals[0].to_string().chars().filter(|c| *c != '-' && *c != '{' && *c != '}').collect();
+            let mut b = base_hex(&hex).filter(|b| b.len() == 16).ok_or_else(|| DbError::Exec(format!("Incorrect string value: '{}' for function uuid_to_bin（UUID ではありません）", vals[0])))?;
+            if vals.get(1).is_some_and(is_true) {
+                let mut s = Vec::with_capacity(16);
+                s.extend_from_slice(&b[6..8]);
+                s.extend_from_slice(&b[4..6]);
+                s.extend_from_slice(&b[0..4]);
+                s.extend_from_slice(&b[8..]);
+                b = s;
+            }
+            Ok(Value::Blob(b))
+        }
+        "BIN_TO_UUID" => {
+            arg_count(name, &vals, 1, 2)?;
+            let b = match &vals[0] {
+                Value::Null => return Ok(Value::Null),
+                Value::Blob(b) => b.clone(),
+                v => v.to_string().into_bytes(),
+            };
+            if b.len() != 16 {
+                return exec_err("BIN_TO_UUID には 16 バイトの値を渡してください");
+            }
+            let b = if vals.get(1).is_some_and(is_true) {
+                let mut s = Vec::with_capacity(16);
+                s.extend_from_slice(&b[4..8]);
+                s.extend_from_slice(&b[2..4]);
+                s.extend_from_slice(&b[0..2]);
+                s.extend_from_slice(&b[8..]);
+                s
+            } else {
+                b
+            };
+            let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            Ok(Value::Text(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])))
+        }
+        "BIT_COUNT" => {
+            arg_count(name, &vals, 1, 1)?;
+            Ok(match bits(&vals[0])? {
+                None => Value::Null,
+                Some(x) => Value::Int((x as u64).count_ones() as i64),
+            })
+        }
+        "ROW" => exec_err(format!("Operand should contain 1 column(s)（行 ({} 列) は比較・IN でだけ使えます）", vals.len())),
+        // ANY_VALUE(x)：どれかの行の値（GROUP BY の確かめを外す）
+        "ANY_VALUE" => {
+            arg_count(name, &vals, 1, 1)?;
+            Ok(vals[0].clone())
+        }
         "GREATEST" | "LEAST" => {
             if vals.is_empty() {
                 return exec_err(format!("{name} には引数が必要です"));
@@ -2273,6 +2430,14 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         _ if crate::ast::WINDOW_ONLY.contains(&name) => exec_err(format!("{name} は窓関数です。{name}() OVER (...) の形で使ってください")),
         _ => exec_err(format!("関数 {name} はありません")),
     }
+}
+
+/// 16 進の文字列をバイトに（読めなければ None）
+fn base_hex(h: &str) -> Option<Vec<u8>> {
+    if !h.is_ascii() || h.len() % 2 == 1 {
+        return None;
+    }
+    (0..h.len()).step_by(2).map(|k| u8::from_str_radix(&h[k..k + 2], 16).ok()).collect()
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

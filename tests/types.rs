@@ -82,7 +82,7 @@ fn expressions() {
         ("5 | 3", "7"),
         ("5 ^ 3", "6"),
         ("1 << 4", "16"),
-        ("~0 = -1", "TRUE"),
+        ("~0 = 18446744073709551615", "TRUE"),
         ("TRUE XOR FALSE", "TRUE"),
         ("NULL <=> NULL", "TRUE"),
         ("1 <=> NULL", "FALSE"),

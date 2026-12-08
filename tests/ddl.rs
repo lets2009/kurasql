@@ -257,7 +257,7 @@ fn other_ddl() {
         vec!["c|1|ix_two|1|大文字", "c|1|ix_two|2|小数"]
     );
     let create = rows(&mut db, "SHOW CREATE TABLE a2").remove(0).remove(1).to_string();
-    assert!(create.contains("`id` INT NOT NULL AUTO_INCREMENT"), "{create}");
+    assert!(create.contains("`id` int NOT NULL AUTO_INCREMENT"), "{create}");
     assert!(create.contains("PRIMARY KEY (`id`)"), "{create}");
     assert!(create.contains("KEY `ix_v` (`v`)"), "{create}");
     assert!(create.contains("AUTO_INCREMENT=2"), "{create}");
