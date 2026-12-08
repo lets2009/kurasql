@@ -220,10 +220,10 @@ fn column_types_and_limits() {
     assert_eq!(s(&mut db, "SELECT 名前 FROM 商品 WHERE id = '2'"), "みかん");
     let d = rows(&mut db, "DESCRIBE 商品");
     let types: Vec<String> = d.iter().map(|r| r[1].to_string()).collect();
-    assert_eq!(types[0], "INT UNSIGNED");
-    assert_eq!(types[1], "VARCHAR(10)");
-    assert_eq!(types[2], "DECIMAL(8,2)");
-    assert_eq!(types[4], "ENUM('販売中','停止')");
+    assert_eq!(types[0], "int unsigned");
+    assert_eq!(types[1], "varchar(10)");
+    assert_eq!(types[2], "decimal(8,2)");
+    assert_eq!(types[4], "enum('販売中','停止')");
 
     // 入らない値
     let bad = [

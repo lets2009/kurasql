@@ -502,3 +502,16 @@ pub fn free_all(pager: &mut Pager, root: PageId) -> Result<()> {
     }
     pager.free(root)
 }
+
+/// 木のページ数（information_schema.TABLES の INDEX_LENGTH 用）
+pub fn page_count(pager: &mut Pager, root: PageId) -> Result<i64> {
+    if root == 0 {
+        return Ok(0);
+    }
+    let node = read(pager, root)?;
+    let mut n = 1;
+    for &c in &node.children {
+        n += page_count(pager, c)?;
+    }
+    Ok(n)
+}

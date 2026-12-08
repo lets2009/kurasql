@@ -20,3 +20,5 @@ php artisan db:show && php artisan db:table posts && php artisan migrate:rollbac
 ```
 
 2026-12-07 時点で、Laravel 13・PHP 8.5（pdo_mysql・mysqli）・mysql 8.0 の公式クライアントで通ることを確かめた。
+
+WordPress：Docker で WordPress（PHP 8.3）を hakodb につなぎ、`wp core install`、投稿・固定ページ・カテゴリー・タグ・コメント・ユーザー・検索・メニュー・リビジョン・ゴミ箱・オプション・一時データ・書き出し・`search-replace`、表側の画面・管理画面・REST API、WooCommerce（REST API で商品・カテゴリー・クーポン・顧客・注文・在庫・売上レポート）を流し、本物の MySQL 8.0 につないだ WordPress と結果を突き合わせた（2026-12-09。違いは同じ値の行どうしの並び順と、表の大きさの数字だけ）。

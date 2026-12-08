@@ -163,6 +163,7 @@ thread_local! {
     pub static LAST_INSERT_ID: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// ROW_COUNT() の値
     pub static ROW_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+    pub static FOUND_ROWS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// @変数（文の間は Database の session に戻す）
     pub static USER_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
     /// 文の実行中に出た警告（IGNORE で飛ばした行など）
@@ -2420,7 +2421,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         }
         "DATABASE" | "SCHEMA" => Ok(crate::infoschema::sys_var("database").unwrap_or(Value::Null)),
         "ROW_COUNT" => Ok(Value::Int(ROW_COUNT.with(|c| c.get()))),
-        "FOUND_ROWS" => Ok(Value::Int(0)),
+        "FOUND_ROWS" => Ok(Value::Int(FOUND_ROWS.with(|c| c.get()))),
         "VERSION" => Ok(crate::infoschema::sys_var("version").unwrap_or(Value::Null)),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
             Ok(crate::infoschema::sys_var("current_user").unwrap_or(Value::Text("root@localhost".into())))

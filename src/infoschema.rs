@@ -82,8 +82,9 @@ fn static_variables() -> &'static HashMap<String, Value> {
         put("sql_select_limit", Value::Int(i64::MAX));
         put("sql_auto_is_null", Value::Int(0));
         put("unique_checks", Value::Int(1));
-        put("default_storage_engine", t("hakodb"));
-        put("storage_engine", t("hakodb"));
+        // MySQL の道具が見る値（中身は hakodb の保存方式。InnoDB として見せる）
+        put("default_storage_engine", t("InnoDB"));
+        put("storage_engine", t("InnoDB"));
         put("explicit_defaults_for_timestamp", Value::Int(1));
         put("div_precision_increment", Value::Int(4));
         put("group_concat_max_len", Value::Int(1024));
@@ -414,7 +415,27 @@ impl Database {
     }
 
     /// information_schema の表
-    pub(crate) fn info_schema_table(&self, table: &str) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+    /// 表ごとの (見えている行数, データのバイト数, インデックスのバイト数)（information_schema.TABLES 用）
+    pub(crate) fn table_sizes(&mut self) -> Result<HashMap<String, (i64, i64, i64)>> {
+        let mut out = HashMap::new();
+        for ti in 0..self.catalog.tables.len() {
+            let tb = self.catalog.tables[ti].clone();
+            if !self.can_see(&tb.name) {
+                continue;
+            }
+            let rows = crate::executor::count_visible(&mut self.pager, &tb)?;
+            let data = crate::heap::page_count(&mut self.pager, tb.first_page)?;
+            let mut index = 0;
+            for r in tb.indexes.iter().map(|x| x.root).chain(tb.fulltext.iter().map(|f| f.root)).chain((tb.hist_root != 0).then_some(tb.hist_root)) {
+                index += crate::btree::page_count(&mut self.pager, r)?;
+            }
+            let ps = crate::pager::PAGE_SIZE as i64;
+            out.insert(tb.name.to_lowercase(), (rows, data * ps, index * ps));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn info_schema_table(&self, table: &str, sizes: Option<&HashMap<String, (i64, i64, i64)>>) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
         let db = t(&self.db_name);
         let def = t("def");
         // 権限の無い表は見せない
@@ -430,18 +451,20 @@ impl Database {
             }
             "tables" => {
                 for tb in &tables {
+                    let (n, data, index) = sizes.and_then(|s| s.get(&tb.name.to_lowercase()).copied()).unwrap_or((0, 0, 0));
                     rows.push(vec![
                         def.clone(),
                         db.clone(),
                         t(&tb.name),
                         t("BASE TABLE"),
-                        t("hakodb"),
+                        // MySQL の道具が見る値（SHOW CREATE TABLE と同じく InnoDB として見せる）
+                        t("InnoDB"),
                         Value::Int(10),
                         t("Dynamic"),
-                        Value::Null,
-                        Value::Int(0),
-                        Value::Int(0),
-                        Value::Int(0),
+                        Value::Int(n),
+                        Value::Int(if n > 0 { data / n } else { 0 }),
+                        Value::Int(data),
+                        Value::Int(index),
                         if tb.auto_col().is_some() { Value::Int(tb.auto_inc + 1) } else { Value::Null },
                         Value::Null,
                         Value::Null,
@@ -689,7 +712,7 @@ impl Database {
                 cols(&["COLLATION_NAME", "CHARACTER_SET_NAME", "ID", "IS_DEFAULT", "IS_COMPILED", "SORTLEN"])
             }
             "engines" => {
-                rows.push(vec![t("hakodb"), t("DEFAULT"), t("hakodb の保存方式"), t("YES"), t("NO"), t("YES")]);
+                rows.push(vec![t("InnoDB"), t("DEFAULT"), t("hakodb の保存方式（MySQL の道具のため InnoDB として見せる）"), t("YES"), t("NO"), t("YES")]);
                 cols(&["ENGINE", "SUPPORT", "COMMENT", "TRANSACTIONS", "XA", "SAVEPOINTS"])
             }
             // performance_schema（状態と変数だけ）

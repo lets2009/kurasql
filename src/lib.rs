@@ -74,6 +74,8 @@ pub struct Session {
     pub autocommit: bool,
     pub fk_checks: bool,
     pub last_insert_id: i64,
+    /// FOUND_ROWS() の値（直前の SELECT の件数）
+    pub found_rows: i64,
     /// 直前の文で変わった行数（ROW_COUNT()）
     pub row_count: i64,
     /// ログインしたユーザー（名前, ホストの型）。None は管理者（何でもできる）
@@ -109,6 +111,7 @@ impl Default for Session {
             autocommit: true,
             fk_checks: true,
             last_insert_id: 0,
+            found_rows: 0,
             row_count: -1,
             user: None,
             login: "root@localhost".into(),
@@ -347,6 +350,7 @@ impl Database {
         // 式の計算で使う変数を用意する
         eval::LAST_INSERT_ID.with(|c| c.set(self.session.last_insert_id));
         eval::ROW_COUNT.with(|c| c.set(self.session.row_count));
+        eval::FOUND_ROWS.with(|c| c.set(self.session.found_rows));
         let vars = std::mem::take(&mut self.session.user_vars);
         eval::USER_VARS.with(|v| *v.borrow_mut() = vars);
         eval::SYS_VARS.with(|v| *v.borrow_mut() = self.dyn_vars());

@@ -593,7 +593,7 @@ UNLOCK TABLES;
     assert_eq!(cols[0], "Name");
     assert_eq!(cols[17], "Comment");
     assert_eq!(r.len(), 1);
-    assert_eq!(r[0][1], text("hakodb"));
+    assert_eq!(r[0][1], text("InnoDB"));
     assert_eq!(rows(&mut db, "SHOW TABLE STATUS").len(), 2);
     let (cols, r) = table(&mut db, "SHOW CREATE TABLE v");
     assert_eq!(cols[0], "View");
@@ -896,4 +896,37 @@ fn rollup_row_compare_and_mysql_functions() {
     assert!(ct.ends_with("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"), "{ct}");
     // 自分の出力を読み直せる
     db.execute(&ct.replace("`ck`", "`ck2`")).unwrap();
+}
+
+#[test]
+fn wordpress_compat_zero_dates_loose_mode_found_rows() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    // 既定（厳格モード＋NO_ZERO_DATE）ではゼロの日付を断る
+    assert!(err(&mut db, "CREATE TABLE z (d DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00')").contains("Incorrect"));
+    // WordPress と同じく外すと使える
+    db.execute("SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'").unwrap();
+    db.execute("CREATE TABLE z (id INT PRIMARY KEY, d DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00', p DECIMAL(10,2), v LONGTEXT)").unwrap();
+    db.execute("INSERT INTO z (id, p, v) VALUES (1, '', '1796740912'), (2, '12abc', 'a:4:{x}'), (3, 5, '7')").unwrap();
+    assert_eq!(one(&mut db, "SELECT d FROM z WHERE id = 1").to_string(), "0000-00-00 00:00:00");
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM z WHERE d = '0000-00-00 00:00:00'"), int(3));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM z WHERE d < '2000-01-01'"), int(3));
+    // 厳格モードでないので、数でない文字は先頭の数（無ければ 0）にして警告
+    assert_eq!(one(&mut db, "SELECT p FROM z WHERE id = 1").to_string(), "0.00");
+    assert_eq!(one(&mut db, "SELECT p FROM z WHERE id = 2").to_string(), "12.00");
+    // 文字と数の比較は、文字を数として読む（読めなければ 0）
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM z WHERE v < 1796740913"), int(3));
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM z WHERE v > 100"), int(1));
+    // SQL_CALC_FOUND_ROWS と FOUND_ROWS()
+    assert_eq!(rows(&mut db, "SELECT SQL_CALC_FOUND_ROWS id FROM z ORDER BY id LIMIT 1, 1"), vec![vec![int(2)]]);
+    assert_eq!(one(&mut db, "SELECT FOUND_ROWS()"), int(3));
+    rows(&mut db, "SELECT id FROM z WHERE id > 1");
+    assert_eq!(one(&mut db, "SELECT FOUND_ROWS()"), int(2));
+    // DESCRIBE は MySQL と同じ見出し
+    let Output::Rows { columns, rows: r } = db.execute("DESCRIBE z").unwrap().pop().unwrap() else { panic!() };
+    assert_eq!(columns, vec!["Field", "Type", "Null", "Key", "Default", "Extra"]);
+    assert_eq!(r[0][3], Value::Text("PRI".into()));
+    // information_schema.TABLES に行数と大きさ
+    let t = rows(&mut db, "SELECT ENGINE, TABLE_ROWS, DATA_LENGTH > 0 FROM information_schema.TABLES WHERE TABLE_NAME = 'z'");
+    assert_eq!(t[0], vec![Value::Text("InnoDB".into()), int(3), Value::Bool(true)]);
 }

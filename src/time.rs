@@ -79,7 +79,15 @@ pub fn now_local() -> i64 {
 
 // ---------- 表示 ----------
 
+/// ゼロの日付（'0000-00-00'）を表す日。実在のどの日付よりも小さい（並べるといちばん前。MySQL と同じ）
+pub const ZERO_DAYS: i64 = -50_000_000;
+/// ゼロの日時（'0000-00-00 00:00:00'）
+pub const ZERO_DT: i64 = ZERO_DAYS * DAY_US;
+
 pub fn format_date(days: i64) -> String {
+    if days == ZERO_DAYS {
+        return "0000-00-00".into();
+    }
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -90,6 +98,9 @@ fn frac(us: i64) -> String {
 
 /// 現地時間のそのままの値を "2026-12-07 10:15:30" に
 pub fn format_datetime(naive_us: i64) -> String {
+    if naive_us == ZERO_DT {
+        return "0000-00-00 00:00:00".into();
+    }
     let days = naive_us.div_euclid(DAY_US);
     let rest = naive_us.rem_euclid(DAY_US);
     let s = rest / SEC_US;
@@ -142,6 +153,10 @@ fn parse_date_part(date: &str) -> Option<i64> {
         }
         (num(ds[0])?, num(ds[1])?, num(ds[2])?)
     };
+    // ゼロの日付
+    if (y, mo, d) == (0, 0, 0) {
+        return Some(ZERO_DAYS);
+    }
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
@@ -197,6 +212,10 @@ fn parse_naive(s: &str) -> Option<(i64, Option<i64>)> {
         }
     }
     let clock = if rest.is_empty() { 0 } else { parse_clock(rest, 23)? };
+    if days == ZERO_DAYS {
+        // ゼロの日時は 00:00:00 だけ。時差も付けない
+        return (clock == 0).then_some((ZERO_DT, None));
+    }
     Some((days * DAY_US + clock, offset))
 }
 

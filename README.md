@@ -169,7 +169,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 
 ### MySQL と違うところ（わざと）
 
-- 型が厳密（INT の列に `'abc'` は入らない。MySQL は 0 にして警告）。数字の文字列（`'5'`）は入る
+- 型の扱いは `sql_mode` に従う（MySQL と同じ）：厳格モード（既定）では INT の列に `'abc'` は入らない。厳格モードを外すと（WordPress など）、数の列は読める先頭の数（無ければ 0）、日付の列はゼロの日付にして警告 1366。ゼロの日付 `'0000-00-00'` は、`NO_ZERO_DATE` と厳格モードの両方があるときだけ断る。文字と数を比べるときは文字を数として読む（`'12abc'` は 12、読めなければ 0）
 - 文字列の比較は、大文字・小文字、全角・半角の英数字、ひらがな・カタカナ、半角カナ（`ｶﾞ` ＝ `ガ` ＝ `が`）を区別しない（`=`・`LIKE`・`INSTR`・インデックス・一意・`GROUP BY`・`FULLTEXT` すべて）。MySQL の既定（`utf8mb4_0900_ai_ci`）と違い、濁点・半濁点（`ハハ` と `パパ`）とアクセント（é と e）は区別する。全部区別したいときは `a == b`（hakodb 独自。否定は `!==`。文字以外は `=` と同じで、インデックスも使う）か、`BINARY x`・`x COLLATE utf8mb4_bin`・`x COLLATE utf8mb4_ja_0900_as_cs`。接続ごとに `SET hakodb_exact_compare = 1` とすると、その接続の `=`・`<>`・`<`・`>`・`IN`・`LIKE`・`<=>`・`ANY`/`ALL` も完全に一致で比べる（一意の制約・`GROUP BY`・`DISTINCT`・`UNION` の重なり、`INSTR` などの関数は変わらない）
 - 前の形式のファイルを開くと、文字のキーの作り方が変わったのでインデックスを作り直す（ひらがな・カタカナだけが違う値が一意の列にあると、開けない）
 - 列に書いた `REFERENCES`（列の後ろに書く外部キー）も効く（MySQL は無視する）
@@ -185,7 +185,9 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - REPEATABLE READ で、見る時点より後にほかの接続が変えた表を読むときは、主キーの条件なら履歴のインデックスも使い、それ以外は全件を読む
 - ロックは行（版）ごとだけで、範囲のロック（ギャップロック）は無い。`FOR SHARE`・`LOCK IN SHARE MODE` と、外部キーの子を入れたときの親の行は共有ロック（共有どうしは並び、書き換えは待つ）
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
-- `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は日本語の見出し
+- `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は `SHOW COLUMNS` と同じ（`Field`・`Type`・`Null`・`Key`・`Default`・`Extra`）
+- `ORDER BY` で同じ値の行どうしの順は、MySQL（主キーの順に読む）と違うことがある（hakodb は行を置いた順。インデックスの列を書き換えた行は後ろへ移る）。SQL では決まっていない順なので、順が要るなら `ORDER BY` に主キーも足す
+- ストレージエンジンは、MySQL の道具のために `InnoDB` として見せる（`information_schema.TABLES`・`SHOW ENGINES`・`@@default_storage_engine`。中身は hakodb の保存方式）
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
 - 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割ると NULL と警告 1365、INSERT・UPDATE の値なら厳格モードでエラー（MySQL と同じ）
 - `SHOW CREATE TABLE` は MySQL と同じ形（型は小文字、`ENGINE=InnoDB`・`COLLATE=utf8mb4_0900_ai_ci`、CHECK は名前の順）。mysqldump の出力をそのまま MySQL に戻せる

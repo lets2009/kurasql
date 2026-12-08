@@ -1251,35 +1251,6 @@ impl Database {
         v.join(" ")
     }
 
-    pub(crate) fn describe(&self, name: &str) -> Result<Output> {
-        let t = &self.catalog.tables[self.table_index(name)?];
-        let rows = t
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let key = match Self::key_kind(t, i) {
-                    "PRI" => "主キー",
-                    "UNI" => "一意",
-                    "MUL" => "索引",
-                    _ => "",
-                };
-                vec![
-                    Value::Text(c.name.clone()),
-                    Value::Text(c.info.display.clone()),
-                    Value::Text(if c.not_null { "不可" } else { "可" }.into()),
-                    Value::Text(key.into()),
-                    Self::default_shown(c),
-                    Value::Text(Self::extra(c)),
-                ]
-            })
-            .collect();
-        Ok(Output::Rows {
-            columns: ["列", "型", "NULL", "キー", "既定値", "補足"].iter().map(|s| s.to_string()).collect(),
-            rows,
-        })
-    }
-
     pub(crate) fn show_columns(&self, name: &str) -> Result<Output> {
         let t = &self.catalog.tables[self.table_index(name)?];
         let rows = t

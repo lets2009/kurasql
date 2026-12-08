@@ -398,3 +398,14 @@ pub fn write_at(pager: &mut Pager, rid: RowId, pos: usize, bytes: &[u8]) -> Resu
     b[off + pos..off + pos + bytes.len()].copy_from_slice(bytes);
     Ok(())
 }
+
+/// 行のページのつながりのページ数（information_schema.TABLES の DATA_LENGTH 用。あふれページは数えない）
+pub fn page_count(pager: &mut Pager, first: PageId) -> Result<i64> {
+    let mut n = 0;
+    let mut pid = first;
+    while pid != 0 {
+        n += 1;
+        pid = get_u32(pager.page(pid)?, 0);
+    }
+    Ok(n)
+}

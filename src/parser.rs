@@ -1850,6 +1850,7 @@ impl Parser {
         }
         // DISTINCT・ALL と、結果に関係しない修飾語（SQL_NO_CACHE など。mysqldump が使う）
         let mut distinct = false;
+        let mut calc_found_rows = false;
         loop {
             if self.eat_kw("DISTINCT") || self.eat_kw("DISTINCTROW") {
                 distinct = true;
@@ -1857,6 +1858,12 @@ impl Parser {
                 || ["SQL_NO_CACHE", "SQL_CACHE", "HIGH_PRIORITY", "STRAIGHT_JOIN", "SQL_SMALL_RESULT", "SQL_BIG_RESULT", "SQL_BUFFER_RESULT"]
                     .iter()
                     .any(|k| self.eat_kw(k)))
+                && !{
+                    // SQL_CALC_FOUND_ROWS：LIMIT を外した件数を FOUND_ROWS() で返す
+                    let c = self.eat_kw("SQL_CALC_FOUND_ROWS");
+                    calc_found_rows |= c;
+                    c
+                }
             {
                 break;
             }
@@ -1934,6 +1941,7 @@ impl Parser {
             where_,
             group_by,
             rollup,
+            calc_found_rows,
             having,
             windows,
             compound: Vec::new(),

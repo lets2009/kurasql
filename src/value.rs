@@ -374,6 +374,39 @@ enum Num {
     F(f64),
 }
 
+/// 文字の先頭の数の部分（'12abc' → 12、'a:4' → 0。MySQL が文字を数として比べるとき）
+pub(crate) fn text_prefix_f64(t: &str) -> f64 {
+    let t = t.trim_start();
+    let b = t.as_bytes();
+    let mut end = 0;
+    if end < b.len() && (b[end] == b'-' || b[end] == b'+') {
+        end += 1;
+    }
+    let digits = end;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end < b.len() && b[end] == b'.' {
+        end += 1;
+        while end < b.len() && b[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if end > digits && end < b.len() && (b[end] == b'e' || b[end] == b'E') {
+        let mut e = end + 1;
+        if e < b.len() && (b[e] == b'-' || b[e] == b'+') {
+            e += 1;
+        }
+        if e < b.len() && b[e].is_ascii_digit() {
+            while e < b.len() && b[e].is_ascii_digit() {
+                e += 1;
+            }
+            end = e;
+        }
+    }
+    t[..end].parse().unwrap_or(0.0)
+}
+
 fn num_of(v: &Value) -> Option<Num> {
     match v {
         Value::Int(i) => Some(Num::I(*i)),
@@ -508,6 +541,9 @@ impl Value {
                 Some(v) => x.compare(&v),
                 None => Some(Ordering::Less),
             },
+            // 文字と数：数として読めなければ、先頭の数の部分（無ければ 0）で比べる（MySQL と同じ）
+            (Text(t), Int(_) | Real(_) | Decimal(_) | Bool(_)) => num_cmp(num_of(self).unwrap_or(Num::F(text_prefix_f64(t))), num_of(other)?),
+            (Int(_) | Real(_) | Decimal(_) | Bool(_), Text(t)) => num_cmp(num_of(self)?, num_of(other).unwrap_or(Num::F(text_prefix_f64(t)))),
             _ => num_cmp(num_of(self)?, num_of(other)?),
         }
     }
@@ -598,9 +634,33 @@ impl Value {
     /// 列の型に合わせ、長さ・桁・範囲・選択肢を確かめる。合わなければ理由を返す。
     pub fn fit(self, ty: DataType, info: &TypeInfo) -> std::result::Result<Value, String> {
         let shown = self.to_sql();
-        let v = self
-            .coerce(ty)
-            .ok_or_else(|| format!("{} 型です。{shown} は入れられません", info.display))?;
+        // 厳格モードでないとき（WordPress などが外して使う）に読み替えるための、元の文字
+        let text = match (&self, ty) {
+            (Value::Text(t), DataType::Int | DataType::Decimal | DataType::Real | DataType::Date | DataType::DateTime) => Some(t.clone()),
+            _ => None,
+        };
+        let v = match self.coerce(ty) {
+            Some(v) => v,
+            // 厳格モードでなければ、MySQL と同じく読める形にして警告（数は先頭の数の部分・無ければ 0、日付はゼロの日付）
+            None if text.is_some() && !strict_mode() => {
+                let t = text.unwrap_or_default();
+                crate::eval::WARNINGS.with(|w| {
+                    w.borrow_mut().push(format!("Incorrect {} value: '{t}' for column（厳格モードでないので読める値にしました）", info.display.to_lowercase()))
+                });
+                let lenient = match ty {
+                    DataType::Date => Value::Date(time::ZERO_DAYS),
+                    DataType::DateTime => Value::DateTime(time::ZERO_DT),
+                    DataType::Int => Value::Int(text_prefix_f64(&t).round() as i64),
+                    _ => Value::Real(text_prefix_f64(&t)),
+                };
+                lenient.coerce(ty).ok_or_else(|| format!("{} 型です。{shown} は入れられません", info.display))?
+            }
+            None => return Err(format!("{} 型です。{shown} は入れられません", info.display)),
+        };
+        // ゼロの日付は、厳格モードで NO_ZERO_DATE のときだけ断る（MySQL と同じ。WordPress は外して使う）
+        if matches!(v, Value::Date(time::ZERO_DAYS) | Value::DateTime(time::ZERO_DT)) && strict_mode() && sql_mode_has("NO_ZERO_DATE") {
+            return Err(format!("Incorrect {} value: {shown}（ゼロの日付です。sql_mode から NO_ZERO_DATE を外すと入れられます）", info.display));
+        }
         Ok(match v {
             Value::Int(i) if ty == DataType::Int => {
                 let (lo, hi) = info.int_range();
@@ -691,6 +751,10 @@ impl Value {
 }
 
 /// sql_mode に STRICT_TRANS_TABLES か STRICT_ALL_TABLES があるか（既定はある）
+fn sql_mode_has(flag: &str) -> bool {
+    crate::infoschema::sys_var("sql_mode").is_some_and(|v| v.to_string().to_ascii_uppercase().split(',').any(|f| f.trim() == flag))
+}
+
 fn strict_mode() -> bool {
     crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_ascii_uppercase().contains("STRICT_"))
 }

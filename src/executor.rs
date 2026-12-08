@@ -1104,8 +1104,17 @@ impl Database {
                 let out = self.run(*inner)?;
                 self.filter_show(out, f)
             }
-            Statement::Select(s) => {
+            Statement::Select(mut s) => {
+                // FOUND_ROWS()：SQL_CALC_FOUND_ROWS なら LIMIT を外した件数、無ければ返した行数（MySQL と同じ）
+                if s.calc_found_rows {
+                    let (limit, offset) = (s.limit.take(), std::mem::take(&mut s.offset));
+                    let (columns, rows) = self.query(*s)?;
+                    self.session.found_rows = rows.len() as i64;
+                    let rows = rows.into_iter().skip(offset as usize).take(limit.map(|l| l as usize).unwrap_or(usize::MAX)).collect();
+                    return Ok(Output::Rows { columns, rows });
+                }
                 let (columns, rows) = self.query(*s)?;
+                self.session.found_rows = rows.len() as i64;
                 Ok(Output::Rows { columns, rows })
             }
             Statement::Update { table, assignments, where_, order_by, limit, ignore } => {
@@ -1130,7 +1139,9 @@ impl Database {
                         .collect(),
                 })
             }
-            Statement::Describe(name) => self.describe(&name),
+            // DESCRIBE は SHOW COLUMNS と同じ（MySQL と同じ見出し Field・Type・Null・Key・Default・Extra）
+            Statement::Describe(name) if self.catalog.views.iter().any(|v| v.name.eq_ignore_ascii_case(&name)) => self.show_view_columns(&name),
+            Statement::Describe(name) => self.show_columns(&name),
             // ビューなら SHOW CREATE VIEW と同じ（MySQL と同じ。mysqldump が使う）
             Statement::ShowCreateTable(name) if self.catalog.views.iter().any(|v| v.name.eq_ignore_ascii_case(&name)) => {
                 self.show_create_view(&name)
@@ -1246,6 +1257,7 @@ impl Database {
             where_,
             group_by: Vec::new(),
             rollup: false,
+            calc_found_rows: false,
             having: None,
             windows: Vec::new(),
             compound: Vec::new(),

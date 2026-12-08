@@ -1430,7 +1430,9 @@ impl Database {
             Source::Table { name, version } => {
                 let name = if name.contains('.') { self.norm_table(&name)? } else { name };
                 if let Some(tb) = name.strip_prefix("information_schema.") {
-                    let (h, rows) = self.info_schema_table(tb)?;
+                    // TABLES の行数・大きさは、ページを読んで数える
+                    let sizes = if tb.eq_ignore_ascii_case("tables") { Some(self.table_sizes()?) } else { None };
+                    let (h, rows) = self.info_schema_table(tb, sizes.as_ref())?;
                     let alias = f.alias.unwrap_or_else(|| tb.to_string());
                     let scope = Scope::named(Some(&alias), h);
                     return Ok(Src { alias, scope, data: SrcData::Rows(rows), join: f.join, on: f.on });

@@ -437,7 +437,9 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (3819, "HY000")
             } else if has("0 で割る") {
                 (1365, "22012")
-            } else if has("Truncated incorrect") {
+            } else if has("Incorrect ") && has(" for column") {
+                (1366, "HY000")
+            } else if (has("Incorrect ") && has(" value:")) || has("Truncated incorrect") {
                 (1292, "22007")
             } else if has("Data truncated") {
                 (1265, "01000")
