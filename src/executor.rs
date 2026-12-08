@@ -1171,6 +1171,12 @@ impl Database {
             Statement::Grant { privs, level, users, grant_option } => self.grant(privs, level, users, grant_option),
             Statement::Revoke { privs, level, users } => self.revoke(privs, level, users),
             Statement::ShowGrants(u) => self.show_grants(u),
+            Statement::CreateRole { roles, if_not_exists } => self.create_roles(roles, if_not_exists),
+            Statement::DropRole { roles, if_exists } => self.drop_roles(roles, if_exists),
+            Statement::GrantRole { roles, users, admin } => self.grant_roles(roles, users, admin),
+            Statement::RevokeRole { roles, users } => self.revoke_roles(roles, users),
+            Statement::SetDefaultRole { roles, users } => self.set_default_roles(roles, users),
+            Statement::SetRole(sel) => self.set_role(sel),
             Statement::UpdateMulti { from, assignments, where_ } => self.update_multi(from, assignments, where_),
             // WITH の表を作ってから UPDATE・DELETE を実行し、終わったら捨てる
             Statement::WithDml { with, recursive, stmt } => {

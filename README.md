@@ -151,7 +151,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | トランザクション | `BEGIN`・`START TRANSACTION`・`COMMIT`・`ROLLBACK`、`SAVEPOINT`・`ROLLBACK TO`・`RELEASE SAVEPOINT`、`SET autocommit = 0` |
 | 変数 | `@変数`（`SET @x = 1`・`@x := 式`）、`@@システム変数`（`@@version`・`@@sql_mode` など）、`SET NAMES`・`SET FOREIGN_KEY_CHECKS`・`SET SESSION ...` |
 | データベース | `データベース名.表名`、`USE`、`SHOW DATABASES`・`SHOW VARIABLES`、`SHOW ... LIKE`・`WHERE`、`information_schema`（TABLES・COLUMNS・STATISTICS・KEY_COLUMN_USAGE・REFERENTIAL_CONSTRAINTS など）、`performance_schema` の状態 |
-| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`） |
+| 接続 | MySQL の通信方式（普通の問い合わせ・プリペアド文・複数の文・複数の結果）、同時接続、読み取りの同時実行、書き込みどうしの同時実行（行ごとのロック・デッドロックの検出）、分離レベル（`READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`）、`SELECT ... FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`、TLS（自己署名の自動作成・TLS 必須の設定）、複数のユーザーと権限（`CREATE USER`・`GRANT`・`REVOKE`・`SHOW GRANTS`、`'名前'@'ホスト'`）、列ごとの権限（`GRANT SELECT (a, b), UPDATE (c) ON t TO u`。`SELECT *`・WHERE で読む列も確かめる）、ロール（`CREATE ROLE`・`DROP ROLE`・`GRANT ロール TO u [WITH ADMIN OPTION]`・`REVOKE ロール FROM u`・`SET DEFAULT ROLE`・`SET ROLE`・`CURRENT_ROLE()`・`activate_all_roles_on_login`。ロールに与えたロールもたどる。ロールではログインできない） |
 | 運用 | `SHOW [FULL] PROCESSLIST`・`information_schema.PROCESSLIST`、`KILL [CONNECTION \| QUERY]`、`max_execution_time`（変数とヒント `/*+ MAX_EXECUTION_TIME(ミリ秒) */`）、`SLEEP()`、遅い問い合わせの記録（`--slow-log`） |
 | 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ）、`BACKUP TO 'ファイル'`（動かしたままのバックアップ） |
 | mysqldump の形 | 版つきコメント `/*!40101 ... */`（8.0.36 以下の版の中身を実行）、`_binary '...'`・`_utf8mb4 '...'`（SQL の文の中のバイナリのバイトもそのまま受け取る）、`SHOW TABLE STATUS`、ビューへの `SHOW CREATE TABLE`・`SHOW FIELDS`、`SELECT SQL_NO_CACHE` などの修飾語、`LOCK TABLES`・`UNLOCK TABLES`・`ALTER TABLE ... DISABLE KEYS`（受け付けるだけ）、`information_schema.FILES`・`COLUMN_STATISTICS`（空）、`SET 変数 = 名前`（`SET character_set_client = utf8mb4`） |
@@ -164,7 +164,6 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 表の定義 | `SPATIAL` インデックス、列ごとの `COLLATE`（今は受け付けて無視） |
 | 追加・更新 | 複数の表をまたぐ `UPDATE IGNORE`・`DELETE IGNORE` |
 | その他 | `LOAD XML`、`EXPLAIN` の MySQL 形式、`SET GLOBAL` で遅い問い合わせの記録を切り替える |
-| 接続 | 列ごとの権限、ロール（`CREATE ROLE`） |
 | 対象外 | ストアドプロシージャ・トリガー・ストレージエンジンの切り替え（必要になったら考える） |
 
 ### MySQL と違うところ（わざと）
@@ -286,7 +285,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - 生成列は `VIRTUAL` でも値をファイルに保存する（読むときに計算しない）
 - `UPDATE IGNORE` で `NOT NULL` の列に NULL を入れようとした行は飛ばす（MySQL は 0 や空文字にして入れる）
 - 管理者（起動時の `--user`）は表の中には持たず、いつでも全部の権限を持つ。権限の変更はすぐに効く（`FLUSH PRIVILEGES` は受け付けるだけ）
-- 権限はデータベース全体（`db.*`）・表（`db.表`）・全体（`*.*`）の 3 段。列ごとの権限は無い
+- 権限はデータベース全体（`db.*`）・表（`db.表`）・全体（`*.*`）・列の 4 段。ロールの作成・付け外しには `CREATE USER` の権限が要る（MySQL の `ROLE_ADMIN` の代わり）。`mandatory_roles` は受け付けるだけ
 
 ## これからの段階
 

@@ -101,6 +101,8 @@ pub struct Session {
     pub interrupt: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// シーケンスごとに、この接続で最後に出した番号（LASTVAL。名前は小文字）
     pub seq_last: HashMap<String, i64>,
+    /// SET ROLE で決めた有効なロール（None は既定のロール）
+    pub roles: Option<Vec<(String, String)>>,
 }
 
 impl Default for Session {
@@ -125,6 +127,7 @@ impl Default for Session {
             exact_compare: false,
             interrupt: Default::default(),
             seq_last: HashMap::new(),
+            roles: None,
         }
     }
 }

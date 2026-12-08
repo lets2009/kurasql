@@ -141,6 +141,16 @@ pub enum Statement {
         users: Vec<UserSpec>,
     },
     ShowGrants(Option<UserSpec>),
+    /// CREATE ROLE [IF NOT EXISTS] r, ...
+    CreateRole { roles: Vec<UserSpec>, if_not_exists: bool },
+    DropRole { roles: Vec<UserSpec>, if_exists: bool },
+    /// GRANT r, ... TO u, ... [WITH ADMIN OPTION]
+    GrantRole { roles: Vec<UserSpec>, users: Vec<UserSpec>, admin: bool },
+    RevokeRole { roles: Vec<UserSpec>, users: Vec<UserSpec> },
+    /// SET DEFAULT ROLE ... TO u, ...
+    SetDefaultRole { roles: RoleSel, users: Vec<UserSpec> },
+    /// SET ROLE ...
+    SetRole(RoleSel),
     /// 検索の計画を見る
     Explain(Box<Statement>),
     /// BEGIN・START TRANSACTION（snapshot：WITH CONSISTENT SNAPSHOT）
@@ -278,6 +288,18 @@ pub struct LoadData {
 pub type OnDuplicate = (Option<String>, Vec<(String, Expr)>);
 /// ORDER BY の（式, 降順か）の並びと LIMIT
 pub type OrderLimit = (Vec<(Expr, bool)>, Option<u64>);
+
+/// SET ROLE・SET DEFAULT ROLE の指定
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleSel {
+    None,
+    All,
+    /// SET ROLE DEFAULT（既定のロールに戻す）
+    Default,
+    /// ALL EXCEPT r, ...
+    AllExcept(Vec<UserSpec>),
+    List(Vec<UserSpec>),
+}
 
 /// 'name'@'host'
 #[derive(Debug, Clone, PartialEq)]

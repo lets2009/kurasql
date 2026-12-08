@@ -2427,6 +2427,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             Ok(crate::infoschema::sys_var("current_user").unwrap_or(Value::Text("root@localhost".into())))
         }
         "CONNECTION_ID" => Ok(crate::infoschema::sys_var("pseudo_thread_id").unwrap_or(Value::Int(0))),
+        "CURRENT_ROLE" => Ok(crate::infoschema::sys_var("current_role").unwrap_or(Value::Text("NONE".into()))),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),
         _ if crate::ast::WINDOW_ONLY.contains(&name) => exec_err(format!("{name} は窓関数です。{name}() OVER (...) の形で使ってください")),
         _ => exec_err(format!("関数 {name} はありません")),

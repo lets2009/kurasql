@@ -1096,3 +1096,77 @@ fn tiny_buffer_pool_with_concurrent_readers_and_writers() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn roles_and_column_privileges() {
+    let (port, dir) = start("root-pw", Duration::from_secs(5));
+    let mut root = Client::connect(port, "root", "root-pw", "app").unwrap();
+    root.query("CREATE TABLE emp (id INT PRIMARY KEY, name VARCHAR(20), salary INT, dept INT);
+                INSERT INTO emp VALUES (1, '山田', 500, 1), (2, '佐藤', 600, 2)");
+    let grants = |c: &mut Client, sql: &str| -> Vec<String> {
+        match c.one(sql) {
+            Reply::Rows { rows, .. } => rows.into_iter().map(|r| r[0].clone().unwrap()).collect(),
+            r => panic!("{r:?}"),
+        }
+    };
+    // ロールを作り、権限をまとめて与える
+    assert!(matches!(root.one("CREATE ROLE 'reader', 'writer'"), Reply::Ok { .. }));
+    assert!(matches!(root.one("CREATE ROLE 'reader'"), Reply::Err { .. }));
+    root.one("CREATE ROLE IF NOT EXISTS 'reader'");
+    root.one("GRANT SELECT ON app.emp TO 'reader'");
+    root.one("GRANT INSERT, UPDATE ON app.emp TO 'writer'");
+    root.one("GRANT 'reader' TO 'writer'");
+    root.one("CREATE USER 'u1'@'%' IDENTIFIED BY 'pw1'");
+    root.one("GRANT 'writer' TO 'u1'@'%'");
+    // ロールではログインできない
+    assert_eq!(Client::connect(port, "reader", "", "app").err().unwrap().0, 1045);
+    let mut u1 = Client::connect(port, "u1", "pw1", "app").unwrap();
+    // 既定のロールが無いので、まだ使えない（MySQL と同じ）
+    assert_eq!(u1.value("SELECT CURRENT_ROLE()").unwrap(), "NONE");
+    assert_eq!(err_code(u1.one("SELECT * FROM emp")), 1142);
+    // SET ROLE で有効にすると、ロールのロール（reader）の権限も使える
+    assert!(matches!(u1.one("SET ROLE 'writer'"), Reply::Ok { .. }));
+    assert_eq!(u1.value("SELECT CURRENT_ROLE()").unwrap(), "`writer`@`%`");
+    assert_eq!(u1.value("SELECT COUNT(*) FROM emp").unwrap(), "2");
+    assert!(matches!(u1.one("UPDATE emp SET salary = salary + 1 WHERE id = 1"), Reply::Ok { .. }));
+    assert_eq!(err_code(u1.one("DELETE FROM emp")), 1142);
+    assert!(matches!(u1.one("SET ROLE 'reader'"), Reply::Err { .. }));
+    u1.one("SET ROLE NONE");
+    assert_eq!(err_code(u1.one("SELECT * FROM emp")), 1142);
+    // 既定のロールにすると、ログインしたときから使える
+    root.one("SET DEFAULT ROLE ALL TO 'u1'@'%'");
+    let mut u1 = Client::connect(port, "u1", "pw1", "app").unwrap();
+    assert_eq!(u1.value("SELECT COUNT(*) FROM emp").unwrap(), "2");
+    assert_eq!(
+        grants(&mut root, "SHOW GRANTS FOR 'u1'@'%'"),
+        vec!["GRANT USAGE ON *.* TO `u1`@`%`", "GRANT `writer`@`%` TO `u1`@`%`"]
+    );
+    // ロールを外すとすぐに効く
+    root.one("REVOKE 'writer' FROM 'u1'@'%'");
+    assert_eq!(err_code(u1.one("SELECT COUNT(*) FROM emp")), 1142);
+    // 列ごとの権限：salary は見せない
+    root.one("CREATE USER 'u2'@'%' IDENTIFIED BY 'pw2'");
+    root.one("GRANT SELECT (id, name), UPDATE (name) ON app.emp TO 'u2'@'%'");
+    let mut u2 = Client::connect(port, "u2", "pw2", "app").unwrap();
+    assert_eq!(u2.value("SELECT name FROM emp WHERE id = 2").unwrap(), "佐藤");
+    assert_eq!(err_code(u2.one("SELECT salary FROM emp")), 1142);
+    assert_eq!(err_code(u2.one("SELECT * FROM emp")), 1142);
+    assert_eq!(err_code(u2.one("SELECT name FROM emp WHERE salary > 0")), 1142);
+    assert_eq!(err_code(u2.one("SELECT name FROM emp e WHERE EXISTS (SELECT 1 FROM emp x WHERE x.id = e.id AND x.salary > 0)")), 1142);
+    assert!(matches!(u2.one("UPDATE emp SET name = '鈴木' WHERE id = 2"), Reply::Ok { .. }));
+    assert_eq!(err_code(u2.one("UPDATE emp SET salary = 0 WHERE id = 2")), 1142);
+    assert_eq!(err_code(u2.one("UPDATE emp SET name = 'x' WHERE salary > 0")), 1142);
+    assert_eq!(
+        grants(&mut root, "SHOW GRANTS FOR 'u2'@'%'"),
+        vec!["GRANT USAGE ON *.* TO `u2`@`%`", "GRANT SELECT (`id`, `name`), UPDATE (`name`) ON `app`.`emp` TO `u2`@`%`"]
+    );
+    // 表は見える（列の権限があるので）
+    match u2.one("SHOW TABLES") {
+        Reply::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+        r => panic!("{r:?}"),
+    }
+    // 開き直してもロール・列の権限は残る
+    root.one("DROP ROLE 'reader'");
+    assert_eq!(grants(&mut root, "SHOW GRANTS FOR 'writer'"), vec!["GRANT USAGE ON *.* TO `writer`@`%`", "GRANT INSERT, UPDATE ON `app`.`emp` TO `writer`@`%`"]);
+    let _ = std::fs::remove_dir_all(dir);
+}

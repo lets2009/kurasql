@@ -204,6 +204,18 @@ pub struct UserMeta {
     pub native: String,
     /// パスワードが空
     pub empty: bool,
+    /// ロール（ログインできない。CREATE ROLE で作る）
+    pub role: bool,
+}
+
+/// ロールを与えた記録（ユーザーかロール → ロール）
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleEdge {
+    pub to_name: String,
+    pub to_host: String,
+    pub role_name: String,
+    pub role_host: String,
+    pub admin: bool,
 }
 
 /// 権限（GRANT ... ON db.table TO user）
@@ -230,6 +242,10 @@ pub struct Catalog {
     pub changes: ChangeStore,
     /// シーケンス（CREATE SEQUENCE）
     pub sequences: Vec<SeqMeta>,
+    /// ロールを与えた記録
+    pub role_edges: Vec<RoleEdge>,
+    /// 既定のロール（ユーザー名, ホスト, ロール名, ロールのホスト）
+    pub default_roles: Vec<(String, String, String, String)>,
 }
 
 /// シーケンスの定義。いま出せる番号は sequence.rs が別のファイルに持つ（確定・取り消しと関係なく進む）
@@ -433,6 +449,26 @@ impl Catalog {
         for t in nh {
             w.str(&t.name);
         }
+        // ロール・ロールを与えた記録・既定のロール（後ろに足した。前の版の hakodb は読み飛ばす）
+        let roles: Vec<&UserMeta> = self.users.iter().filter(|u| u.role).collect();
+        w.u32(roles.len() as u32);
+        for u in roles {
+            w.str(&u.name);
+            w.str(&u.host);
+        }
+        w.u32(self.role_edges.len() as u32);
+        for e in &self.role_edges {
+            for s in [&e.to_name, &e.to_host, &e.role_name, &e.role_host] {
+                w.str(s);
+            }
+            w.u8(e.admin as u8);
+        }
+        w.u32(self.default_roles.len() as u32);
+        for (a, b, c, d) in &self.default_roles {
+            for s in [a, b, c, d] {
+                w.str(s);
+            }
+        }
         w.0
     }
 
@@ -592,7 +628,7 @@ impl Catalog {
             let sha2 = r.str()?;
             let native = r.str()?;
             let empty = r.u8()? != 0;
-            users.push(UserMeta { name, host, sha2, native, empty });
+            users.push(UserMeta { name, host, sha2, native, empty, role: false });
         }
         let ng = r.u32()?;
         let mut grants = Vec::new();
@@ -633,7 +669,26 @@ impl Catalog {
                 }
             }
         }
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences })
+        // ロール（無ければ読まない）
+        let mut role_edges = Vec::new();
+        let mut default_roles = Vec::new();
+        if (v == VERSION || v12) && r.p < r.b.len() {
+            for _ in 0..r.u32()? {
+                let (name, host) = (r.str()?, r.str()?);
+                if let Some(u) = users.iter_mut().find(|u| u.name == name && u.host == host) {
+                    u.role = true;
+                }
+            }
+            for _ in 0..r.u32()? {
+                let (to_name, to_host, role_name, role_host) = (r.str()?, r.str()?, r.str()?, r.str()?);
+                let admin = r.u8()? != 0;
+                role_edges.push(RoleEdge { to_name, to_host, role_name, role_host, admin });
+            }
+            for _ in 0..r.u32()? {
+                default_roles.push((r.str()?, r.str()?, r.str()?, r.str()?));
+            }
+        }
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles })
     }
 }
 

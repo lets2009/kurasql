@@ -289,6 +289,11 @@ impl Parser {
                 let opts = self.seq_options(false)?;
                 return Ok(Statement::CreateSequence { name, opts, or_replace, if_not_exists });
             }
+            if self.eat_kw("ROLE") {
+                let if_not_exists = self.opt_if_not_exists()?;
+                let roles = self.user_list()?;
+                return Ok(Statement::CreateRole { roles, if_not_exists });
+            }
             if self.eat_kw("USER") {
                 let if_not_exists = self.opt_if_not_exists()?;
                 let mut users = Vec::new();
@@ -332,6 +337,15 @@ impl Parser {
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("ROLE") {
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                return Ok(Statement::DropRole { roles: self.user_list()?, if_exists });
+            }
             if self.eat_kw("SEQUENCE") {
                 let if_exists = if self.eat_kw("IF") {
                     self.expect_kw("EXISTS")?;
@@ -426,6 +440,18 @@ impl Parser {
             return self.alter_table();
         }
         if self.eat_kw("GRANT") {
+            // GRANT r, ... TO u, ...（ON が無ければロールを与える）
+            if let Some(roles) = self.role_list_before("TO") {
+                let users = self.user_list()?;
+                let admin = if self.eat_kw("WITH") {
+                    self.expect_kw("ADMIN")?;
+                    self.expect_kw("OPTION")?;
+                    true
+                } else {
+                    false
+                };
+                return Ok(Statement::GrantRole { roles, users, admin });
+            }
             let privs = self.privilege_list()?;
             self.expect_kw("ON")?;
             let level = self.privilege_level()?;
@@ -447,6 +473,9 @@ impl Parser {
             return Ok(Statement::Grant { privs, level, users, grant_option });
         }
         if self.eat_kw("REVOKE") {
+            if let Some(roles) = self.role_list_before("FROM") {
+                return Ok(Statement::RevokeRole { roles, users: self.user_list()? });
+            }
             let privs = self.privilege_list()?;
             self.expect_kw("ON")?;
             let level = self.privilege_level()?;
@@ -760,6 +789,44 @@ impl Parser {
     }
 
     /// 'name'@'host'・name@host・CURRENT_USER()
+    /// u, u, ...
+    fn user_list(&mut self) -> Result<Vec<UserSpec>> {
+        let mut v = vec![self.user_spec()?];
+        while self.eat(&Token::Comma) {
+            v.push(self.user_spec()?);
+        }
+        Ok(v)
+    }
+
+    /// GRANT・REVOKE の後が「r, r, ... TO（FROM）」ならロールの並びを読む。違えば読まずに None
+    fn role_list_before(&mut self, kw: &str) -> Option<Vec<UserSpec>> {
+        let at = self.pos;
+        if let Ok(v) = self.user_list()
+            && self.eat_kw(kw)
+        {
+            return Some(v);
+        }
+        self.pos = at;
+        None
+    }
+
+    /// SET ROLE・SET DEFAULT ROLE の指定
+    fn role_sel(&mut self) -> Result<RoleSel> {
+        if self.eat_kw("NONE") {
+            return Ok(RoleSel::None);
+        }
+        if self.eat_kw("DEFAULT") {
+            return Ok(RoleSel::Default);
+        }
+        if self.eat_kw("ALL") {
+            if self.eat_kw("EXCEPT") {
+                return Ok(RoleSel::AllExcept(self.user_list()?));
+            }
+            return Ok(RoleSel::All);
+        }
+        Ok(RoleSel::List(self.user_list()?))
+    }
+
     fn user_spec(&mut self) -> Result<UserSpec> {
         if self.eat_kw("CURRENT_USER") {
             if self.eat(&Token::LParen) {
@@ -820,10 +887,21 @@ impl Parser {
                 self.advance();
                 words.push(w.to_ascii_uppercase());
             }
-            if self.peek() == &Token::LParen {
-                return syntax_err("列ごとの権限はまだ使えません");
-            }
             let p = words.join(" ");
+            // 列ごとの権限：SELECT (a, b) → SELECT(a)・SELECT(b)
+            if self.eat(&Token::LParen) {
+                if !matches!(p.as_str(), "SELECT" | "INSERT" | "UPDATE" | "REFERENCES") {
+                    return syntax_err(format!("列ごとの権限は SELECT・INSERT・UPDATE・REFERENCES だけです（{p}）"));
+                }
+                for c in self.ident_list()? {
+                    v.push(format!("{p}({c})"));
+                }
+                self.expect(&Token::RParen)?;
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+                continue;
+            }
             let p = if p == "ALL PRIVILEGES" { "ALL".to_string() } else { p };
             const KNOWN: &[&str] = &[
                 "ALL", "USAGE", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES",
@@ -858,6 +936,17 @@ impl Parser {
 
     /// SET @x = 1, autocommit = 0, NAMES utf8mb4 COLLATE x, ...
     fn set_statement(&mut self) -> Result<Statement> {
+        // SET ROLE ...・SET DEFAULT ROLE ... TO u, ...
+        if self.eat_kw("ROLE") {
+            return Ok(Statement::SetRole(self.role_sel()?));
+        }
+        if self.is_kw("DEFAULT") && self.is_kw_at(1, "ROLE") {
+            self.advance();
+            self.advance();
+            let roles = self.role_sel()?;
+            self.expect_kw("TO")?;
+            return Ok(Statement::SetDefaultRole { roles, users: self.user_list()? });
+        }
         if self.eat_kw("PASSWORD") {
             let user = if self.eat_kw("FOR") { Some(self.user_spec()?) } else { None };
             self.expect(&Token::Eq)?;

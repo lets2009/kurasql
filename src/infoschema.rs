@@ -110,6 +110,8 @@ fn static_variables() -> &'static HashMap<String, Value> {
         put("gtid_executed", t(""));
         put("max_execution_time", Value::Int(0));
         put("cte_max_recursion_depth", Value::Int(1000));
+        put("activate_all_roles_on_login", Value::Int(0));
+        put("mandatory_roles", t(""));
         put("big_tables", Value::Int(0));
         put("sql_safe_updates", Value::Int(0));
         m
@@ -146,6 +148,8 @@ pub(crate) struct DynVars {
     login: String,
     in_txn: bool,
     isolation: &'static str,
+    /// CURRENT_ROLE()（有効なロール。無ければ NONE）
+    current_role: String,
 }
 
 impl DynVars {
@@ -165,6 +169,7 @@ impl DynVars {
             "current_user" => t(&self.login),
             "in_transaction" => Value::Int(self.in_txn as i64),
             "transaction_isolation" | "tx_isolation" => t(self.isolation),
+            "current_role" => t(&self.current_role),
             _ => return None,
         })
     }
@@ -205,6 +210,7 @@ impl Database {
             login: self.session.login.clone(),
             in_txn: self.session.txn.in_txn,
             isolation: crate::txn::isolation_name(self.session.isolation),
+            current_role: self.current_role_text(),
         }
     }
 

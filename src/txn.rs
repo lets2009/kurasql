@@ -147,6 +147,11 @@ pub(crate) fn is_ddl(st: &crate::ast::Statement) -> bool {
             | S::SetPassword { .. }
             | S::Grant { .. }
             | S::Revoke { .. }
+            | S::CreateRole { .. }
+            | S::DropRole { .. }
+            | S::GrantRole { .. }
+            | S::RevokeRole { .. }
+            | S::SetDefaultRole { .. }
     )
 }
 
