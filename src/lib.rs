@@ -39,6 +39,7 @@ mod jsontable;
 mod fulltext;
 mod loaddata;
 mod window;
+pub mod sequence;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -95,6 +96,8 @@ pub struct Session {
     pub exact_compare: bool,
     /// 実行中の文を止める印（0 = なし、1 = KILL QUERY、2 = KILL CONNECTION）。ほかの接続から立てる
     pub interrupt: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// シーケンスごとに、この接続で最後に出した番号（LASTVAL。名前は小文字）
+    pub seq_last: HashMap<String, i64>,
 }
 
 impl Default for Session {
@@ -117,6 +120,7 @@ impl Default for Session {
             conn_id: 0,
             exact_compare: false,
             interrupt: Default::default(),
+            seq_last: HashMap::new(),
         }
     }
 }
@@ -132,6 +136,7 @@ pub struct ReaderHandle {
     unflushed: pager::SharedPages,
     /// 読み手が共有する表の定義
     catalog: SharedCatalog,
+    seqs: sequence::Shared,
 }
 
 /// 読み手が共有する表の定義：(確定の番号, 定義)
@@ -192,6 +197,8 @@ pub struct Database {
     db_name: String,
     /// 今の接続の状態（トランザクションも含む。サーバーは接続ごとに入れ替える）
     pub session: Session,
+    /// シーケンスの番号の置き場（読み手とも共有する）
+    seqs: sequence::Shared,
 }
 
 impl Database {
@@ -200,7 +207,10 @@ impl Database {
         let path = path.as_ref();
         let db_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "hakodb".into());
         let mut pager = pager::Pager::open(path)?;
-        let catalog = catalog::Catalog::load(&mut pager)?.into();
+        let catalog: CatRef = catalog::Catalog::load(&mut pager)?.into();
+        let mut store = sequence::SeqStore::open(Some(sequence::file_for(path)))?;
+        store.prune(&catalog.sequences)?;
+        let seqs = std::sync::Arc::new(std::sync::Mutex::new(store));
         let mut db = Database {
             pager,
             catalog,
@@ -217,6 +227,7 @@ impl Database {
             admin_name: None,
             db_name,
             session: Session::default(),
+            seqs,
         };
         // 前回、確定していないトランザクションの版が残っていたら掃除する
         db.recover_pending()?;
@@ -260,6 +271,7 @@ impl Database {
             admin_name: None,
             db_name: r.db_name.clone(),
             session: Session::default(),
+            seqs: r.seqs.clone(),
         })
     }
 
@@ -274,6 +286,7 @@ impl Database {
             generation: self.pager.generation(),
             unflushed: self.pager.unflushed_pages(),
             catalog: Default::default(),
+            seqs: self.seqs.clone(),
         }
     }
 
@@ -368,7 +381,22 @@ impl Database {
         let moved = std::mem::take(&mut self.session.txn.moved);
         let backup = if self.session.txn.in_txn { Some(moved.clone()) } else { None };
         let prev_moved = executor::MOVED.with(|m| std::mem::replace(&mut *m.borrow_mut(), moved));
+        // シーケンス（NEXTVAL など）を式から使えるように、文の間だけ置く
+        let seq_on = !self.catalog.sequences.is_empty();
+        if seq_on {
+            sequence::CTX.with(|c| {
+                *c.borrow_mut() = Some(sequence::Ctx {
+                    store: self.seqs.clone(),
+                    defs: self.catalog.sequences.clone(),
+                    last: std::mem::take(&mut self.session.seq_last),
+                    db: self.db_name.clone(),
+                })
+            });
+        }
         let res = self.execute_inner(stmt);
+        if seq_on && let Some(c) = sequence::CTX.with(|c| c.borrow_mut().take()) {
+            self.session.seq_last = c.last;
+        }
         let mut after = executor::MOVED.with(|m| std::mem::replace(&mut *m.borrow_mut(), prev_moved));
         if res.is_err()
             && let Some(b) = backup
@@ -424,6 +452,7 @@ impl Database {
                 let t0 = std::time::Instant::now();
                 let dest = std::path::PathBuf::from(dest);
                 let bytes = self.pager.copy_to(&dest)?;
+                self.seqs.lock().unwrap_or_else(|e| e.into_inner()).copy_to(&dest)?;
                 Ok(Output::Rows {
                     columns: vec!["file".into(), "bytes".into(), "seconds".into()],
                     rows: vec![vec![
@@ -655,12 +684,14 @@ impl Database {
     /// テスト用：閉じるときのチェックポイントをせずに捨てる（落ちたことにする）
     #[doc(hidden)]
     pub fn simulate_crash(mut self) {
+        self.seqs.lock().unwrap_or_else(|e| e.into_inner()).crashed();
         self.pager.simulate_crash();
     }
 
     pub fn crash_after_wal(mut self) -> Result<()> {
         self.finalize_commit()?;
         self.pager.set_pending(!self.txns.active.is_empty());
+        self.seqs.lock().unwrap_or_else(|e| e.into_inner()).crashed();
         self.pager.crash_after_wal()
     }
 }

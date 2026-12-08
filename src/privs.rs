@@ -192,6 +192,10 @@ impl Database {
                 v
             }
             Statement::ShowCreateView(n) => vec![need("SHOW VIEW", n)],
+            Statement::CreateSequence { name, .. } => vec![need("CREATE", name)],
+            Statement::AlterSequence { name, .. } => vec![need("ALTER", name)],
+            Statement::DropSequence { names, .. } => names.iter().map(|n| need("DROP", n)).collect(),
+            Statement::ShowCreateSequence(n) => vec![need("ANY", n)],
             Statement::Describe(t) | Statement::ShowColumns(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
             Statement::Maintain { op, tables } if tables.is_empty() => vec![global(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" })],

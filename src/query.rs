@@ -289,6 +289,21 @@ fn resolve_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Expr {
     }
 }
 
+/// ORDER BY 2・ORDER BY 別名 が指す列の番号
+fn out_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Option<usize> {
+    match e {
+        Expr::Literal(Value::Int(n)) if *n >= 1 && (*n as usize) <= outs.len() => Some(*n as usize - 1),
+        Expr::Column { table: None, name } if !scope.has(None, name) => outs.iter().position(|(h, _)| h.eq_ignore_ascii_case(name)),
+        _ => None,
+    }
+}
+
+/// 呼ぶたびに値が変わる関数を含むか
+fn volatile(e: &Expr) -> bool {
+    matches!(e, Expr::Function { name, .. } if matches!(name.as_str(), "NEXTVAL" | "SETVAL" | "RAND" | "UUID" | "UUID_SHORT"))
+        || e.children().into_iter().any(volatile)
+}
+
 /// HAVING の中の別名を元の式に直す
 fn subst_alias(e: &mut Expr, outs: &[(String, Expr)], scope: &Scope) {
     if let Expr::Column { table: None, name } = e
@@ -1046,6 +1061,32 @@ fn finish_rows(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, su
         let scope = &wscope;
         let order_w: Vec<Expr> = order_w.iter().map(|e| crate::eval::bind(e, scope)).collect();
         let outs_w: Vec<(String, Expr)> = outs_w.iter().map(|(h, e)| (h.clone(), crate::eval::bind(e, scope))).collect();
+        // 呼ぶたびに値が変わる列（NEXTVAL・RAND など）を ORDER BY 1・別名 で使うときは、
+        // 先に列を作り、その値で並べる（並べ替え用にもう一度呼ばない）
+        if !order_w.is_empty() && outs_w.iter().any(|(_, e)| volatile(e)) {
+            let refs: Vec<Option<usize>> = s.order_by.iter().map(|(e, _)| out_ref(e, &outs, scope)).collect();
+            let mut made = Vec::with_capacity(rows.len());
+            let mut keys = Vec::with_capacity(rows.len());
+            for r in &rows {
+                let o = outs_w.iter().map(|(_, e)| eval(e, &Ctx::row(scope, r, sub))).collect::<Result<Vec<_>>>()?;
+                let k = order_w
+                    .iter()
+                    .zip(&refs)
+                    .map(|(e, j)| match j {
+                        Some(j) => Ok(o[*j].clone()),
+                        None => eval(e, &Ctx::row(scope, r, sub)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                made.push(o);
+                keys.push(k);
+            }
+            let keep = if s.distinct { None } else { s.limit.map(|l| l.saturating_add(s.offset)) };
+            out = sort_by_keys(made, keys, &desc, keep);
+            if s.distinct {
+                out = dedupe(out);
+            }
+            return Ok((headers, apply_limit(out, s.offset, s.limit)));
+        }
         if !order_w.is_empty() {
             let keys = rows
                 .iter()

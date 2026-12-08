@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v11";
+const VERSION: &str = "hakodb-catalog-v12";
+/// シーケンスが無い形式
+const VERSION_V11: &str = "hakodb-catalog-v11";
 /// 変更の通知を保存していなかった形式
 const VERSION_V10: &str = "hakodb-catalog-v10";
 /// ひらがな・カタカナを区別していた形式（インデックスのキーの作り方が違う）
@@ -222,6 +224,26 @@ pub struct Catalog {
     pub needs_reindex: bool,
     /// 変更の通知を入れるページのつながり
     pub changes: ChangeStore,
+    /// シーケンス（CREATE SEQUENCE）
+    pub sequences: Vec<SeqMeta>,
+}
+
+/// シーケンスの定義。いま出せる番号は sequence.rs が別のファイルに持つ（確定・取り消しと関係なく進む）
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqMeta {
+    pub name: String,
+    /// 番号の置き場での名前（作り直し・RESTART のたびに変わる。同じ名前で作り直しても前の番号を引き継がない）
+    pub id: u64,
+    /// START WITH（SHOW CREATE SEQUENCE に出す）
+    pub start: i64,
+    /// この id で最初に出す番号（RESTART WITH のとき start と違う）
+    pub origin: i64,
+    pub increment: i64,
+    pub min: i64,
+    pub max: i64,
+    /// まとめて確保する数（1 = NOCACHE）
+    pub cache: i64,
+    pub cycle: bool,
 }
 
 /// 変更の通知の置き場（行と同じページの形。確定と同じ WAL で書く）
@@ -238,6 +260,10 @@ pub struct ChangeStore {
 impl Catalog {
     pub fn find(&self, name: &str) -> Option<usize> {
         self.tables.iter().position(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn find_sequence(&self, name: &str) -> Option<usize> {
+        self.sequences.iter().position(|q| q.name.eq_ignore_ascii_case(name))
     }
 
     pub fn find_view(&self, name: &str) -> Option<usize> {
@@ -388,6 +414,15 @@ impl Catalog {
         w.u32(self.changes.last_page);
         w.u32(self.changes.count);
         w.i64(self.changes.seq as i64);
+        w.u32(self.sequences.len() as u32);
+        for q in &self.sequences {
+            w.str(&q.name);
+            w.i64(q.id as i64);
+            for n in [q.start, q.origin, q.increment, q.min, q.max, q.cache] {
+                w.i64(n);
+            }
+            w.u8(q.cycle as u8);
+        }
         w.0
     }
 
@@ -399,7 +434,8 @@ impl Catalog {
         let v8 = v == VERSION_V8;
         let v9 = v == VERSION_V9;
         let v10 = v == VERSION_V10;
-        if v != VERSION && !v6 && !v7 && !v8 && !v9 && !v10 {
+        let v11 = v == VERSION_V11;
+        if v != VERSION && !v11 && !v6 && !v7 && !v8 && !v9 && !v10 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -557,13 +593,26 @@ impl Catalog {
             let grant_option = r.u8()? != 0;
             grants.push(GrantMeta { name, host, db, table, privs, grant_option });
         }
-        let changes = if v == VERSION {
+        let changes = if v == VERSION || v11 {
             ChangeStore { first_page: r.u32()?, last_page: r.u32()?, count: r.u32()?, seq: r.i64()? as u64 }
         } else {
             ChangeStore::default()
         };
         // v10 までは かな の区別が違うので作り直す（v10 は同じなので要らない）
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION && !v10, changes })
+        let mut sequences = Vec::new();
+        if v == VERSION {
+            for _ in 0..r.u32()? {
+                let name = r.str()?;
+                let id = r.i64()? as u64;
+                let mut n = [0i64; 6];
+                for x in &mut n {
+                    *x = r.i64()?;
+                }
+                let cycle = r.u8()? != 0;
+                sequences.push(SeqMeta { name, id, start: n[0], origin: n[1], increment: n[2], min: n[3], max: n[4], cache: n[5], cycle });
+            }
+        }
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION && !v11 && !v10, changes, sequences })
     }
 }
 

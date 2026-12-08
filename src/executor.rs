@@ -1141,6 +1141,10 @@ impl Database {
             }
             Statement::DropView { names, if_exists } => self.drop_views(names, if_exists),
             Statement::ShowCreateView(name) => self.show_create_view(&name),
+            Statement::CreateSequence { name, opts, or_replace, if_not_exists } => self.create_sequence(&name, opts, or_replace, if_not_exists),
+            Statement::AlterSequence { name, opts, if_exists } => self.alter_sequence(&name, opts, if_exists),
+            Statement::DropSequence { names, if_exists } => self.drop_sequences(names, if_exists),
+            Statement::ShowCreateSequence(name) => self.show_create_sequence(&name),
             Statement::CreateUser { users, if_not_exists } => self.create_users(users, if_not_exists),
             Statement::DropUser { users, if_exists } => self.drop_users(users, if_exists),
             Statement::SetPassword { user, password } => self.set_password(user, password),

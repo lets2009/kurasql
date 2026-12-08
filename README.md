@@ -123,7 +123,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 分類 | 内容 |
 |---|---|
 | 表の定義 | `CREATE TABLE`（`IF NOT EXISTS`・`LIKE`・`AS SELECT`・`ENGINE=` などの表オプションは受け付けて無視）、`DROP TABLE [IF EXISTS] a, b`、`TRUNCATE`、`RENAME TABLE`、`SHOW TABLES`・`SHOW CREATE TABLE`・`SHOW COLUMNS`・`SHOW INDEX`、`DESCRIBE`、生成列（`[GENERATED ALWAYS] AS (式) [VIRTUAL\|STORED]`、インデックスも張れる） |
-| 列の指定 | `NOT NULL`、`DEFAULT`（値・式・`CURRENT_TIMESTAMP`）、`AUTO_INCREMENT`（`LAST_INSERT_ID()`）、`ON UPDATE CURRENT_TIMESTAMP`、`COMMENT`、`PRIMARY KEY`・`UNIQUE`・`CHECK`・`REFERENCES` |
+| 列の指定 | `NOT NULL`、`DEFAULT`（値・式・`CURRENT_TIMESTAMP`・`NEXT VALUE FOR シーケンス`）、`AUTO_INCREMENT`（`LAST_INSERT_ID()`・`auto_increment_increment`/`offset`・`NO_AUTO_VALUE_ON_ZERO`・型の上限で重複エラー）、`ON UPDATE CURRENT_TIMESTAMP`、`COMMENT`、`PRIMARY KEY`・`UNIQUE`・`CHECK`・`REFERENCES` |
 | 制約 | 複数列の `PRIMARY KEY`・`UNIQUE`・`KEY`/`INDEX`、`FOREIGN KEY ... REFERENCES ... ON DELETE/UPDATE CASCADE・SET NULL・RESTRICT・NO ACTION`（自分の表への参照・連鎖も可）、`CHECK`、`CONSTRAINT 名前` |
 | ALTER TABLE | `ADD/DROP/MODIFY/CHANGE [COLUMN]`（`FIRST`・`AFTER`）、`RENAME COLUMN`・`RENAME INDEX`・`RENAME TO`、`ADD (列, 列)`、`ALTER COLUMN ... SET/DROP DEFAULT`、`ADD/DROP INDEX・UNIQUE・PRIMARY KEY・FOREIGN KEY・CHECK・CONSTRAINT`、`AUTO_INCREMENT=`、カンマでまとめて書ける。過去の版（履歴）もそろえて作り直す |
 | インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN`。`FULLTEXT`（`CREATE FULLTEXT INDEX`・`MATCH (...) AGAINST (...)`、自然言語モード・ブールモード `+ - "語句" 語*`、日本語は 2 文字ずつ） |
@@ -132,6 +132,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合、`LATERAL (SELECT ...)`、`JSON_TABLE(...)`（`FOR ORDINALITY`・`EXISTS PATH`・`NESTED PATH`・`ON EMPTY`・`ON ERROR`） |
 | 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
 | 窓関数 | `ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE LAG LEAD FIRST_VALUE LAST_VALUE NTH_VALUE`、集計関数 `... OVER (...)`、`PARTITION BY`・`ORDER BY`、`ROWS BETWEEN ... AND ...`・`RANGE`（`UNBOUNDED`・`CURRENT ROW`・`n PRECEDING`・`INTERVAL 7 DAY PRECEDING`）、`WINDOW w AS (...)`、`GROUP BY` との組み合わせ（`SUM(SUM(x)) OVER ()`） |
+| シーケンス（MariaDB の書き方） | `CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] s [START WITH n] [INCREMENT BY n] [MINVALUE n \| NO MINVALUE] [MAXVALUE n \| NO MAXVALUE] [CACHE n \| NOCACHE] [CYCLE \| NOCYCLE]`、`ALTER SEQUENCE ...`（`RESTART [WITH n]`）、`DROP SEQUENCE [IF EXISTS]`、`SHOW CREATE SEQUENCE`、`NEXTVAL(s)`・`NEXT VALUE FOR s`・`LASTVAL(s)`・`PREVIOUS VALUE FOR s`・`SETVAL(s, n [, 使ったか])`。取り消しても番号は戻らない（MariaDB と同じ）。落ちても同じ番号は二度と出さない（下の「シーケンスの番号の守り方」） |
 | ビュー | `CREATE [OR REPLACE] VIEW 名前 [(列)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、`SHOW CREATE VIEW`、`SHOW FULL TABLES`、`information_schema.views`、`RENAME TABLE`、1 つの表から選ぶだけのビューへの `INSERT`・`UPDATE`・`DELETE`（`WITH CHECK OPTION` も） |
 | サブクエリ | `(SELECT ...)`、`IN (SELECT ...)`、`EXISTS`、`FROM (SELECT ...) AS x`、外側の列を参照するもの（相関サブクエリ） |
 | 集合 | `UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（`MINUS`） |
@@ -189,6 +190,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ。`SET sql_mode = ''` など `ONLY_FULL_GROUP_BY` を外すと、MySQL と同じく確かめない）
 - `LOCK TABLES`・`UNLOCK TABLES` は受け付けるだけ（書き込みどうしは行のロックで守る）
 - `TIME(3)`・`DATETIME(2)` などの小数は、値は桁で丸めるが、表示は 6 桁（MySQL は指定の桁）
+- シーケンスは表ではない（`SELECT * FROM シーケンス` で中を見る使い方は無い。番号は `NEXTVAL`・`LASTVAL` で）。`SETVAL` の後の `CACHE` の確保の区切りは MariaDB と違うことがある（`ALTER SEQUENCE` の後は MariaDB と同じく確保の先から）。`mysqldump` はシーケンスを知らないので、写すときは `BACKUP TO` を使う
 - `USING`・`NATURAL` で重なった列は左の表の値を使う（`RIGHT`・`FULL` では右の値にならない）
 
 ## 履歴の使い方（hakodb 独自）
@@ -250,6 +252,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | `src/fulltext.rs` / `src/jsontable.rs` / `src/loaddata.rs` | FULLTEXT / JSON_TABLE / LOAD DATA |
 | `src/privs.rs` | ユーザーと権限 |
 | `src/notify.rs` | 変更の通知 |
+| `src/sequence.rs` | シーケンスの番号の置き場（`<データファイル>-seq`） |
 | `src/http.rs` / `src/admin.html` | 管理画面（ブラウザ） |
 | `src/time.rs` | 履歴の時刻（現地時間との変換） |
 | `src/format.rs` | 結果を表の形で表示する |
@@ -257,6 +260,13 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 索引（FULLTEXT も）の値が 1 つも変わらない UPDATE は、新しい版の索引の項目を足さず、確定のときに古い版と新しい版の中身を入れ替える（今の版が元の位置に残るので、索引は直さなくてよい。行の位置が変わらないので、ロックもそのまま）。確定までは、自分のトランザクションが索引から古い版に来たら、新しい版へ案内する（転送表。SAVEPOINT ごとに控える）。ページに入らないときや表の形を変えるときは、新しい版の索引の項目を足して今までの方式にする。
 
 行は `[有効になった時刻][終わった時刻][値...]` の形で保存する。確定していないトランザクションの版は、時刻の代わりに `-トランザクション番号` を書き、これが行のロックを兼ねる（確定のときに時刻へ書き換える）。インデックスには今の版だけを入れる（確定していないトランザクションが終わらせた版は、確定まで残す）。主キーのある表は、終わった版を「履歴のインデックス」（主キー → 版）に移す。
+
+### シーケンスの番号の守り方
+
+- 定義はカタログ（確定・取り消しに従う。`CREATE SEQUENCE` も取り消せる）。今の番号はデータファイルの横の `<データファイル>-seq` に置く（確定・取り消しと関係なく進む）
+- 番号は `CACHE` の数（既定 1000）ずつまとめて確保し、確保した先を `-seq` に書いて fsync してから出す。落ちたら確保した先から続ける（出さなかった分は飛ぶが、同じ番号は出さない）。`NOCACHE` は 1 つずつ書くので飛ばない
+- きちんと閉じたときは次の番号そのものを書く（飛ばない）。`BACKUP TO` は `<写し>-seq` も作る（写しから開いても元で出した番号と重ならない）
+- 同時に取る接続どうしは 1 つの置き場を共有する（8 接続 × 150 回で 1〜1200 が重複・欠番なし）
 
 ## 今の制限
 

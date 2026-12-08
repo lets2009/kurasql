@@ -228,6 +228,12 @@ impl Parser {
             if self.eat_kw("VIEW") {
                 return self.create_view(or_replace);
             }
+            if self.eat_kw("SEQUENCE") {
+                let if_not_exists = self.opt_if_not_exists()?;
+                let name = self.table_name()?;
+                let opts = self.seq_options(false)?;
+                return Ok(Statement::CreateSequence { name, opts, or_replace, if_not_exists });
+            }
             if self.eat_kw("USER") {
                 let if_not_exists = self.opt_if_not_exists()?;
                 let mut users = Vec::new();
@@ -271,6 +277,19 @@ impl Parser {
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("SEQUENCE") {
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                let mut names = vec![self.table_name()?];
+                while self.eat(&Token::Comma) {
+                    names.push(self.table_name()?);
+                }
+                return Ok(Statement::DropSequence { names, if_exists });
+            }
             if self.eat_kw("USER") {
                 let if_exists = if self.eat_kw("IF") {
                     self.expect_kw("EXISTS")?;
@@ -321,6 +340,18 @@ impl Parser {
             return Ok(Statement::DropTable { names, if_exists });
         }
         if self.eat_kw("ALTER") {
+            if self.eat_kw("SEQUENCE") {
+                let if_exists = if self.is_kw("IF") && self.is_kw_at(1, "EXISTS") {
+                    self.advance();
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let name = self.table_name()?;
+                let opts = self.seq_options(true)?;
+                return Ok(Statement::AlterSequence { name, opts, if_exists });
+            }
             if self.eat_kw("USER") {
                 self.opt_if_exists_kw();
                 let user = if self.eat_kw("USER") {
@@ -650,6 +681,9 @@ impl Parser {
         if self.eat_kw("CREATE") {
             if self.eat_kw("VIEW") {
                 return Ok(Statement::ShowCreateView(self.table_name()?));
+            }
+            if self.eat_kw("SEQUENCE") {
+                return Ok(Statement::ShowCreateSequence(self.table_name()?));
             }
             self.expect_kw("TABLE")?;
             return Ok(Statement::ShowCreateTable(self.table_name()?));
@@ -2097,6 +2131,86 @@ impl Parser {
         Ok(cols)
     }
 
+    /// 符号つきの整数（-9223372036854775808 も読める）
+    fn signed_int(&mut self) -> Result<i64> {
+        let neg = if self.eat(&Token::Minus) {
+            true
+        } else {
+            self.eat(&Token::Plus);
+            false
+        };
+        let v: i128 = match self.peek().clone() {
+            Token::Int(n) => n as i128,
+            Token::Dec(d) if !d.contains('.') => d.parse().map_err(|_| crate::error::DbError::Syntax(format!("整数が大きすぎます：{d}")))?,
+            Token::Real(r) if r.fract() == 0.0 => r as i128,
+            _ => return self.err("整数"),
+        };
+        self.advance();
+        let v = if neg { -v } else { v };
+        i64::try_from(v).map_err(|_| crate::error::DbError::Syntax(format!("整数が大きすぎます：{v}")))
+    }
+
+    /// CREATE・ALTER SEQUENCE の指定（MariaDB と同じ書き方）
+    fn seq_options(&mut self, alter: bool) -> Result<crate::sequence::SeqOptions> {
+        let mut o = crate::sequence::SeqOptions::default();
+        loop {
+            self.eat(&Token::Comma);
+            if self.eat_kw("START") {
+                if !self.eat_kw("WITH") {
+                    self.eat(&Token::Eq);
+                }
+                o.start = Some(self.signed_int()?);
+            } else if self.eat_kw("INCREMENT") {
+                if !self.eat_kw("BY") {
+                    self.eat(&Token::Eq);
+                }
+                o.increment = Some(self.signed_int()?);
+            } else if self.eat_kw("MINVALUE") {
+                self.eat(&Token::Eq);
+                o.min = Some(Some(self.signed_int()?));
+            } else if self.eat_kw("MAXVALUE") {
+                self.eat(&Token::Eq);
+                o.max = Some(Some(self.signed_int()?));
+            } else if self.eat_kw("NOMINVALUE") {
+                o.min = Some(None);
+            } else if self.eat_kw("NOMAXVALUE") {
+                o.max = Some(None);
+            } else if self.eat_kw("NOCACHE") {
+                o.cache = Some(1);
+            } else if self.eat_kw("CACHE") {
+                self.eat(&Token::Eq);
+                o.cache = Some(self.signed_int()?);
+            } else if self.eat_kw("CYCLE") {
+                o.cycle = Some(true);
+            } else if self.eat_kw("NOCYCLE") {
+                o.cycle = Some(false);
+            } else if self.eat_kw("NO") {
+                if self.eat_kw("MINVALUE") {
+                    o.min = Some(None);
+                } else if self.eat_kw("MAXVALUE") {
+                    o.max = Some(None);
+                } else if self.eat_kw("CACHE") {
+                    o.cache = Some(1);
+                } else {
+                    self.expect_kw("CYCLE")?;
+                    o.cycle = Some(false);
+                }
+            } else if alter && self.eat_kw("RESTART") {
+                o.restart = Some(if self.eat_kw("WITH") || self.eat(&Token::Eq) || matches!(self.peek(), Token::Int(_) | Token::Minus) {
+                    Some(self.signed_int()?)
+                } else {
+                    None
+                });
+            } else if self.eat_kw("ENGINE") || self.eat_kw("COMMENT") {
+                self.eat(&Token::Eq);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(o)
+    }
+
     fn uint(&mut self) -> Result<u64> {
         match self.peek().clone() {
             Token::Int(n) if n >= 0 => {
@@ -2541,6 +2655,14 @@ impl Parser {
                         return Ok(Expr::Exists(Box::new(q)));
                     }
                     "CASE" => return self.case_expr(),
+                    // NEXT VALUE FOR s・PREVIOUS VALUE FOR s（シーケンス）
+                    "NEXT" | "PREVIOUS" if self.is_kw("VALUE") && self.is_kw_at(1, "FOR") => {
+                        self.advance();
+                        self.advance();
+                        let name = self.table_name()?;
+                        let f = if up == "NEXT" { "NEXTVAL" } else { "LASTVAL" };
+                        return Ok(Self::func(f, vec![Expr::Column { table: None, name }]));
+                    }
                     // ON DUPLICATE KEY UPDATE の VALUES(列)
                     "VALUES" if self.peek() == &Token::LParen => {
                         self.advance();

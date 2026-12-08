@@ -54,6 +54,12 @@ pub enum Statement {
     ShowStatus,
     /// KILL [CONNECTION | QUERY] 番号（connection = false なら実行中の文だけ止める）
     Kill { connection: bool, id: u64 },
+    /// CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] 名前 ...
+    CreateSequence { name: String, opts: crate::sequence::SeqOptions, or_replace: bool, if_not_exists: bool },
+    /// ALTER SEQUENCE [IF EXISTS] 名前 ...
+    AlterSequence { name: String, opts: crate::sequence::SeqOptions, if_exists: bool },
+    DropSequence { names: Vec<String>, if_exists: bool },
+    ShowCreateSequence(String),
     /// OPTIMIZE・ANALYZE・CHECK TABLE、VACUUM（表が空なら全部の表）
     Maintain { op: String, tables: Vec<String> },
     ShowVariables,
@@ -456,6 +462,7 @@ impl Statement {
             | Statement::ShowVariables
             | Statement::ShowCreateTable(_)
             | Statement::ShowCreateView(_)
+            | Statement::ShowCreateSequence(_)
             | Statement::ShowColumns(_)
             | Statement::ShowIndex(_)
             | Statement::Describe(_)

@@ -1517,6 +1517,34 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
     }
     // 使わない側を計算しない関数
     match name {
+        // シーケンス：引数は名前（列として読まない）
+        "NEXTVAL" | "LASTVAL" | "SETVAL" => {
+            let seq = match args.first() {
+                Some(Expr::Column { name: n, .. } | Expr::ColumnAt { name: n, .. }) => n.clone(),
+                Some(Expr::Literal(Value::Text(t))) => t.rsplit('.').next().unwrap_or(t).to_string(),
+                _ => return exec_err(format!("{name} の引数はシーケンスの名前です（例：{name}(s)）")),
+            };
+            return match name {
+                "NEXTVAL" if args.len() == 1 => Ok(Value::Int(crate::sequence::nextval(&seq)?)),
+                "LASTVAL" if args.len() == 1 => Ok(crate::sequence::lastval(&seq)?.map(Value::Int).unwrap_or(Value::Null)),
+                "SETVAL" if (2..=4).contains(&args.len()) => {
+                    let n = eval(&args[1], ctx)?;
+                    if n.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    let n = match n.coerce(crate::value::DataType::Int) {
+                        Some(Value::Int(i)) => i,
+                        _ => return exec_err("SETVAL の 2 つ目は整数です"),
+                    };
+                    let used = match args.get(2) {
+                        Some(e) => is_true(&eval(e, ctx)?),
+                        None => true,
+                    };
+                    Ok(crate::sequence::setval(&seq, n, used)?.map(Value::Int).unwrap_or(Value::Null))
+                }
+                _ => exec_err(format!("{name} の引数の数が違います")),
+            };
+        }
         "IF" => {
             if args.len() != 3 {
                 return exec_err("IF には引数が 3 つ必要です");

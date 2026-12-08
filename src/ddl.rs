@@ -31,7 +31,12 @@ fn column_from_def(d: &ColumnDef) -> Result<Column> {
     if c.auto_increment && c.ty != DataType::Int {
         return exec_err(format!("AUTO_INCREMENT は整数の列だけに付けられます（列 {}）", c.name));
     }
-    if let Some(e) = &d.default {
+    if let Some(e) = &d.default
+        && uses_sequence(e)
+    {
+        // DEFAULT NEXT VALUE FOR s：行を入れるときに番号を出す（ここでは出さない）
+        c.default = Some(e.to_string());
+    } else if let Some(e) = &d.default {
         let v = eval(e, &Ctx::none()).map_err(|x| DbError::Exec(format!("列 {} の既定値：{x}", c.name)))?;
         if v.is_null() {
             if c.not_null {
@@ -65,12 +70,18 @@ fn column_from_def(d: &ColumnDef) -> Result<Column> {
     Ok(c)
 }
 
+/// シーケンスの関数を使う式か
+fn uses_sequence(e: &crate::ast::Expr) -> bool {
+    matches!(e, crate::ast::Expr::Function { name, .. } if matches!(name.as_str(), "NEXTVAL" | "LASTVAL" | "SETVAL"))
+        || e.children().into_iter().any(uses_sequence)
+}
+
 /// 生成列に使えない（呼ぶたびに値が変わる）関数を探す
 fn nondeterministic(e: &crate::ast::Expr) -> Option<String> {
-    const BAD: [&str; 22] = [
+    const BAD: [&str; 25] = [
         "NOW", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP", "SYSDATE", "CURDATE", "CURRENT_DATE", "CURTIME",
         "CURRENT_TIME", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP", "UNIX_TIMESTAMP", "RAND", "UUID", "UUID_SHORT",
-        "CONNECTION_ID", "LAST_INSERT_ID", "ROW_COUNT", "USER", "CURRENT_USER", "DATABASE",
+        "CONNECTION_ID", "LAST_INSERT_ID", "ROW_COUNT", "USER", "CURRENT_USER", "DATABASE", "NEXTVAL", "LASTVAL", "SETVAL",
     ];
     match e {
         crate::ast::Expr::Function { name, args, .. }
@@ -435,6 +446,9 @@ impl Database {
         let name = self.norm_table(&ct.name)?;
         if self.catalog.find_view(&name).is_some() {
             return exec_err(format!("{name} という名前のビューがあります"));
+        }
+        if self.catalog.find_sequence(&name).is_some() {
+            return exec_err(format!("Table '{name}' already exists（{name} という名前のシーケンスがあります）"));
         }
         if self.catalog.find(&name).is_some() {
             if ct.if_not_exists {
@@ -1418,6 +1432,73 @@ impl Database {
         Ok(Output::Rows {
             columns: vec!["Table".into(), "Create Table".into()],
             rows: vec![vec![Value::Text(t.name.clone()), Value::Text(sql)]],
+        })
+    }
+}
+
+impl Database {
+    /// CREATE [OR REPLACE] SEQUENCE
+    pub(crate) fn create_sequence(&mut self, name: &str, opts: crate::sequence::SeqOptions, or_replace: bool, if_not_exists: bool) -> Result<Output> {
+        let n = self.norm_table(name)?;
+        if self.catalog.find(&n).is_some() || self.catalog.find_view(&n).is_some() {
+            return exec_err(format!("Table '{n}' already exists（{n} という表・ビューがあります）"));
+        }
+        let q = crate::sequence::build(&self.db_name, &n, &opts, None)?;
+        match self.catalog.find_sequence(&n) {
+            Some(_) if if_not_exists => return Ok(Output::Affected(0)),
+            Some(i) if or_replace => {
+                self.catalog.sequences.remove(i);
+            }
+            Some(_) => return exec_err(format!("Table '{n}' already exists（シーケンス {n} は既にあります）")),
+            None => {}
+        }
+        self.catalog.sequences.push(q);
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Affected(0))
+    }
+
+    /// ALTER SEQUENCE（RESTART なら番号を最初から。それ以外は今の番号から続ける）
+    pub(crate) fn alter_sequence(&mut self, name: &str, opts: crate::sequence::SeqOptions, if_exists: bool) -> Result<Output> {
+        let n = self.norm_table(name)?;
+        let Some(i) = self.catalog.find_sequence(&n) else {
+            if if_exists {
+                return Ok(Output::Affected(0));
+            }
+            return exec_err(format!("Unknown SEQUENCE: '{n}'（シーケンス {n} がありません）"));
+        };
+        let base = self.catalog.sequences[i].clone();
+        let q = crate::sequence::build(&self.db_name, &base.name, &opts, Some(&base))?;
+        self.seqs.lock().unwrap_or_else(|e| e.into_inner()).altered(&q);
+        self.catalog.sequences[i] = q;
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Affected(0))
+    }
+
+    pub(crate) fn drop_sequences(&mut self, names: Vec<String>, if_exists: bool) -> Result<Output> {
+        for name in &names {
+            let n = self.norm_table(name)?;
+            match self.catalog.find_sequence(&n) {
+                Some(i) => {
+                    self.catalog.sequences.remove(i);
+                }
+                None if if_exists => {}
+                None => return exec_err(format!("Unknown SEQUENCE: '{n}'（シーケンス {n} がありません）")),
+            }
+        }
+        self.catalog.save(&mut self.pager)?;
+        Ok(Output::Affected(0))
+    }
+
+    pub(crate) fn show_create_sequence(&self, name: &str) -> Result<Output> {
+        let n = self.norm_table(name)?;
+        let q = self
+            .catalog
+            .find_sequence(&n)
+            .map(|i| &self.catalog.sequences[i])
+            .ok_or_else(|| DbError::Exec(format!("Unknown SEQUENCE: '{n}'（シーケンス {n} がありません）")))?;
+        Ok(Output::Rows {
+            columns: vec!["Table".into(), "Create Table".into()],
+            rows: vec![vec![Value::Text(q.name.clone()), Value::Text(crate::sequence::create_sql(q))]],
         })
     }
 }

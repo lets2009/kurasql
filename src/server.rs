@@ -402,7 +402,13 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1452, "23000")
             } else if (has("主キー") || has("一意インデックス")) && has("既にあります") {
                 (1062, "23000")
-            } else if has("テーブル") && has("既にあります") {
+            } else if has("has run out") {
+                (4084, "HY000")
+            } else if has("has out of range value for options") {
+                (4085, "HY000")
+            } else if has("Unknown SEQUENCE") {
+                (4091, "42S02")
+            } else if has("already exists") || (has("テーブル") && has("既にあります")) {
                 (1050, "42S01")
             } else if has("テーブル") && has("がありません") {
                 (1146, "42S02")
