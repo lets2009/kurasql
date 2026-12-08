@@ -923,3 +923,36 @@ fn slow_query_log() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir0);
 }
+
+#[test]
+fn shared_page_cache_sees_commits() {
+    let (port, dir) = start("", Duration::from_secs(5));
+    let mut a = Client::connect(port, "root", "", "app").unwrap();
+    let mut b = Client::connect(port, "root", "", "app").unwrap();
+    a.one("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(100), INDEX (v))");
+    let vals: Vec<String> = (0..3000).map(|i| format!("({i}, 'x{i}')")).collect();
+    a.one(&format!("INSERT INTO t VALUES {}", vals.join(",")));
+    for round in 0..5 {
+        // 読む（ページが共有の置き場に入る）→ ほかの接続が変える → 読み直すと新しい値
+        assert_eq!(b.value("SELECT v FROM t WHERE id = 1500").unwrap(), if round == 0 { "x1500".to_string() } else { format!("r{}", round - 1) });
+        assert_eq!(b.value("SELECT COUNT(*) FROM t").unwrap(), (3000 + round).to_string());
+        a.one(&format!("UPDATE t SET v = 'r{round}' WHERE id = 1500"));
+        a.one(&format!("INSERT INTO t VALUES ({}, 'new')", 10000 + round));
+        assert_eq!(b.value("SELECT v FROM t WHERE id = 1500").unwrap(), format!("r{round}"));
+        assert_eq!(b.value(&format!("SELECT id FROM t WHERE v = 'r{round}'")).unwrap(), "1500");
+    }
+    // 取り消した変更は見えない
+    a.query("BEGIN; UPDATE t SET v = 'tmp' WHERE id = 1500");
+    assert_eq!(b.value("SELECT v FROM t WHERE id = 1500").unwrap(), "r4");
+    a.one("ROLLBACK");
+    assert_eq!(b.value("SELECT v FROM t WHERE id = 1500").unwrap(), "r4");
+    // 詰め直してファイルが縮んでも、正しく読める
+    a.one("DELETE FROM t WHERE id < 2900");
+    a.one("PURGE HISTORY FROM t");
+    a.one("OPTIMIZE TABLE t");
+    assert_eq!(b.value("SELECT COUNT(*) FROM t").unwrap(), "105");
+    assert_eq!(b.value("SELECT MIN(id) FROM t").unwrap(), "2900");
+    a.one("INSERT INTO t VALUES (1, 'again')");
+    assert_eq!(b.value("SELECT v FROM t WHERE id = 1").unwrap(), "again");
+    let _ = std::fs::remove_dir_all(dir);
+}

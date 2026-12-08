@@ -49,6 +49,12 @@ const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
 /// これを超えたら、変更していないページをメモリから捨てる（32MB）
 const CACHE_MAX: usize = 8192;
+/// 読み取りの窓口どうしで共有するページの数の上限（64MB）
+const SHARED_MAX: usize = 16384;
+
+/// 読み取りの窓口どうしで共有するページ（確定済みの内容）。
+/// 書き手は確定で本体に書くとき（io_lock の書き込みの鍵を持っている間）に、入っているページを書き換える
+pub type SharedPages = Arc<RwLock<HashMap<PageId, Box<PageBuf>>>>;
 
 pub fn get_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -144,6 +150,8 @@ pub struct Pager {
     wal_unsynced: Arc<std::sync::atomic::AtomicBool>,
     /// テスト用：閉じるときのチェックポイントをしない（落ちたことにする）
     crashed: bool,
+    /// 読み取りの窓口どうしで共有するページ
+    shared: SharedPages,
 }
 
 impl Drop for Pager {
@@ -202,6 +210,7 @@ impl Pager {
             sync_mode: Arc::new(std::sync::atomic::AtomicU8::new(1)),
             wal_unsynced: Default::default(),
             crashed: false,
+            shared: Default::default(),
         };
         p.recover()?;
         let mut created = false;
@@ -383,9 +392,34 @@ impl Pager {
         self.sync_mode.clone()
     }
 
+    /// 読み取りの窓口：共有のページから読む（無ければファイルから読んで共有に入れる）
+    fn read_shared(&self, id: PageId, b: &mut [u8]) -> Result<()> {
+        if let Some(p) = self.shared.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            b.copy_from_slice(&p[..]);
+            return Ok(());
+        }
+        self.file.read_exact_at(b, id as u64 * PAGE_SIZE as u64)?;
+        let mut m = self.shared.write().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= SHARED_MAX {
+            m.clear();
+        }
+        let mut copy = Box::new([0u8; PAGE_SIZE]);
+        copy.copy_from_slice(b);
+        m.insert(id, copy);
+        Ok(())
+    }
+
+    pub fn shared_pages(&self) -> SharedPages {
+        self.shared.clone()
+    }
+
     fn read_header(&mut self) -> Result<()> {
         let mut b = [0u8; PAGE_SIZE];
-        self.file.read_exact_at(&mut b, 0)?;
+        if self.readonly {
+            self.read_shared(0, &mut b)?;
+        } else {
+            self.file.read_exact_at(&mut b, 0)?;
+        }
         if &b[0..8] != MAGIC {
             if b[0..7] == MAGIC[0..7] {
                 return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
@@ -446,14 +480,18 @@ impl Pager {
                 self.cache.retain(|k, _| dirty.contains(k));
             }
             let mut b = Box::new([0u8; PAGE_SIZE]);
-            self.file.read_exact_at(&mut b[..], id as u64 * PAGE_SIZE as u64)?;
+            if self.readonly {
+                self.read_shared(id, &mut b[..])?;
+            } else {
+                self.file.read_exact_at(&mut b[..], id as u64 * PAGE_SIZE as u64)?;
+            }
             self.cache.insert(id, b);
         }
         Ok(())
     }
 
     /// ほかの接続の読み取り用に、同じファイルを読む窓口を作る（確定済みの内容だけが見える）
-    pub fn open_reader(file: Arc<File>, sync_mode: Arc<std::sync::atomic::AtomicU8>) -> Result<Pager> {
+    pub fn open_reader(file: Arc<File>, sync_mode: Arc<std::sync::atomic::AtomicU8>, shared: SharedPages) -> Result<Pager> {
         let mut p = Pager {
             file,
             readonly: true,
@@ -474,6 +512,7 @@ impl Pager {
             sync_mode,
             wal_unsynced: Default::default(),
             crashed: false,
+            shared,
         };
         p.read_header()?;
         Ok(p)
@@ -756,6 +795,22 @@ impl Pager {
                 self.file.write_all_at(&self.cache[id][..], *id as u64 * PAGE_SIZE as u64)?;
             }
             self.file.write_all_at(&hdr[..], 0)?;
+            // 読み取りの窓口が共有しているページも書き換える
+            {
+                let mut m = self.shared.write().unwrap_or_else(|e| e.into_inner());
+                if !m.is_empty() {
+                    for id in &ids {
+                        if let Some(p) = m.get_mut(id) {
+                            p.copy_from_slice(&self.cache[id][..]);
+                        }
+                    }
+                    if let Some(p) = m.get_mut(&0) {
+                        p.copy_from_slice(&hdr[..]);
+                    }
+                    let count = self.h.page_count;
+                    m.retain(|&k, _| k < count);
+                }
+            }
             // ページ数が減った（OPTIMIZE で終わりが空いた）ら、ファイルを切り詰める
             let want = self.h.page_count as u64 * PAGE_SIZE as u64;
             if self.file.metadata()?.len() > want {
