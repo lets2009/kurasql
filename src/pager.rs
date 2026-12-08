@@ -77,8 +77,8 @@ const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
 /// 書き手の手元に置くページの上限（16MB）。超えたら変更していないページを捨てる（バッファプールから読み直せる）
 const CACHE_MAX: usize = 4096;
-/// 本体にまだ書いていないページがこれを超えたら書く（32MB）
-const UNFLUSHED_MAX: usize = 8192;
+/// 本体にまだ書いていないページがこれを超えたら書く（64MB。バッファプールと中身を共有するので、メモリは二重にならない）
+const UNFLUSHED_MAX: usize = 16384;
 
 /// まとめて確定（グループコミット。サーバーで使う）：確定では WAL に書くだけにして、
 /// 返事を返す前に wait で同期を待つ。待っている接続のうち 1 つが、それまでに書かれた分をまとめて 1 回同期する
@@ -133,7 +133,13 @@ impl GroupSync {
 
 /// 読み取りの窓口どうしで共有するページ（確定済みの内容）。
 /// 書き手は確定で本体に書くとき（io_lock の書き込みの鍵を持っている間）に、入っているページを書き換える
-pub type SharedPages = Arc<RwLock<HashMap<PageId, Box<PageBuf>>>>;
+/// 中身は Arc（裏のチェックポイントが写しを取ってから書き、同じ中身のままなら外す）
+/// WAL に書いたバイト数（SHOW STATUS の Innodb_os_log_written）
+pub static LOG_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 本体に書き出したページ数（SHOW STATUS の Innodb_buffer_pool_pages_flushed）
+pub static PAGES_FLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub type SharedPages = Arc<RwLock<HashMap<PageId, Arc<PageBuf>>>>;
 
 pub fn get_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -211,8 +217,12 @@ pub struct Pager {
     undo: Option<Undo>,
     /// 表の形を変えるトランザクションの取り消し用：ひとり占めを始めてから変えたページの元の中身
     capture: Option<Undo>,
-    /// WAL（-wal と -wal2。終わりに足していく）。読み取り専用の窓口では空
+    /// WAL（-wal と -wal2）。読み取り専用の窓口では空。
+    /// 動いている間は切り詰めずに頭から上書きして使い回す（ファイルの大きさが変わらないので、同期が速い。MySQL の redo ログと同じ）
     wal: Vec<Arc<File>>,
+    /// 今の WAL ファイルで、書いてある（ディスクの場所が確保してある）大きさ。
+    /// この中に書くあいだは、ファイルの大きさが変わらないので同期が速い
+    wal_alloc: u64,
     /// 今足している WAL（0 か 1）
     wal_active: usize,
     /// 今足している WAL のバイト数
@@ -244,6 +254,10 @@ pub struct Pager {
     before: HashMap<PageId, Box<PageBuf>>,
     /// 前の確定で書いたヘッダー（差分を作るため）
     last_hdr: Option<Box<PageBuf>>,
+    /// 今の WAL ファイルに、丸ごとの記録をもう書いたページ（その後は「前の中身を写す」差分を使ってよい）
+    imaged: std::collections::HashSet<PageId, std::hash::BuildHasherDefault<IdHasher>>,
+    /// 組み立て中の記録で丸ごと書いたページ（WAL に書けたら imaged に入れる）
+    newly_imaged: Vec<PageId>,
 }
 
 impl Drop for Pager {
@@ -295,6 +309,7 @@ impl Pager {
             capture: None,
             wal: Vec::new(),
             wal_active: 0,
+            wal_alloc: 0,
             wal_len: 0,
             wal_seq: 1,
             ckpt_bytes: CHECKPOINT_BYTES,
@@ -309,12 +324,15 @@ impl Pager {
             group: None,
             before: HashMap::default(),
             last_hdr: None,
+            imaged: Default::default(),
+            newly_imaged: Vec::new(),
         };
         p.recover()?;
         let mut created = false;
         for wp in [p.wal_path.clone(), p.wal_path2()] {
             created |= !wp.exists();
-            p.wal.push(Arc::new(OpenOptions::new().create(true).append(true).open(&wp)?));
+            // 書く位置は自分で決める（使い回すので、追記ではない）
+            p.wal.push(Arc::new(OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&wp)?));
         }
         if created {
             // 作った WAL の名前もディスクまで届ける
@@ -427,6 +445,14 @@ impl Pager {
                                 b[*off..*off + bytes.len()].copy_from_slice(bytes);
                             }
                         }
+                        Entry::Delta(d) => {
+                            // 同じ WAL ファイルの前の記録（丸ごと）から組み立てた中身に当てる
+                            let new = pages
+                                .get(id)
+                                .and_then(|old| delta_apply(&old[..], d))
+                                .ok_or_else(|| DbError::Corrupt(format!("WAL のページ {id} の差分を当てられません")))?;
+                            pages.insert(*id, new);
+                        }
                     }
                 }
             }
@@ -465,8 +491,16 @@ impl Pager {
             return Ok(());
         }
         self.join_checkpoint()?;
-        // 古い WAL の分は、本体に書いてから同期する
-        self.flush_unflushed()?;
+        // 古い WAL の分のページ（本体にまだ書いていないもの）は、裏で本体に書いてから同期する。
+        // 確定は待たせない（新しい WAL はどのページもまず丸ごと書くので、古い WAL と本体だけで戻せればよい）
+        let snap: Vec<(PageId, Arc<PageBuf>)> = {
+            let m = self.unflushed.read().unwrap_or_else(|e| e.into_inner());
+            let mut v: Vec<_> = m.iter().map(|(k, p)| (*k, p.clone())).collect();
+            v.sort_unstable_by_key(|(k, _)| *k);
+            v
+        };
+        let shared = self.unflushed.clone();
+        let dblwr = self.dblwr_path();
         let old = self.wal[self.wal_active].clone();
         // まとめて確定：古い WAL のまだ同期していない記録を、切り替える前に届けておく
         if let Some(g) = &self.group {
@@ -475,16 +509,31 @@ impl Pager {
         }
         self.wal_active = 1 - self.wal_active;
         self.wal_len = 0;
+        // 前の周回で書いた大きさは残っている（切り詰めないので）。その中は上書きになる
+        self.wal_alloc = self.wal[self.wal_active].metadata()?.len();
         // 新しい WAL には、どのページもまず丸ごと書く
         self.last_hdr = None;
+        self.imaged.clear();
         let data = self.file.clone();
         self.ckpt = Some(std::thread::spawn(move || {
+            write_pages(&data, &dblwr, &snap)?;
+            // 書いたページは置き場から外す（その後に確定で書き換わったページは残す）
+            {
+                let mut m = shared.write().unwrap_or_else(|e| e.into_inner());
+                for (id, p) in &snap {
+                    if m.get(id).is_some_and(|q| Arc::ptr_eq(p, q)) {
+                        m.remove(id);
+                    }
+                }
+            }
             data.sync_all()?;
-            old.set_len(0)?;
-            old.sync_all()
+            // 古い WAL は切り詰めずに空にする（先頭の記録を消す）。大きさは残し、次に使うときは上書きする
+            old.write_all_at(&[0u8; 64], 0)?;
+            old.sync_data()
         }));
         Ok(())
     }
+
 
     /// まとめて確定を使う（サーバー用。確定のたびに durable_ticket で待つこと）
     pub fn enable_group_commit(&mut self) {
@@ -530,8 +579,10 @@ impl Pager {
             // 空にしたことも届けておく（届かないまま新しい記録を足すと、古い記録が後ろに残ることがある）
             w.sync_all()?;
         }
+        self.wal_alloc = 0;
         self.wal_len = 0;
         self.last_hdr = None;
+        self.imaged.clear();
         self.wal_unsynced.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(g) = &self.group {
             g.mark_all_synced();
@@ -623,43 +674,17 @@ impl Pager {
         if self.readonly {
             return Ok(());
         }
+        // 裏のチェックポイントと同じページ・ダブルライトの写しを同時に書かない
+        self.join_checkpoint()?;
         let lock = self.io_lock.clone();
         let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
         let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
         if m.is_empty() {
             return Ok(());
         }
-        let mut ids: Vec<PageId> = m.keys().copied().collect();
-        ids.sort_unstable();
-        // まずダブルライトの写しに書いて同期する（本体のページが書きかけで壊れても、ここから戻せる）
-        {
-            let mut d = Vec::with_capacity(12 + ids.len() * (4 + PAGE_SIZE) + 8);
-            d.extend_from_slice(DBLWR_MAGIC);
-            d.extend_from_slice(&(ids.len() as u32).to_le_bytes());
-            for id in &ids {
-                d.extend_from_slice(&id.to_le_bytes());
-                d.extend_from_slice(&m[id][..]);
-            }
-            let sum = sum64(&d);
-            d.extend_from_slice(&sum.to_le_bytes());
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(self.dblwr_path())?;
-            f.write_all(&d)?;
-            f.sync_data()?;
-        }
-        let mut i = 0;
-        let mut buf = Vec::new();
-        while i < ids.len() {
-            let mut j = i + 1;
-            while j < ids.len() && ids[j] == ids[j - 1] + 1 && j - i < 256 {
-                j += 1;
-            }
-            buf.clear();
-            for id in &ids[i..j] {
-                buf.extend_from_slice(&m[id][..]);
-            }
-            self.file.write_all_at(&buf, ids[i] as u64 * PAGE_SIZE as u64)?;
-            i = j;
-        }
+        let mut pages: Vec<(PageId, Arc<PageBuf>)> = m.iter().map(|(k, p)| (*k, p.clone())).collect();
+        pages.sort_unstable_by_key(|(k, _)| *k);
+        write_pages(&self.file, &self.dblwr_path(), &pages)?;
         m.clear();
         Ok(())
     }
@@ -759,6 +784,7 @@ impl Pager {
             capture: None,
             wal: Vec::new(),
             wal_active: 0,
+            wal_alloc: 0,
             wal_len: 0,
             wal_seq: 1,
             ckpt_bytes: CHECKPOINT_BYTES,
@@ -773,6 +799,8 @@ impl Pager {
             group: None,
             before: HashMap::default(),
             last_hdr: None,
+            imaged: Default::default(),
+            newly_imaged: Vec::new(),
         };
         p.read_header()?;
         Ok(p)
@@ -1004,6 +1032,7 @@ impl Pager {
     // ---------- 確定・取り消し ----------
 
     fn build_wal(&mut self) -> (Vec<u8>, Vec<PageId>, Box<PageBuf>) {
+        self.newly_imaged.clear();
         let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
         let hdr = self.header_page();
@@ -1013,11 +1042,15 @@ impl Pager {
         w.extend_from_slice(&0u32.to_le_bytes()); // 中身の長さ（後で書く）
         w.extend_from_slice(&(ids.len() as u32 + 1).to_le_bytes());
         let hdr_before = self.last_hdr.take();
-        put_entry(&mut w, 0, &hdr[..], hdr_before.as_deref().map(|b| &b[..]));
+        put_entry(&mut w, 0, &hdr[..], hdr_before.as_deref().map(|b| &b[..]), false);
         self.last_hdr = Some(hdr.clone());
         for id in &ids {
-            put_entry(&mut w, *id, &self.cache[id][..], self.before.get(id).map(|b| &b[..]));
+            if put_entry(&mut w, *id, &self.cache[id][..], self.before.get(id).map(|b| &b[..]), self.imaged.contains(id)) {
+                // WAL に書けてから「丸ごと書いた」ことにする（書けなかった記録を当てにしない）
+                self.newly_imaged.push(*id);
+            }
         }
+        LOG_WRITTEN.fetch_add(w.len() as u64 + 16, std::sync::atomic::Ordering::Relaxed);
         self.before.clear();
         let body = (w.len() - WAL3_HEAD) as u32;
         w[16..20].copy_from_slice(&body.to_le_bytes());
@@ -1032,7 +1065,22 @@ impl Pager {
         let Some(f) = self.wal.get(self.wal_active) else {
             return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
         };
-        (&**f).write_all(w)?;
+        // 書く先がまだ確保していない所なら、先に 8MB ぶん 0 を書いて確保する（たまにだけ。
+        // それ以外の確定はファイルの大きさを変えない上書きになり、同期が速い。MySQL の redo ログと同じ考え方）
+        let end = self.wal_len + w.len() as u64;
+        if end > self.wal_alloc {
+            const STEP: u64 = 8 << 20;
+            let target = end.div_ceil(STEP) * STEP;
+            let zero = vec![0u8; 1 << 20];
+            let mut pos = self.wal_alloc.max(end);
+            while pos < target {
+                let n = (target - pos).min(zero.len() as u64) as usize;
+                f.write_all_at(&zero[..n], pos)?;
+                pos += n as u64;
+            }
+            self.wal_alloc = target;
+        }
+        f.write_all_at(w, self.wal_len)?;
         if self.sync_mode() == 1 {
             match &self.group {
                 // まとめて確定：同期は返事の前に wait でする
@@ -1062,15 +1110,20 @@ impl Pager {
         }
         let (w, ids, hdr) = self.build_wal();
         self.write_wal(&w)?;
+        let ni = std::mem::take(&mut self.newly_imaged);
+        self.imaged.extend(ni);
         {
             // 反映している間は、ほかの接続の読み取りを待たせる
             let lock = self.io_lock.clone();
             let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
             // 本体には後でまとめて書く（同じページを何度も変えても 1 回で済む）
+            // 確定した中身は 1 回だけ写し、本体にまだ書いていないページの置き場とバッファプールで共有する
+            let pages: Vec<Arc<PageBuf>> = ids.iter().map(|id| crate::pool::shared_page(&self.cache[id][..])).collect();
+            let hdr: Arc<PageBuf> = crate::pool::shared_page(&hdr[..]);
             let flush_now = {
                 let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
-                for id in &ids {
-                    m.insert(*id, self.cache[id].clone());
+                for (id, p) in ids.iter().zip(&pages) {
+                    m.insert(*id, p.clone());
                 }
                 m.insert(0, hdr.clone());
                 let count = self.h.page_count;
@@ -1078,15 +1131,17 @@ impl Pager {
                 m.len() >= self.unflushed_max
             };
             // バッファプールにも確定した中身を入れる（よく使うページが残る）
-            for id in &ids {
-                self.pool.put(*id, &self.cache[id][..]);
+            for (id, p) in ids.iter().zip(pages) {
+                self.pool.put_shared(*id, p);
             }
-            self.pool.update(0, &hdr[..]);
+            self.pool.update(0, hdr);
             self.pool.truncate(self.h.page_count);
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // ページ数が減った（OPTIMIZE で終わりが空いた）ら、ファイルを切り詰める
             let want = self.h.page_count as u64 * PAGE_SIZE as u64;
             if self.file.metadata()?.len() > want {
+                // 裏で書いているページが、切り詰めた先を書き戻さないように待つ
+                self.join_checkpoint()?;
                 self.file.set_len(want)?;
             }
             drop(_g);
@@ -1184,38 +1239,103 @@ enum Entry<'a> {
     Full(&'a [u8]),
     /// (位置, バイト) の並び
     Diff(Vec<(usize, &'a [u8])>),
+    /// 前の中身から作る手順（delta_encode）。同じ WAL ファイルの前の記録で組み立てた中身に当てる
+    Delta(&'a [u8]),
 }
 
 type WalRecord<'a> = (u64, Vec<(PageId, Entry<'a>)>);
 
 /// 差分の範囲（8 バイト単位で比べ、近い範囲はつなぐ）
 fn diff_ranges(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    // 8 バイトずつ整数として比べる（memcmp を何度も呼ばない）
+    let (o, _) = old[..PAGE_SIZE].as_chunks::<8>();
+    let (n, _) = new[..PAGE_SIZE].as_chunks::<8>();
+    let differs = |k: usize| u64::from_ne_bytes(o[k]) != u64::from_ne_bytes(n[k]);
+    let words = PAGE_SIZE / 8;
     let mut out: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < PAGE_SIZE {
-        if old[i..i + 8] != new[i..i + 8] {
-            let mut j = i + 8;
-            while j < PAGE_SIZE && old[j..j + 8] != new[j..j + 8] {
-                j += 8;
+    let mut k = 0;
+    while k < words {
+        // 同じところは 4 語ずつ飛ばす
+        if k + 4 <= words && !differs(k) && !differs(k + 1) && !differs(k + 2) && !differs(k + 3) {
+            k += 4;
+            continue;
+        }
+        if differs(k) {
+            let i = k * 8;
+            let mut m = k + 1;
+            while m < words && differs(m) {
+                m += 1;
             }
+            let j = m * 8;
             match out.last_mut() {
                 Some((s, e)) if i - (*s + *e) <= 16 => *e = j - *s,
                 _ => out.push((i, j - i)),
             }
-            i = j;
+            k = m;
         } else {
-            i += 8;
+            k += 1;
         }
     }
     out
 }
 
-/// WAL の項目を書く（before があり、差分の方が小さければ差分で）
-fn put_entry(w: &mut Vec<u8>, id: PageId, page: &[u8], before: Option<&[u8]>) {
+/// ページを本体に書く（番号の順に。先にダブルライトの写しに書いて同期する：本体のページが書きかけで壊れても、ここから戻せる）
+fn write_pages(file: &File, dblwr: &Path, pages: &[(PageId, Arc<PageBuf>)]) -> std::io::Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    PAGES_FLUSHED.fetch_add(pages.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // 前に書いたページを先にディスクへ届ける（ダブルライトの写しを書き直すと、前の分は直せなくなる）
+    file.sync_data()?;
+    {
+        let mut d = Vec::with_capacity(12 + pages.len() * (4 + PAGE_SIZE) + 8);
+        d.extend_from_slice(DBLWR_MAGIC);
+        d.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+        for (id, p) in pages {
+            d.extend_from_slice(&id.to_le_bytes());
+            d.extend_from_slice(&p[..]);
+        }
+        let sum = sum64(&d);
+        d.extend_from_slice(&sum.to_le_bytes());
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(dblwr)?;
+        f.write_all(&d)?;
+        f.sync_data()?;
+    }
+    // 続いた番号はまとめて 1 回で書く
+    let mut i = 0;
+    let mut buf = Vec::new();
+    while i < pages.len() {
+        let mut j = i + 1;
+        while j < pages.len() && pages[j].0 == pages[j - 1].0 + 1 && j - i < 256 {
+            j += 1;
+        }
+        buf.clear();
+        for (_, p) in &pages[i..j] {
+            buf.extend_from_slice(&p[..]);
+        }
+        file.write_all_at(&buf, pages[i].0 as u64 * PAGE_SIZE as u64)?;
+        i = j;
+    }
+    Ok(())
+}
+
+/// WAL の項目を書く（before があり、差分の方が小さければ差分で）。丸ごと書いたら true。
+/// imaged：この WAL ファイルにこのページの丸ごとの記録がもうある（なら「前の中身を写す」差分も使える。
+/// キーの差し込みで後ろがずれたページも小さく書ける。戻すときは、丸ごとの記録から組み立てた中身に当てる）
+fn put_entry(w: &mut Vec<u8>, id: PageId, page: &[u8], before: Option<&[u8]>, imaged: bool) -> bool {
     w.extend_from_slice(&id.to_le_bytes());
     if let Some(old) = before {
         let ranges = diff_ranges(old, page);
         let size: usize = ranges.iter().map(|(_, l)| 4 + l).sum::<usize>() + 2;
+        if imaged && size > 256 {
+            let mut d = Vec::new();
+            if delta_encode(old, page, size.min(PAGE_SIZE / 2), &mut d) {
+                w.push(2);
+                w.extend_from_slice(&(d.len() as u16).to_le_bytes());
+                w.extend_from_slice(&d);
+                return false;
+            }
+        }
         if size < PAGE_SIZE / 2 {
             w.push(1);
             w.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
@@ -1224,19 +1344,124 @@ fn put_entry(w: &mut Vec<u8>, id: PageId, page: &[u8], before: Option<&[u8]>) {
                 w.extend_from_slice(&(len as u16).to_le_bytes());
                 w.extend_from_slice(&page[off..off + len]);
             }
-            return;
+            return false;
         }
     }
     w.push(0);
     w.extend_from_slice(page);
+    true
+}
+
+/// 前の中身 old から新しい中身 new を作る手順（[0][元の位置 2][長さ 2]＝old から写す、[1][長さ 2][バイト]＝そのまま置く）。
+/// limit バイト以内に収まらなければ false
+fn delta_encode(old: &[u8], new: &[u8], limit: usize, out: &mut Vec<u8>) -> bool {
+    const ANCHOR: usize = 8;
+    const WINDOW: usize = 1100;
+    let n = PAGE_SIZE;
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut lit = 0usize; // そのまま置くバイトの始まり（i までがまだ出していない分）
+    let mut misses = 0;
+    let flush = |out: &mut Vec<u8>, from: usize, to: usize| {
+        let mut a = from;
+        while a < to {
+            let len = (to - a).min(u16::MAX as usize);
+            out.push(1);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            out.extend_from_slice(&new[a..a + len]);
+            a += len;
+        }
+    };
+    while i < n {
+        if out.len() + (i - lit) > limit {
+            return false;
+        }
+        // 同じところが続けば写す
+        if j < n && old[j] == new[i] {
+            let mut k = 0;
+            while i + k < n && j + k < n && old[j + k] == new[i + k] {
+                k += 1;
+            }
+            if k >= ANCHOR || i + k == n {
+                flush(out, lit, i);
+                out.push(0);
+                out.extend_from_slice(&(j as u16).to_le_bytes());
+                out.extend_from_slice(&(k as u16).to_le_bytes());
+                i += k;
+                j += k;
+                lit = i;
+                continue;
+            }
+        }
+        // 食い違い：差し込み（new が d バイト多い）か、取り除き（old が d バイト多い）を探す
+        misses += 1;
+        if misses > 64 {
+            return false;
+        }
+        // 8 バイトをまとめて整数で比べる
+        let word = |b: &[u8], at: usize| u64::from_ne_bytes(b[at..at + ANCHOR].try_into().unwrap());
+        let ins = (j + ANCHOR <= n)
+            .then(|| {
+                let a = word(old, j);
+                (1..=WINDOW.min(n.saturating_sub(i + ANCHOR))).find(|&d| word(new, i + d) == a)
+            })
+            .flatten();
+        if let Some(d) = ins {
+            i += d;
+            continue;
+        }
+        let del = (i + ANCHOR <= n)
+            .then(|| {
+                let a = word(new, i);
+                (1..=WINDOW.min(n.saturating_sub(j + ANCHOR))).find(|&d| word(old, j + d) == a)
+            })
+            .flatten();
+        if let Some(d) = del {
+            j += d;
+            continue;
+        }
+        // 置き換わった 1 バイト
+        i += 1;
+        j += 1;
+    }
+    flush(out, lit, n);
+    out.len() <= limit
+}
+
+/// delta_encode の手順を old に当てて、新しい中身を作る（形がおかしければ None）
+fn delta_apply(old: &[u8], d: &[u8]) -> Option<Box<PageBuf>> {
+    let mut b = Box::new([0u8; PAGE_SIZE]);
+    let (mut p, mut at) = (0usize, 0usize);
+    while p < d.len() {
+        match d[p] {
+            0 => {
+                let src = get_u16(d.get(p + 1..p + 3)?, 0) as usize;
+                let len = get_u16(d.get(p + 3..p + 5)?, 0) as usize;
+                b.get_mut(at..at + len)?.copy_from_slice(old.get(src..src + len)?);
+                at += len;
+                p += 5;
+            }
+            1 => {
+                let len = get_u16(d.get(p + 1..p + 3)?, 0) as usize;
+                b.get_mut(at..at + len)?.copy_from_slice(d.get(p + 3..p + 3 + len)?);
+                at += len;
+                p += 3 + len;
+            }
+            _ => return None,
+        }
+    }
+    (at == PAGE_SIZE).then_some(b)
 }
 
 /// 今の形（HAKOWAL3）の WAL：読める記録を前から順に（壊れた記録から先は捨てる）
 fn parse_wal3(d: &[u8]) -> Vec<WalRecord<'_>> {
-    let mut out = Vec::new();
+    let mut out: Vec<WalRecord<'_>> = Vec::new();
     let mut pos = 0;
     while d.len() >= pos + WAL3_HEAD && &d[pos..pos + 8] == WAL3_MAGIC {
         let seq = u64::from_le_bytes(d[pos + 8..pos + 16].try_into().unwrap());
+        // 通し番号が続かなければ、使い回す前の古い記録（ここで終わり）
+        if out.last().is_some_and(|(prev, _)| seq != prev + 1) {
+            break;
+        }
         let body_len = get_u32(d, pos + 16) as usize;
         let n = get_u32(d, pos + 20) as usize;
         let body = pos + WAL3_HEAD + body_len;
@@ -1281,6 +1506,11 @@ fn parse_entries(b: &[u8], n: usize) -> Option<Vec<(PageId, Entry<'_>)>> {
                     p += len;
                 }
                 out.push((id, Entry::Diff(ranges)));
+            }
+            2 => {
+                let len = get_u16(b.get(p..p + 2)?, 0) as usize;
+                out.push((id, Entry::Delta(b.get(p + 2..p + 2 + len)?)));
+                p += 2 + len;
             }
             _ => return None,
         }
@@ -1329,4 +1559,69 @@ fn parse_wal(d: &[u8]) -> Option<Vec<(PageId, &[u8])>> {
             .map(|c| (get_u32(c, 0), &c[4..]))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    fn rnd(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// 葉のようなページ（キーを詰めて並べ、後ろは 0）に、差し込み・取り除き・書き換えをして、
+    /// 手順から元どおりに作れるか・小さく書けるかを確かめる
+    #[test]
+    fn delta_rebuilds_pages_after_inserts_and_deletes() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut small = 0;
+        for round in 0..500 {
+            let mut keys: Vec<Vec<u8>> = (0..120).map(|_| (0..(8 + rnd(&mut seed) % 20)).map(|_| rnd(&mut seed) as u8).collect()).collect();
+            let build = |keys: &Vec<Vec<u8>>| {
+                let mut b = vec![0u8; PAGE_SIZE];
+                b[0] = 1;
+                b[1..3].copy_from_slice(&(keys.len() as u16).to_le_bytes());
+                let mut p = 7;
+                for k in keys {
+                    if p + 2 + k.len() > PAGE_SIZE {
+                        break;
+                    }
+                    b[p..p + 2].copy_from_slice(&(k.len() as u16).to_le_bytes());
+                    b[p + 2..p + 2 + k.len()].copy_from_slice(k);
+                    p += 2 + k.len();
+                }
+                b
+            };
+            let old = build(&keys);
+            for _ in 0..(1 + round % 6) {
+                let at = (rnd(&mut seed) as usize) % (keys.len() + 1);
+                match rnd(&mut seed) % 3 {
+                    0 | 1 => keys.insert(at, (0..(10 + rnd(&mut seed) % 15)).map(|_| rnd(&mut seed) as u8).collect()),
+                    _ if !keys.is_empty() => {
+                        keys.remove(at.min(keys.len() - 1));
+                    }
+                    _ => {}
+                }
+            }
+            let new = build(&keys);
+            let mut d = Vec::new();
+            if delta_encode(&old, &new, PAGE_SIZE, &mut d) {
+                let got = delta_apply(&old, &d).expect("当てられる");
+                assert_eq!(&got[..], &new[..], "{round} 回目");
+                if d.len() < 400 {
+                    small += 1;
+                }
+            }
+            // まったく違う中身でも、作れるか諦めるかのどちらか（壊れた手順は出さない）
+            let junk: Vec<u8> = (0..PAGE_SIZE).map(|_| rnd(&mut seed) as u8).collect();
+            let mut d = Vec::new();
+            if delta_encode(&old, &junk, PAGE_SIZE, &mut d) {
+                assert_eq!(&delta_apply(&old, &d).unwrap()[..], &junk[..]);
+            }
+        }
+        assert!(small > 400, "小さく書けたのは {small} 回");
+    }
 }

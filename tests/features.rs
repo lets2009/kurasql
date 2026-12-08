@@ -282,8 +282,10 @@ fn torn_wal_is_ignored() {
     db.execute("CREATE TABLE t (id INT PRIMARY KEY); BEGIN; INSERT INTO t VALUES (1)").unwrap();
     db.crash_after_wal().unwrap();
     // WAL の書き込み途中で落ちた（最後が欠けた）ことにする
+    // （WAL の後ろは 0 で確保してあることがあるので、記録の終わり＝0 でない最後のバイトから削る）
     let wal = std::fs::read(f.wal()).unwrap();
-    std::fs::write(f.wal(), &wal[..wal.len() - 100]).unwrap();
+    let end = wal.iter().rposition(|&b| b != 0).unwrap() + 1;
+    std::fs::write(f.wal(), &wal[..end - 100]).unwrap();
     let mut db = Database::open(&f.0).unwrap();
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(0));
 }
@@ -687,8 +689,10 @@ fn torn_pages_come_back_from_full_images_and_diffs() {
     db.flush_pages().unwrap();
     db.simulate_crash();
     let after = std::fs::read(&f.0).unwrap();
-    let wal_len = std::fs::metadata(f.wal()).unwrap().len();
     // 差分で書いているので、WAL は全ページを毎回書くより十分小さい
+    // （WAL は前もって 0 で埋めて確保することがあるので、大きさではなく書いた量＝0 でないバイトで見る）
+    let wal2 = PathBuf::from(format!("{}2", f.wal().display()));
+    let wal_len: usize = [f.wal(), wal2].iter().map(|p| std::fs::read(p).map(|d| d.iter().filter(|&&b| b != 0).count()).unwrap_or(0)).sum();
     assert!(wal_len < 4 * 1024 * 1024, "WAL {wal_len} バイト");
     // 変わったページを全部こわす
     let mut torn = after.clone();
@@ -819,4 +823,27 @@ fn swapped_updates_survive_crashes_and_large_rows() {
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t WHERE cat = 1"), int(100));
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t ALL VERSIONS WHERE id = 0"), int(2));
     assert!(matches!(db.execute("CHECK TABLE t").unwrap().pop().unwrap(), Output::Rows { .. }));
+}
+
+#[test]
+fn reused_wal_files_recover_at_any_point() {
+    // WAL は切り詰めずに使い回す（後ろに前の周回の記録が残る）。どこで落ちても、確定した分だけが戻る
+    for stop in [37, 150, 333] {
+        let f = TempFile::new();
+        let mut db = Database::open(&f.0).unwrap();
+        db.set_checkpoint_bytes(48 * 1024);
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT, s TEXT)").unwrap();
+        for i in 0..stop {
+            // 記録の大きさを変える（前の周回の記録の途中から、新しい記録が始まるように）
+            db.execute(&format!("INSERT INTO t VALUES ({i}, {i}, '{}')", "x".repeat(i % 7 * 300))).unwrap();
+            if i % 5 == 0 {
+                db.execute(&format!("UPDATE t SET v = v + 1 WHERE id <= {i}")).unwrap();
+            }
+        }
+        let sum = one(&mut db, "SELECT SUM(v) FROM t");
+        db.simulate_crash();
+        let mut db = Database::open(&f.0).unwrap();
+        assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(stop as i64), "{stop} で落ちた");
+        assert_eq!(one(&mut db, "SELECT SUM(v) FROM t"), sum, "{stop} で落ちた");
+    }
 }

@@ -7,14 +7,27 @@
 use crate::pager::{PageBuf, PageId, PAGE_SIZE};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+/// ページの中身を共有できる形に写す（写すのは 1 回だけ）
+pub fn shared_page(data: &[u8]) -> Arc<PageBuf> {
+    // 0 で埋めずに、写すだけ
+    let mut a = Arc::<PageBuf>::new_uninit();
+    let src = &data[..PAGE_SIZE];
+    // SAFETY: 書き込み先は PAGE_SIZE バイトの確保したての領域で、src も PAGE_SIZE バイト。全部を書いてから初期化済みにする
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), Arc::get_mut(&mut a).expect("new").as_mut_ptr() as *mut u8, PAGE_SIZE);
+        a.assume_init()
+    }
+}
 
 /// 既定の大きさ（128MB）
 pub const DEFAULT_BYTES: usize = 128 * 1024 * 1024;
 
 struct Slot {
     id: PageId,
-    data: Box<PageBuf>,
+    /// 確定のときは、本体にまだ書いていないページの置き場と同じ中身を共有する（写さない）
+    data: Arc<PageBuf>,
     /// 最近読まれた印（CLOCK）
     used: AtomicBool,
 }
@@ -83,18 +96,21 @@ impl Pool {
 
     /// ページを入れる（あれば書き換える）。いっぱいなら、最近読まれていないページと入れ替える
     pub fn put(&self, id: PageId, data: &[u8]) {
+        self.put_shared(id, shared_page(data));
+    }
+
+    /// 中身を写さずに入れる
+    pub fn put_shared(&self, id: PageId, b: Arc<PageBuf>) {
         let cap = if self.cap.load(Ordering::Relaxed) == 0 { 0 } else { self.shard_cap() };
         let mut g = self.shard(id).write().unwrap_or_else(|e| e.into_inner());
         if let Some(&i) = g.map.get(&id) {
-            g.slots[i].data.copy_from_slice(data);
+            g.slots[i].data = b;
             g.slots[i].used.store(true, Ordering::Relaxed);
             return;
         }
         if cap == 0 {
             return;
         }
-        let mut b = Box::new([0u8; PAGE_SIZE]);
-        b.copy_from_slice(data);
         if g.slots.len() < cap {
             let i = g.slots.len();
             g.slots.push(Slot { id, data: b, used: AtomicBool::new(false) });
@@ -118,10 +134,10 @@ impl Pool {
     }
 
     /// 入っていれば書き換える（無ければ入れない）
-    pub fn update(&self, id: PageId, data: &[u8]) {
+    pub fn update(&self, id: PageId, data: Arc<PageBuf>) {
         let mut g = self.shard(id).write().unwrap_or_else(|e| e.into_inner());
         if let Some(&i) = g.map.get(&id) {
-            g.slots[i].data.copy_from_slice(data);
+            g.slots[i].data = data;
         }
     }
 

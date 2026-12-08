@@ -226,6 +226,8 @@ impl Database {
         v.push(("Innodb_buffer_pool_read_requests".into(), req.to_string()));
         v.push(("Innodb_buffer_pool_reads".into(), miss.to_string()));
         v.push(("Innodb_page_size".into(), crate::pager::PAGE_SIZE.to_string()));
+        v.push(("Innodb_buffer_pool_pages_flushed".into(), crate::pager::PAGES_FLUSHED.load(std::sync::atomic::Ordering::Relaxed).to_string()));
+        v.push(("Innodb_os_log_written".into(), crate::pager::LOG_WRITTEN.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.sort();
         v
     }
