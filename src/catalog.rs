@@ -6,7 +6,9 @@ use crate::pager::{get_u32, put_u32, PageId, Pager, PAGE_SIZE};
 use crate::value::{DataType, TypeInfo};
 
 const CAP: usize = PAGE_SIZE - 8;
-const VERSION: &str = "hakodb-catalog-v12";
+const VERSION: &str = "hakodb-catalog-v13";
+/// B+木のページが前の形（項目を前から詰めて並べる）。開くときにインデックスを作り直す
+const VERSION_V12: &str = "hakodb-catalog-v12";
 /// シーケンスが無い形式
 const VERSION_V11: &str = "hakodb-catalog-v11";
 /// 変更の通知を保存していなかった形式
@@ -443,7 +445,8 @@ impl Catalog {
         let v9 = v == VERSION_V9;
         let v10 = v == VERSION_V10;
         let v11 = v == VERSION_V11;
-        if v != VERSION && !v11 && !v6 && !v7 && !v8 && !v9 && !v10 {
+        let v12 = v == VERSION_V12;
+        if v != VERSION && !v12 && !v11 && !v6 && !v7 && !v8 && !v9 && !v10 {
             return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
@@ -602,14 +605,14 @@ impl Catalog {
             let grant_option = r.u8()? != 0;
             grants.push(GrantMeta { name, host, db, table, privs, grant_option });
         }
-        let changes = if v == VERSION || v11 {
+        let changes = if v == VERSION || v12 || v11 {
             ChangeStore { first_page: r.u32()?, last_page: r.u32()?, count: r.u32()?, seq: r.i64()? as u64 }
         } else {
             ChangeStore::default()
         };
         // v10 までは かな の区別が違うので作り直す（v10 は同じなので要らない）
         let mut sequences = Vec::new();
-        if v == VERSION {
+        if v == VERSION || v12 {
             for _ in 0..r.u32()? {
                 let name = r.str()?;
                 let id = r.i64()? as u64;
@@ -622,7 +625,7 @@ impl Catalog {
             }
         }
         // 履歴を残さない表（無ければ読まない：前の版の hakodb が書いたファイル）
-        if v == VERSION && r.p < r.b.len() {
+        if (v == VERSION || v12) && r.p < r.b.len() {
             for _ in 0..r.u32()? {
                 let name = r.str()?;
                 if let Some(t) = tables.iter_mut().find(|t| t.name == name) {
@@ -630,7 +633,7 @@ impl Catalog {
                 }
             }
         }
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION && !v11 && !v10, changes, sequences })
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences })
     }
 }
 

@@ -848,3 +848,31 @@ fn reused_wal_files_recover_at_any_point() {
         assert_eq!(one(&mut db, "SELECT SUM(v) FROM t"), sum, "{stop} で落ちた");
     }
 }
+
+#[test]
+fn opens_v12_files_and_rebuilds_btrees_in_the_new_layout() {
+    // 前の形式（B+木の項目を前から詰めて並べる）のファイルは、開くときにインデックスを今の形で作り直す
+    let f = TempFile::new();
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/v12.hdb");
+    std::fs::copy(&src, &f.0).unwrap();
+    std::fs::copy(format!("{}-seq", src.display()), format!("{}-seq", f.0.display())).unwrap();
+    let check = |db: &mut Database| {
+        assert_eq!(one(db, "SELECT COUNT(*) FROM t"), int(515));
+        assert_eq!(one(db, "SELECT SUM(id) FROM t"), int(154715));
+        assert_eq!(one(db, "SELECT COUNT(*) FROM t WHERE cat = 110"), int(2));
+        assert_eq!(one(db, "SELECT COUNT(*) FROM t WHERE MATCH(body) AGAINST('さくら')"), int(515));
+        assert_eq!(one(db, "SELECT id FROM t WHERE name = '名前300'"), int(300));
+        // 履歴のインデックスも作り直している
+        assert_eq!(one(db, "SELECT COUNT(*) FROM t ALL VERSIONS WHERE id = 10"), int(2));
+    };
+    let mut db = Database::open(&f.0).unwrap();
+    check(&mut db);
+    assert_eq!(one(&mut db, "SELECT NEXTVAL(s)"), int(2));
+    // 一意のインデックスも効いている
+    assert!(db.execute("INSERT INTO t VALUES (9001, '名前300', 1, 'x')").is_err());
+    // 書き足して開き直す
+    db.execute("INSERT INTO t VALUES (9002, '新しい', 1, 'さくら'); DELETE FROM t WHERE id = 9002").unwrap();
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    check(&mut db);
+}

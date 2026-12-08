@@ -4,13 +4,18 @@
 //!   値を並び順が保たれる形にしたもの + 行の場所（ページ 4 バイト + スロット 2 バイト）
 //! なので、同じ値の行が複数あってもキーは重ならない。
 //!
-//! ページの形：
-//!   0     種類（1 = 葉、2 = 枝）
-//!   1..3  キーの数
+//! ページの形（スロット方式）：
+//!   0     種類（3 = 葉、4 = 枝）
+//!   1..3  キーの数 n
 //!   3..7  葉：次の葉 / 枝：いちばん左の子
-//!   7..   葉：[長さ 2][キー] の並び / 枝：[長さ 2][キー][右の子 4] の並び
+//!   7..9  項目の領域の先頭（項目はページの後ろから前へ詰める）
+//!   9..   位置の表：キーの小さい順に、項目の位置 2 バイト × n
+//!   項目  葉：[長さ 2][キー] / 枝：[長さ 2][キー][右の子 4]
+//! キーを差し込むと、位置の表（2 バイト × 後ろのキーの数）をずらし、項目を領域の先頭に足すだけ
+//! （キーの中身は動かないので、WAL の差分が小さい）。探すのは位置の表の二分探索。
+//! 前の形（種類 1・2：項目を前から詰めて並べる）は読むだけ（作り直すときに捨てる）。
 //!
-//! 削除は葉からキーを外すだけで、ページの統合はしない（空いた葉はそのまま使い回す）。
+//! 削除は位置の表から外すだけで、ページの統合はしない（項目の跡は、入りきらなくなったときに詰め直す）。
 use crate::error::{exec_err, DbError, Result};
 use crate::heap::RowId;
 use crate::pager::{get_u16, get_u32, put_u16, put_u32, PageId, Pager, PAGE_SIZE};
@@ -18,9 +23,11 @@ use crate::value::{DataType, Value};
 
 /// 1 つのキーの最大バイト数
 pub const MAX_KEY: usize = 1000;
-const HDR: usize = 7;
-/// 1 ページのキーの数の上限（キーは少なくとも 値の印 1 + 行の場所 6 バイト、長さ 2 バイト）
-const MAX_ENTRIES: usize = PAGE_SIZE / 9 + 1;
+const HDR: usize = 9;
+/// 前の形のページの頭の大きさ
+const OLD_HDR: usize = 7;
+const LEAF: u8 = 3;
+const BRANCH: u8 = 4;
 
 // ---------- キーの作り方 ----------
 
@@ -137,7 +144,6 @@ pub fn rid_of(key: &[u8]) -> RowId {
         slot: u16::from_be_bytes(key[n - 2..].try_into().unwrap()),
     }
 }
-
 // ---------- ノード ----------
 
 struct Node {
@@ -153,13 +159,73 @@ fn corrupt() -> DbError {
     DbError::Corrupt("インデックスのページを読めません".into())
 }
 
+/// ページのキーの数（形がおかしければエラー）
+fn count(b: &[u8]) -> Result<usize> {
+    if b[0] != LEAF && b[0] != BRANCH {
+        return Err(corrupt());
+    }
+    let n = get_u16(b, 1) as usize;
+    let top = get_u16(b, 7) as usize;
+    if HDR + 2 * n > top || top > PAGE_SIZE {
+        return Err(corrupt());
+    }
+    Ok(n)
+}
+
+/// i 番目（キーの小さい順）の項目の位置
+fn slot(b: &[u8], i: usize) -> usize {
+    get_u16(b, HDR + 2 * i) as usize
+}
+
+/// 項目の位置にあるキー
+fn key_at(b: &[u8], off: usize) -> &[u8] {
+    let len = get_u16(b, off) as usize;
+    &b[off + 2..(off + 2 + len).min(PAGE_SIZE)]
+}
+
+/// 枝の項目の右の子
+fn child_at(b: &[u8], off: usize) -> PageId {
+    get_u32(b, off + 2 + get_u16(b, off) as usize)
+}
+
+/// 項目 1 つが使うバイト数（位置の表の 2 バイトも含む）
+fn entry_size(leaf: bool, key: &[u8]) -> usize {
+    2 + 2 + key.len() + if leaf { 0 } else { 4 }
+}
+
 fn read(pager: &mut Pager, pid: PageId) -> Result<Node> {
     let b = pager.page(pid)?;
-    let leaf = match b[0] {
-        1 => true,
-        2 => false,
-        _ => return Err(corrupt()),
-    };
+    if b[0] == 1 || b[0] == 2 {
+        return read_old(b);
+    }
+    let n = count(b)?;
+    let leaf = b[0] == LEAF;
+    let link = get_u32(b, 3);
+    let mut keys = Vec::with_capacity(n);
+    let mut children = Vec::new();
+    if !leaf {
+        children.push(link);
+    }
+    for i in 0..n {
+        let off = slot(b, i);
+        if off + 2 > PAGE_SIZE {
+            return Err(corrupt());
+        }
+        let len = get_u16(b, off) as usize;
+        if off + 2 + len + if leaf { 0 } else { 4 } > PAGE_SIZE {
+            return Err(corrupt());
+        }
+        keys.push(b[off + 2..off + 2 + len].to_vec());
+        if !leaf {
+            children.push(child_at(b, off));
+        }
+    }
+    Ok(Node { leaf, keys, children, next: if leaf { link } else { 0 } })
+}
+
+/// 前の形（項目を前から詰めて並べる）のページを読む
+fn read_old(b: &[u8]) -> Result<Node> {
+    let leaf = b[0] == 1;
     let n = get_u16(b, 1) as usize;
     let link = get_u32(b, 3);
     let mut keys = Vec::with_capacity(n);
@@ -167,15 +233,14 @@ fn read(pager: &mut Pager, pid: PageId) -> Result<Node> {
     if !leaf {
         children.push(link);
     }
-    let mut p = HDR;
+    let mut p = OLD_HDR;
     for _ in 0..n {
         if p + 2 > PAGE_SIZE {
             return Err(corrupt());
         }
         let len = get_u16(b, p) as usize;
         p += 2;
-        let end = p + len + if leaf { 0 } else { 4 };
-        if end > PAGE_SIZE {
+        if p + len + if leaf { 0 } else { 4 } > PAGE_SIZE {
             return Err(corrupt());
         }
         keys.push(b[p..p + len].to_vec());
@@ -185,39 +250,32 @@ fn read(pager: &mut Pager, pid: PageId) -> Result<Node> {
             p += 4;
         }
     }
-    Ok(Node {
-        leaf,
-        keys,
-        children,
-        next: if leaf { link } else { 0 },
-    })
+    Ok(Node { leaf, keys, children, next: if leaf { link } else { 0 } })
 }
 
 fn size(n: &Node) -> usize {
-    HDR + n
-        .keys
-        .iter()
-        .map(|k| 2 + k.len() + if n.leaf { 0 } else { 4 })
-        .sum::<usize>()
+    HDR + n.keys.iter().map(|k| entry_size(n.leaf, k)).sum::<usize>()
 }
 
+/// ノードをページに書く（項目は後ろから詰める。跡も消える）
 fn write(pager: &mut Pager, pid: PageId, n: &Node) -> Result<()> {
     let b = pager.page_mut(pid)?;
     b.fill(0);
-    b[0] = if n.leaf { 1 } else { 2 };
+    b[0] = if n.leaf { LEAF } else { BRANCH };
     put_u16(b, 1, n.keys.len() as u16);
     put_u32(b, 3, if n.leaf { n.next } else { n.children[0] });
-    let mut p = HDR;
+    let mut top = PAGE_SIZE;
     for (i, k) in n.keys.iter().enumerate() {
-        put_u16(b, p, k.len() as u16);
-        p += 2;
-        b[p..p + k.len()].copy_from_slice(k);
-        p += k.len();
+        let len = 2 + k.len() + if n.leaf { 0 } else { 4 };
+        top -= len;
+        put_u16(b, top, k.len() as u16);
+        b[top + 2..top + 2 + k.len()].copy_from_slice(k);
         if !n.leaf {
-            put_u32(b, p, n.children[i + 1]);
-            p += 4;
+            put_u32(b, top + 2 + k.len(), n.children[i + 1]);
         }
+        put_u16(b, HDR + 2 * i, top as u16);
     }
+    put_u16(b, 7, top as u16);
     Ok(())
 }
 
@@ -228,71 +286,51 @@ fn child_pos(n: &Node, key: &[u8]) -> usize {
 
 // ---------- ページの上で直接（キーを写さずに）----------
 
-/// ページの中のキーの位置（長さの 2 バイトの位置）を並べる。終わりの位置を返す
-fn entry_offsets(b: &[u8], leaf: bool, offs: &mut [u16; MAX_ENTRIES]) -> Result<(usize, usize)> {
-    let n = get_u16(b, 1) as usize;
-    if n > offs.len() {
-        return Err(corrupt());
-    }
-    let extra = if leaf { 0 } else { 4 };
-    let mut p = HDR;
-    for o in offs.iter_mut().take(n) {
-        if p + 2 > PAGE_SIZE {
-            return Err(corrupt());
-        }
-        *o = p as u16;
-        let len = get_u16(b, p) as usize;
-        p += 2 + len + extra;
-        if p > PAGE_SIZE {
-            return Err(corrupt());
-        }
-    }
-    Ok((n, p))
-}
-
-fn key_at(b: &[u8], off: u16) -> &[u8] {
-    let p = off as usize;
-    &b[p + 2..p + 2 + get_u16(b, p) as usize]
-}
-
 /// 枝のページで、key を探すときに降りる子（key 以下の最後のキーの右の子。無ければいちばん左の子）
 fn branch_child(b: &[u8], key: &[u8]) -> Result<PageId> {
-    let mut offs = [0u16; MAX_ENTRIES];
-    let (n, _) = entry_offsets(b, false, &mut offs)?;
-    // key 以下のキーの数（二分探索）
-    let k = offs[..n].partition_point(|&o| key_at(b, o) <= key);
-    if k == 0 {
-        return Ok(get_u32(b, 3));
+    if b[0] == 2 {
+        let node = read_old(b)?;
+        return Ok(node.children[child_pos(&node, key)]);
     }
-    let o = offs[k - 1] as usize;
-    let len = get_u16(b, o) as usize;
-    Ok(get_u32(b, o + 2 + len))
+    let n = count(b)?;
+    // key 以下のキーの数（二分探索）
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if key_at(b, slot(b, mid)) <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(if lo == 0 { get_u32(b, 3) } else { child_at(b, slot(b, lo - 1)) })
 }
 
-/// key が入る（入っている）葉
 fn find_leaf(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<PageId> {
     let mut pid = root;
     loop {
         let b = pager.page(pid)?;
         match b[0] {
-            1 => return Ok(pid),
-            2 => pid = branch_child(b, key)?,
+            LEAF | 1 => return Ok(pid),
+            BRANCH | 2 => pid = branch_child(b, key)?,
             _ => return Err(corrupt()),
         }
     }
 }
 
-/// 葉で、key 以上の最初のキーのバイト位置・それが key と同じか・使っているバイトの終わり
-fn leaf_seek(b: &[u8], key: &[u8]) -> Result<(usize, bool, usize)> {
-    let mut offs = [0u16; MAX_ENTRIES];
-    let (n, end) = entry_offsets(b, true, &mut offs)?;
-    // key 以上の最初のキー（二分探索）
-    let k = offs[..n].partition_point(|&o| key_at(b, o) < key);
-    if k == n {
-        return Ok((end, false, end));
+/// 葉のページで、key 以上の最初のキーの順番と、それが key と同じか（二分探索）
+fn leaf_seek(b: &[u8], key: &[u8]) -> Result<(usize, bool)> {
+    let n = count(b)?;
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if key_at(b, slot(b, mid)) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    let o = offs[k];
-    Ok((o as usize, key_at(b, o) == key, end))
+    Ok((lo, lo < n && key_at(b, slot(b, lo)) == key))
 }
 
 // ---------- 操作 ----------
@@ -300,16 +338,7 @@ fn leaf_seek(b: &[u8], key: &[u8]) -> Result<(usize, bool, usize)> {
 /// 空の木を作り、根のページを返す
 pub fn create(pager: &mut Pager) -> Result<PageId> {
     let pid = pager.allocate()?;
-    write(
-        pager,
-        pid,
-        &Node {
-            leaf: true,
-            keys: vec![],
-            children: vec![],
-            next: 0,
-        },
-    )?;
+    write(pager, pid, &Node { leaf: true, keys: vec![], children: vec![], next: 0 })?;
     Ok(pid)
 }
 
@@ -331,6 +360,7 @@ fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Ve
         }
     }
     if size(&node) <= PAGE_SIZE {
+        // 入る（跡を詰め直して書く）
         write(pager, pid, &node)?;
         return Ok(None);
     }
@@ -340,7 +370,7 @@ fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Ve
     let mut acc = 0;
     let mut mid = 0;
     for (i, k) in node.keys.iter().enumerate() {
-        acc += 2 + k.len() + if node.leaf { 0 } else { 4 };
+        acc += entry_size(node.leaf, k);
         if acc >= total / 2 {
             mid = i;
             break;
@@ -351,24 +381,14 @@ fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Ve
     let (left, right, sep) = if node.leaf {
         let right_keys = node.keys.split_off(mid);
         let sep = right_keys[0].clone();
-        let right = Node {
-            leaf: true,
-            keys: right_keys,
-            children: vec![],
-            next: node.next,
-        };
+        let right = Node { leaf: true, keys: right_keys, children: vec![], next: node.next };
         node.next = right_pid;
         (node, right, sep)
     } else {
         let mut right_keys = node.keys.split_off(mid);
         let sep = right_keys.remove(0);
         let right_children = node.children.split_off(mid + 1);
-        let right = Node {
-            leaf: false,
-            keys: right_keys,
-            children: right_children,
-            next: 0,
-        };
+        let right = Node { leaf: false, keys: right_keys, children: right_children, next: 0 };
         (node, right, sep)
     };
     write(pager, pid, &left)?;
@@ -379,41 +399,35 @@ fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Ve
 /// キーを入れる。根が分かれたら root が新しいページに変わる。
 pub fn insert(pager: &mut Pager, root: &mut PageId, key: Vec<u8>) -> Result<()> {
     if key.len() > MAX_KEY {
-        return exec_err(format!(
-            "インデックスに入れる値が長すぎます（{} バイト。{} バイトまで）",
-            key.len(),
-            MAX_KEY
-        ));
+        return exec_err(format!("インデックスに入れる値が長すぎます（{} バイト。{} バイトまで）", key.len(), MAX_KEY));
     }
-    // よくある場合：葉に空きがあれば、その場に差し込む
+    // よくある場合：葉に空きがあれば、その場に差し込む（項目を足し、位置の表をずらす）
     let leaf = find_leaf(pager, *root, &key)?;
-    let (off, found, end) = leaf_seek(pager.page(leaf)?, &key)?;
-    if found {
-        return Ok(());
+    let b = pager.page(leaf)?;
+    if b[0] == LEAF {
+        let (k, found) = leaf_seek(b, &key)?;
+        if found {
+            return Ok(());
+        }
+        let n = get_u16(b, 1) as usize;
+        let top = get_u16(b, 7) as usize;
+        let item = 2 + key.len();
+        if HDR + 2 * (n + 1) + item <= top {
+            let b = pager.page_mut(leaf)?;
+            let at = top - item;
+            put_u16(b, at, key.len() as u16);
+            b[at + 2..top].copy_from_slice(&key);
+            b.copy_within(HDR + 2 * k..HDR + 2 * n, HDR + 2 * (k + 1));
+            put_u16(b, HDR + 2 * k, at as u16);
+            put_u16(b, 1, (n + 1) as u16);
+            put_u16(b, 7, at as u16);
+            return Ok(());
+        }
     }
-    let need = 2 + key.len();
-    if end + need <= PAGE_SIZE {
-        let b = pager.page_mut(leaf)?;
-        b.copy_within(off..end, off + need);
-        put_u16(b, off, key.len() as u16);
-        b[off + 2..off + need].copy_from_slice(&key);
-        let n = get_u16(b, 1);
-        put_u16(b, 1, n + 1);
-        return Ok(());
-    }
-    // 入りきらない：分ける（上から順に）
+    // 入りきらない（跡を詰め直せば入るなら詰め直す。それでもだめなら分ける。上から順に）
     if let Some((sep, right)) = insert_rec(pager, *root, key)? {
         let new_root = pager.allocate()?;
-        write(
-            pager,
-            new_root,
-            &Node {
-                leaf: false,
-                keys: vec![sep],
-                children: vec![*root, right],
-                next: 0,
-            },
-        )?;
+        write(pager, new_root, &Node { leaf: false, keys: vec![sep], children: vec![*root, right], next: 0 })?;
         *root = new_root;
     }
     Ok(())
@@ -422,47 +436,64 @@ pub fn insert(pager: &mut Pager, root: &mut PageId, key: Vec<u8>) -> Result<()> 
 /// キーを外す。あったら true。
 pub fn remove(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<bool> {
     let leaf = find_leaf(pager, root, key)?;
-    let (off, found, end) = leaf_seek(pager.page(leaf)?, key)?;
+    let b = pager.page(leaf)?;
+    if b[0] != LEAF {
+        // 前の形のページ：組み立て直して書く
+        let mut node = read(pager, leaf)?;
+        let Ok(i) = node.keys.binary_search_by(|k| k.as_slice().cmp(key)) else { return Ok(false) };
+        node.keys.remove(i);
+        write(pager, leaf, &node)?;
+        return Ok(true);
+    }
+    let (k, found) = leaf_seek(b, key)?;
     if !found {
         return Ok(false);
     }
+    let n = get_u16(b, 1) as usize;
+    let top = get_u16(b, 7) as usize;
+    let off = slot(b, k);
     let b = pager.page_mut(leaf)?;
-    let len = 2 + key.len();
-    b.copy_within(off + len..end, off);
-    b[end - len..end].fill(0);
-    let n = get_u16(b, 1);
-    put_u16(b, 1, n - 1);
+    b.copy_within(HDR + 2 * (k + 1)..HDR + 2 * n, HDR + 2 * k);
+    put_u16(b, HDR + 2 * (n - 1), 0);
+    put_u16(b, 1, (n - 1) as u16);
+    // 領域の先頭の項目なら、その分を空きに戻す（ほかは跡として残し、入りきらないときに詰め直す）
+    if off == top {
+        put_u16(b, 7, (top + 2 + key.len()) as u16);
+    }
     Ok(true)
 }
 
 /// start 以上のキーを小さい順に f に渡す。f が false を返したら止める。
-pub fn scan_from(
-    pager: &mut Pager,
-    root: PageId,
-    start: &[u8],
-    mut f: impl FnMut(&[u8]) -> bool,
-) -> Result<()> {
+pub fn scan_from(pager: &mut Pager, root: PageId, start: &[u8], mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
     let mut pid = find_leaf(pager, root, start)?;
     let mut first = true;
     loop {
         let b = pager.page(pid)?;
-        if b[0] != 1 {
-            return Err(corrupt());
-        }
-        let n = get_u16(b, 1) as usize;
-        let mut p = HDR;
-        for _ in 0..n {
-            let len = get_u16(b, p) as usize;
-            if p + 2 + len > PAGE_SIZE {
+        if b[0] == 1 {
+            // 前の形の葉
+            let node = read_old(b)?;
+            for k in &node.keys {
+                if first && k.as_slice() < start {
+                    continue;
+                }
+                if !f(k) {
+                    return Ok(());
+                }
+            }
+        } else {
+            if b[0] != LEAF {
                 return Err(corrupt());
             }
-            let k = &b[p + 2..p + 2 + len];
-            p += 2 + len;
-            if first && k < start {
-                continue;
-            }
-            if !f(k) {
-                return Ok(());
+            let n = count(b)?;
+            let from = if first { leaf_seek(b, start)?.0 } else { 0 };
+            for i in from..n {
+                let off = slot(b, i);
+                if off + 2 > PAGE_SIZE || off + 2 + get_u16(b, off) as usize > PAGE_SIZE {
+                    return Err(corrupt());
+                }
+                if !f(key_at(b, off)) {
+                    return Ok(());
+                }
             }
         }
         first = false;
@@ -494,7 +525,7 @@ pub fn contains_prefix(pager: &mut Pager, root: PageId, prefix: &[u8]) -> Result
     Ok(found)
 }
 
-/// 木のページをすべて空きに戻す
+/// 木のページをすべて空きに戻す（前の形の木も）
 pub fn free_all(pager: &mut Pager, root: PageId) -> Result<()> {
     let node = read(pager, root)?;
     for &c in &node.children {
@@ -514,4 +545,57 @@ pub fn page_count(pager: &mut Pager, root: PageId) -> Result<i64> {
         n += page_count(pager, c)?;
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rnd(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// 足す・外すを繰り返しても、集合と同じ中身・順番になる（分かれる・詰め直すも含む）
+    #[test]
+    fn random_insert_remove_matches_a_set() {
+        let dir = std::env::temp_dir().join(format!("hakodb-btree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pager = Pager::open(dir.join("b.hdb")).unwrap();
+        let mut root = create(&mut pager).unwrap();
+        let mut set = std::collections::BTreeSet::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for step in 0..30_000 {
+            let len = 4 + (rnd(&mut seed) % 40) as usize;
+            let k: Vec<u8> = (0..len).map(|_| (rnd(&mut seed) % 8) as u8).collect();
+            if rnd(&mut seed).is_multiple_of(3) {
+                assert_eq!(remove(&mut pager, root, &k).unwrap(), set.remove(&k), "{step}");
+            } else {
+                insert(&mut pager, &mut root, k.clone()).unwrap();
+                set.insert(k);
+            }
+            if step % 5000 == 4999 {
+                let mut got = Vec::new();
+                scan_from(&mut pager, root, &[], |k| {
+                    got.push(k.to_vec());
+                    true
+                })
+                .unwrap();
+                assert_eq!(got, set.iter().cloned().collect::<Vec<_>>(), "{step}");
+                // 途中から
+                let start = vec![3u8, 3];
+                let mut got = Vec::new();
+                scan_from(&mut pager, root, &start, |k| {
+                    got.push(k.to_vec());
+                    true
+                })
+                .unwrap();
+                assert_eq!(got, set.range(start.clone()..).cloned().collect::<Vec<_>>());
+            }
+        }
+        drop(pager);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

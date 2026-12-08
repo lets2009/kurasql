@@ -602,7 +602,7 @@ impl Database {
             tm.hist_root = 0;
             self.fill_new_indexes(ti).map_err(|e| {
                 DbError::Exec(format!(
-                    "表 {} のインデックスを作り直せません（ひらがな・カタカナを区別しなくなったため）：{e}",
+                    "表 {} のインデックスを作り直せません（前の形式のファイルを今の形に直すため）：{e}",
                     t.name
                 ))
             })?;

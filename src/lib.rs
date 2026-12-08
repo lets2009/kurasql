@@ -233,14 +233,15 @@ impl Database {
             session: Session::default(),
             seqs,
         };
+        // 前の形式のファイルなら、インデックスを今の形（キーの作り方・ページの形）で作り直す。
+        // 落ちた後の掃除がインデックスを触るので、その前に作り直す
+        if db.catalog.needs_reindex {
+            db.reindex_all()?;
+        }
         // 前回、確定していないトランザクションの版が残っていたら掃除する
         db.recover_pending()?;
         // 残っている変更の通知を読み戻す
         db.load_changes()?;
-        // 前の形式のファイルなら、インデックスを今のキーの作り方で作り直す
-        if db.catalog.needs_reindex && !db.catalog.tables.is_empty() {
-            db.reindex_all()?;
-        }
         Ok(db)
     }
 
