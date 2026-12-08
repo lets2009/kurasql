@@ -418,6 +418,8 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
                 (3819, "HY000")
             } else if has("0 で割る") {
                 (1365, "22012")
+            } else if has("Data truncated") {
+                (1265, "01000")
             } else if has("文字まで") || has("バイトまで") {
                 (1406, "22001")
             } else if has("範囲") {

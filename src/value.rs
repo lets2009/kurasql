@@ -179,6 +179,23 @@ impl TypeInfo {
         Ok((ty, info))
     }
 
+    /// TINYBLOB・BLOB・MEDIUMBLOB（TEXT も）のバイト数の上限（型名から決める）
+    pub fn byte_limit(&self) -> Option<usize> {
+        let d = self.display.to_ascii_uppercase();
+        let name = d.split(['(', ' ']).next().unwrap_or("");
+        match name {
+            "TINYBLOB" | "TINYTEXT" => Some(255),
+            "BLOB" | "TEXT" => Some(65_535),
+            "MEDIUMBLOB" | "MEDIUMTEXT" => Some(16_777_215),
+            _ => None,
+        }
+    }
+
+    /// BINARY(n)：短い値は 0x00 で埋める
+    pub fn fixed_binary(&self) -> bool {
+        self.display.get(..7).is_some_and(|d| d.eq_ignore_ascii_case("BINARY("))
+    }
+
     /// 型名だけの基本の型
     pub fn plain(ty: DataType) -> TypeInfo {
         TypeInfo {
@@ -190,7 +207,7 @@ impl TypeInfo {
         }
     }
 
-    fn int_range(&self) -> (i128, i128) {
+    pub(crate) fn int_range(&self) -> (i128, i128) {
         let b = self.int_bits.clamp(8, 64) as u32;
         if self.unsigned {
             (0, (1i128 << b) - 1)
@@ -618,18 +635,47 @@ impl Value {
                         None => return Err(format!("{} の選択肢にありません（{shown}）", info.display)),
                     }
                 }
+                let mut t = t;
                 if let Some(n) = info.len
                     && t.chars().count() > n as usize
                 {
-                    return Err(format!("{} 文字までです（{} 文字）", n, t.chars().count()));
+                    if strict_mode() {
+                        return Err(format!("{} 文字までです（{} 文字）", n, t.chars().count()));
+                    }
+                    t = t.chars().take(n as usize).collect();
+                    truncated(&info.display);
+                }
+                if let Some(n) = info.byte_limit()
+                    && t.len() > n
+                {
+                    if strict_mode() {
+                        return Err(format!("{} は {} バイトまでです（{} バイト）", info.display, n, t.len()));
+                    }
+                    let mut cut = n;
+                    while !t.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    t.truncate(cut);
+                    truncated(&info.display);
                 }
                 Value::Text(t)
             }
-            Value::Blob(b) => {
-                if let Some(n) = info.len
-                    && b.len() > n as usize
+            Value::Blob(mut b) => {
+                if let Some(n) = info.len.map(|n| n as usize).or(info.byte_limit())
+                    && b.len() > n
                 {
-                    return Err(format!("{} バイトまでです（{} バイト）", n, b.len()));
+                    if strict_mode() {
+                        return Err(format!("{} は {} バイトまでです（{} バイト）", info.display, n, b.len()));
+                    }
+                    b.truncate(n);
+                    truncated(&info.display);
+                }
+                // BINARY(n) は 0x00 で埋める（MySQL と同じ）
+                if info.fixed_binary()
+                    && let Some(n) = info.len
+                    && b.len() < n as usize
+                {
+                    b.resize(n as usize, 0);
                 }
                 Value::Blob(b)
             }
@@ -642,6 +688,16 @@ impl Value {
             v => v,
         })
     }
+}
+
+/// sql_mode に STRICT_TRANS_TABLES か STRICT_ALL_TABLES があるか（既定はある）
+fn strict_mode() -> bool {
+    crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_ascii_uppercase().contains("STRICT_"))
+}
+
+/// 厳密でないときに長すぎる値を切り詰めた：警告を残す（MySQL の 1265）
+fn truncated(ty: &str) {
+    crate::eval::WARNINGS.with(|w| w.borrow_mut().push(format!("Data truncated（{ty} に入るように切り詰めました）")));
 }
 
 fn fmt_real(r: f64) -> String {

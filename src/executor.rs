@@ -1581,15 +1581,32 @@ impl Database {
             }
         }
         if let Some(ai) = self.catalog.tables[ti].auto_col() {
+            // sql_mode の NO_AUTO_VALUE_ON_ZERO（mysqldump が使う）なら、0 は番号を振らずに 0 のまま入れる
+            let zero_is_value = crate::infoschema::sys_var("sql_mode").is_some_and(|v| v.to_string().to_ascii_uppercase().contains("NO_AUTO_VALUE_ON_ZERO"));
             let given = match out[ai].clone().coerce(DataType::Int) {
-                Some(Value::Int(n)) if n != 0 => Some(n),
+                Some(Value::Int(n)) if n != 0 || zero_is_value => Some(n),
                 _ if out[ai].is_null() || matches!(out[ai].clone().coerce(DataType::Int), Some(Value::Int(0))) => None,
                 _ => Some(0),
             };
+            let sysint = |k: &str| crate::infoschema::sys_var(k).and_then(|v| v.coerce(DataType::Int)).and_then(|v| if let Value::Int(i) = v { Some(i) } else { None });
+            let inc = sysint("auto_increment_increment").unwrap_or(1).clamp(1, 65_535);
+            let off = sysint("auto_increment_offset").unwrap_or(1).clamp(1, 65_535);
+            let off = if off > inc { 1 } else { off };
             let t = &mut self.catalog.tables[ti];
+            let (_, max) = t.columns[ai].info.int_range();
+            let max = max.min(i64::MAX as i128) as i64;
             match given {
                 None => {
-                    let next = t.auto_inc.checked_add(1).ok_or_else(|| DbError::Exec("AUTO_INCREMENT の値が上限です".into()))?;
+                    // 今の値より大きく、offset + inc × k の形の一番小さい値（MySQL と同じ）
+                    let cur = t.auto_inc;
+                    let next = if inc == 1 {
+                        cur.checked_add(1)
+                    } else {
+                        let k = if cur < off { 0 } else { (cur - off) / inc + 1 };
+                        k.checked_mul(inc).and_then(|x| x.checked_add(off))
+                    };
+                    // 型の上限を超えたら上限の値を使う（あれば重複のエラーになる。MySQL と同じ）
+                    let next = next.map(|n| n.min(max)).unwrap_or(max);
                     t.auto_inc = next;
                     out[ai] = Value::Int(next);
                     first_id.get_or_insert(next);

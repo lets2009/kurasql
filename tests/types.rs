@@ -419,3 +419,72 @@ fn exact_compare_setting() {
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE q.name == p.name) ORDER BY id"), ["2", "5"]);
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'リンゴ' ORDER BY id"), ["1", "2"]);
 }
+
+#[test]
+fn blob_text_limits_and_binary_padding() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE c (id INT AUTO_INCREMENT PRIMARY KEY, t TINYBLOB, b BLOB, m MEDIUMBLOB, tt TINYTEXT, tx TEXT, bn BINARY(3), vb VARBINARY(3))").unwrap();
+    let ok = |db: &mut Database, sql: &str| db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let too_long = |db: &mut Database, sql: &str| {
+        let e = db.execute(sql).unwrap_err().to_string();
+        assert!(e.contains("バイトまで") || e.contains("文字まで"), "{sql}: {e}");
+    };
+    ok(&mut db, "INSERT INTO c (t) VALUES (REPEAT('x', 255))");
+    too_long(&mut db, "INSERT INTO c (t) VALUES (REPEAT('x', 256))");
+    ok(&mut db, "INSERT INTO c (b) VALUES (REPEAT('x', 65535))");
+    too_long(&mut db, "INSERT INTO c (b) VALUES (REPEAT('x', 65536))");
+    ok(&mut db, "INSERT INTO c (m) VALUES (REPEAT('x', 70000))");
+    // TEXT もバイト数で数える（あ は 3 バイト）
+    ok(&mut db, "INSERT INTO c (tt) VALUES (REPEAT('あ', 85))");
+    too_long(&mut db, "INSERT INTO c (tt) VALUES (REPEAT('あ', 86))");
+    too_long(&mut db, "INSERT INTO c (tx) VALUES (REPEAT('x', 65536))");
+    too_long(&mut db, "UPDATE c SET t = REPEAT('y', 300) WHERE id = 1");
+    // BINARY(n) は 0x00 で埋める
+    ok(&mut db, "INSERT INTO c (bn, vb) VALUES ('a', 'a')");
+    let r = match db.execute("SELECT HEX(bn), LENGTH(bn), bn = 'a', bn = 'a\\0\\0', HEX(vb) FROM c WHERE bn IS NOT NULL").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows[0].iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(r, ["610000", "3", "FALSE", "TRUE", "61"]);
+    // 厳密でないとき（sql_mode に STRICT が無い）は切り詰めて警告
+    ok(&mut db, "SET SESSION sql_mode = ''");
+    ok(&mut db, "INSERT INTO c (t, bn, tt) VALUES (REPEAT('z', 300), 'abcdef', REPEAT('あ', 100))");
+    match db.execute("SHOW WARNINGS").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert!(rows.iter().all(|r| r[1] == Value::Int(1265)) && rows.len() == 3, "{rows:?}"),
+        o => panic!("{o:?}"),
+    }
+    let r = match db.execute("SELECT LENGTH(t), HEX(bn), OCTET_LENGTH(tt) FROM c WHERE t LIKE 'z%'").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows[0].iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(r, ["255", "616263", "255"]);
+}
+
+#[test]
+fn auto_increment_like_mysql() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    let ids = |db: &mut Database, sql: &str| -> Vec<String> {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            Output::Rows { rows, .. } => rows.iter().map(|r| r[0].to_string()).collect(),
+            o => panic!("{o:?}"),
+        }
+    };
+    db.execute("CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT)").unwrap();
+    // increment・offset
+    db.execute("INSERT INTO a (v) VALUES (1); SET @@auto_increment_increment = 10; SET @@auto_increment_offset = 3").unwrap();
+    db.execute("INSERT INTO a (v) VALUES (2), (3)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM a ORDER BY id"), ["1", "3", "13"]);
+    assert_eq!(ids(&mut db, "SELECT LAST_INSERT_ID()"), ["3"]);
+    db.execute("SET @@auto_increment_increment = 1; SET @@auto_increment_offset = 1").unwrap();
+    // NO_AUTO_VALUE_ON_ZERO（mysqldump の出力を戻すとき）
+    db.execute("SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'; INSERT INTO a VALUES (0, 0); SET sql_mode = DEFAULT; INSERT INTO a VALUES (0, 9)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM a ORDER BY id"), ["0", "1", "3", "13", "14"]);
+    // 型の上限に達したら、上限の値をもう一度使う（重複のエラー）
+    db.execute("CREATE TABLE s (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 126").unwrap();
+    db.execute("INSERT INTO s (v) VALUES (1); INSERT INTO s (v) VALUES (2)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM s ORDER BY id"), ["126", "127"]);
+    let e = db.execute("INSERT INTO s (v) VALUES (3)").unwrap_err().to_string();
+    assert!(e.contains("127") && e.contains("既に"), "{e}");
+}
