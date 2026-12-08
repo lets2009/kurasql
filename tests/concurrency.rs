@@ -17,6 +17,7 @@ impl TempFile {
     fn clean(&self) {
         let _ = std::fs::remove_file(&self.0);
         let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-wal2", self.0.display()));
     }
 }
 impl Drop for TempFile {

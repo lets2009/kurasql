@@ -17,6 +17,8 @@ const HELP: &str = "使い方:
     --no-tls           暗号化を使わない
     --require-tls      暗号化していない接続を断る
     --quiet            接続・切断を表示しない
+    --flush-log-at-trx-commit 0|1|2
+                       確定の同期（既定 1 = 毎回。2 = 1 秒ごとにまとめる。MySQL と同じ）
     --slow-log ファイル  遅い問い合わせを書き出す（MySQL の slow query log と同じ形）
     --long-query-time 秒 遅いとみなす時間（既定 10。0 なら全部）
   データファイルを省略すると hakodb.hdb（無ければ作ります）";
@@ -35,6 +37,7 @@ fn serve(args: Vec<String>) {
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut no_tls = false;
+    let mut flush_mode = 1u8;
     let mut it = args.into_iter();
     let need = |v: Option<String>, opt: &str| -> String {
         v.unwrap_or_else(|| {
@@ -67,6 +70,17 @@ fn serve(args: Vec<String>) {
                 http_port = Some(p);
             }
             "--http-bind" => http_bind = need(it.next(), "--http-bind"),
+            "--flush-log-at-trx-commit" => {
+                flush_mode = match need(it.next(), "--flush-log-at-trx-commit").as_str() {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    _ => {
+                        eprintln!("--flush-log-at-trx-commit は 0・1・2 で書いてください");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--slow-log" => cfg.slow_log = Some(need(it.next(), "--slow-log").into()),
             "--long-query-time" => {
                 let s: f64 = need(it.next(), "--long-query-time").parse().unwrap_or(-1.0);
@@ -88,6 +102,10 @@ fn serve(args: Vec<String>) {
     };
     if let Some(n) = db_name {
         db.set_database_name(&n);
+    }
+    if let Err(e) = db.set_flush_log_at_trx_commit(flush_mode) {
+        eprintln!("{e}");
+        std::process::exit(2);
     }
     if no_tls && cfg.require_tls {
         eprintln!("--no-tls と --require-tls は同時に使えません");

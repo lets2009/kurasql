@@ -9,12 +9,22 @@
 //!   28..32 確定していないトランザクションの版が残っているかもしれない（1 = 開くときに掃除する）
 //!
 //! 確定（commit）の流れ：
-//!   1. 変更したページの全体を WAL ファイル（<データファイル>-wal）に書き、ディスクまで届ける
-//!   2. 本体のファイルに書き、ディスクまで届ける
-//!   3. WAL を空にする
+//!   1. 変更したページの全体を、WAL ファイル（<データファイル>-wal）の終わりに足し、ディスクまで届ける
+//!   2. 本体のファイルに書く（ディスクまで届くのは待たない。OS の中にあるので、ほかの読み手には見える）
 //!
-//! 1 と 2 の間で落ちても、次に開いたとき WAL から 2 をやり直す。
-//! 1 の途中で落ちた WAL はチェックサムが合わないので捨てる（確定前の状態に戻る）。
+//! WAL は 2 つ（<データファイル>-wal と -wal2）を交互に使う。チェックポイント：
+//!   使っている WAL が CHECKPOINT_BYTES を超えたら、新しい確定はもう片方に書くことにして、
+//!   裏のスレッドで本体をディスクまで届けてから古い WAL を空にする（確定は待たされない）。
+//!   閉じるときは、その場で本体を届けて両方を空にする。
+//!
+//! 落ちたら、次に開いたとき両方の WAL の記録を通し番号の順にやり直す（本体に届いていなかった書き込みも戻る）。
+//! 足している途中で落ちた記録はチェックサムが合わないので、そこから先を捨てる（その確定の前の状態に戻る）。
+//! 確定 1 回で待つ同期は WAL の 1 回だけ（前は本体と合わせて 2 回）。
+//!
+//! 同期の仕方（MySQL の innodb_flush_log_at_trx_commit と同じ）：
+//!   1（既定）… 確定のたびに WAL を同期する
+//!   0・2 … WAL には書くが、同期は 1 秒に 1 回まとめる（プログラムが落ちても失われない。
+//!          OS ごと・電源ごと落ちたときは、最後の約 1 秒の確定が失われることがある）
 use crate::error::{DbError, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -29,7 +39,13 @@ pub type PageId = u32;
 pub type PageBuf = [u8; PAGE_SIZE];
 
 const MAGIC: &[u8; 8] = b"HAKODB\x00\x02";
+/// 前の形の WAL（1 つの記録だけ。開くときに読めるように残す）
 const WAL_MAGIC: &[u8; 8] = b"HAKOWAL1";
+/// 今の形の WAL の記録：目印 8 + 通し番号 8 + ページ数 4 +（ページ番号 4 + ページ）× ページ数 + WAL_END 8 + チェックサム 8
+const WAL2_MAGIC: &[u8; 8] = b"HAKOWAL2";
+const WAL2_HEAD: usize = 8 + 8 + 4;
+/// WAL がこれを超えたらチェックポイント
+const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
 /// これを超えたら、変更していないページをメモリから捨てる（32MB）
 const CACHE_MAX: usize = 8192;
@@ -45,6 +61,21 @@ pub fn get_u32(b: &[u8], o: usize) -> u32 {
 }
 pub fn put_u32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// WAL の記録のチェックサム（8 バイトずつ混ぜる。長さは 4 の倍数）
+fn sum64(d: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let (words, rest) = d.as_chunks::<8>();
+    for c in words {
+        h ^= u64::from_le_bytes(*c);
+        h = h.wrapping_mul(0x100000001b3).rotate_left(29);
+    }
+    for &b in rest {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn fnv64(d: &[u8]) -> u64 {
@@ -95,6 +126,35 @@ pub struct Pager {
     undo: Option<Undo>,
     /// 表の形を変えるトランザクションの取り消し用：ひとり占めを始めてから変えたページの元の中身
     capture: Option<Undo>,
+    /// WAL（-wal と -wal2。終わりに足していく）。読み取り専用の窓口では空
+    wal: Vec<Arc<File>>,
+    /// 今足している WAL（0 か 1）
+    wal_active: usize,
+    /// 今足している WAL のバイト数
+    wal_len: u64,
+    /// 次の記録の通し番号
+    wal_seq: u64,
+    /// これを超えたら WAL を切り替えてチェックポイント
+    ckpt_bytes: u64,
+    /// 裏で動いているチェックポイント
+    ckpt: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    /// 同期の仕方（innodb_flush_log_at_trx_commit：0・1・2）。読み取りの窓口と共有して @@ で見せる
+    sync_mode: Arc<std::sync::atomic::AtomicU8>,
+    /// 同期していない WAL がある（0・2 のとき、1 秒ごとの同期の係が見る）
+    wal_unsynced: Arc<std::sync::atomic::AtomicBool>,
+    /// テスト用：閉じるときのチェックポイントをしない（落ちたことにする）
+    crashed: bool,
+}
+
+impl Drop for Pager {
+    /// 閉じるとき：本体を同期して WAL を空にする
+    fn drop(&mut self) {
+        // 裏のチェックポイントはファイルを握っているので、終わるのを待つ（落ちたことにするときも）
+        let _ = self.join_checkpoint();
+        if !self.readonly && !self.crashed {
+            let _ = self.checkpoint();
+        }
+    }
 }
 
 impl Pager {
@@ -133,8 +193,28 @@ impl Pager {
             header_dirty: false,
             undo: None,
             capture: None,
+            wal: Vec::new(),
+            wal_active: 0,
+            wal_len: 0,
+            wal_seq: 1,
+            ckpt_bytes: CHECKPOINT_BYTES,
+            ckpt: None,
+            sync_mode: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+            wal_unsynced: Default::default(),
+            crashed: false,
         };
         p.recover()?;
+        let mut created = false;
+        for wp in [p.wal_path.clone(), p.wal_path2()] {
+            created |= !wp.exists();
+            p.wal.push(Arc::new(OpenOptions::new().create(true).append(true).open(&wp)?));
+        }
+        if created {
+            // 作った WAL の名前もディスクまで届ける
+            if let Some(dir) = path.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d }) {
+                let _ = File::open(dir).and_then(|d| d.sync_all());
+            }
+        }
         let len = p.file.metadata()?.len();
         if len == 0 {
             p.header_dirty = true;
@@ -152,23 +232,155 @@ impl Pager {
     }
 
     /// 前回、確定の途中で落ちていたら WAL から本体を直す
+    fn wal_path2(&self) -> PathBuf {
+        let mut p = self.wal_path.clone().into_os_string();
+        p.push("2");
+        PathBuf::from(p)
+    }
+
     fn recover(&mut self) -> Result<()> {
-        let data = match std::fs::read(&self.wal_path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        if data.is_empty() {
+        let mut datas = Vec::new();
+        for wp in [self.wal_path.clone(), self.wal_path2()] {
+            match std::fs::read(&wp) {
+                Ok(d) => datas.push(d),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if datas.iter().all(|d| d.is_empty()) {
             return Ok(());
         }
-        if let Some(pages) = parse_wal(&data) {
-            for (id, img) in pages {
-                self.file.write_all_at(img, id as u64 * PAGE_SIZE as u64)?;
+        let mut records: Vec<WalRecord> = Vec::new();
+        for d in &datas {
+            if d.starts_with(WAL_MAGIC) {
+                records.extend(parse_wal(d).map(|r| (0, r)));
+            } else {
+                records.extend(parse_wal2(d));
+            }
+        }
+        records.sort_by_key(|r| r.0);
+        if let Some(last) = records.last() {
+            self.wal_seq = last.0 + 1;
+        }
+        if !records.is_empty() {
+            // 通し番号の順に書く（同じページは後の記録が勝つ）
+            let mut page_count = 0;
+            for (_, pages) in &records {
+                for (id, img) in pages {
+                    if *id == 0 {
+                        page_count = get_u32(img, 8);
+                    }
+                    self.file.write_all_at(img, *id as u64 * PAGE_SIZE as u64)?;
+                }
+            }
+            // 最後の確定よりファイルが長ければ切り詰める（後で詰めて短くなったことがある）
+            let want = page_count as u64 * PAGE_SIZE as u64;
+            if want > 0 && self.file.metadata()?.len() > want {
+                self.file.set_len(want)?;
             }
             self.file.sync_all()?;
         }
-        OpenOptions::new().write(true).open(&self.wal_path)?.set_len(0)?;
+        for wp in [self.wal_path.clone(), self.wal_path2()] {
+            if let Ok(w) = OpenOptions::new().write(true).open(&wp) {
+                w.set_len(0)?;
+                w.sync_all()?;
+            }
+        }
         Ok(())
+    }
+
+    /// 裏のチェックポイントが終わるのを待つ
+    fn join_checkpoint(&mut self) -> Result<()> {
+        if let Some(h) = self.ckpt.take() {
+            h.join().map_err(|_| DbError::Exec("チェックポイントのスレッドが止まりました".into()))??;
+        }
+        Ok(())
+    }
+
+    /// 使っている WAL を切り替え、古い方を裏でチェックポイントする
+    /// （前のチェックポイントがまだ終わっていなければ、今の WAL に足し続ける）
+    fn rotate_wal(&mut self) -> Result<()> {
+        if self.ckpt.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(());
+        }
+        self.join_checkpoint()?;
+        let old = self.wal[self.wal_active].clone();
+        self.wal_active = 1 - self.wal_active;
+        self.wal_len = 0;
+        let data = self.file.clone();
+        self.ckpt = Some(std::thread::spawn(move || {
+            data.sync_all()?;
+            old.set_len(0)?;
+            old.sync_all()
+        }));
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn set_checkpoint_bytes(&mut self, n: u64) {
+        self.ckpt_bytes = n;
+    }
+
+    /// 本体をディスクまで届けてから、WAL を空にする
+    pub fn checkpoint(&mut self) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        self.join_checkpoint()?;
+        if self.wal_len == 0 {
+            return Ok(());
+        }
+        self.file.sync_all()?;
+        for w in &self.wal {
+            w.set_len(0)?;
+            // 空にしたことも届けておく（届かないまま新しい記録を足すと、古い記録が後ろに残ることがある）
+            w.sync_all()?;
+        }
+        self.wal_len = 0;
+        self.wal_unsynced.store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 同期の仕方を変える（innodb_flush_log_at_trx_commit）
+    pub fn set_sync_mode(&mut self, mode: u8) -> Result<()> {
+        if mode > 2 {
+            return Err(DbError::Exec("innodb_flush_log_at_trx_commit には 0・1・2 を指定してください".into()));
+        }
+        let cur = self.sync_mode();
+        if mode != 1 && cur == 1 && !self.readonly {
+            // 1 秒ごとに同期する係（Pager が無くなったら終わる）
+            let ws: Vec<_> = self.wal.iter().map(Arc::downgrade).collect();
+            let flag = self.wal_unsynced.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let fs: Vec<_> = ws.iter().filter_map(|w| w.upgrade()).collect();
+                    if fs.is_empty() {
+                        return;
+                    }
+                    if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        for f in fs {
+                            let _ = f.sync_data();
+                        }
+                    }
+                }
+            });
+        }
+        if mode == 1 && cur != 1 && self.wal_unsynced.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            for w in &self.wal {
+                w.sync_data()?;
+            }
+        }
+        self.sync_mode.store(mode, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn sync_mode(&self) -> u8 {
+        self.sync_mode.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn sync_mode_handle(&self) -> Arc<std::sync::atomic::AtomicU8> {
+        self.sync_mode.clone()
     }
 
     fn read_header(&mut self) -> Result<()> {
@@ -241,7 +453,7 @@ impl Pager {
     }
 
     /// ほかの接続の読み取り用に、同じファイルを読む窓口を作る（確定済みの内容だけが見える）
-    pub fn open_reader(file: Arc<File>) -> Result<Pager> {
+    pub fn open_reader(file: Arc<File>, sync_mode: Arc<std::sync::atomic::AtomicU8>) -> Result<Pager> {
         let mut p = Pager {
             file,
             readonly: true,
@@ -253,6 +465,15 @@ impl Pager {
             header_dirty: false,
             undo: None,
             capture: None,
+            wal: Vec::new(),
+            wal_active: 0,
+            wal_len: 0,
+            wal_seq: 1,
+            ckpt_bytes: CHECKPOINT_BYTES,
+            ckpt: None,
+            sync_mode,
+            wal_unsynced: Default::default(),
+            crashed: false,
         };
         p.read_header()?;
         Ok(p)
@@ -484,28 +705,35 @@ impl Pager {
         let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
         let hdr = self.header_page();
-        let mut w = Vec::with_capacity(8 + (ids.len() + 1) * (4 + PAGE_SIZE) + 16);
-        w.extend_from_slice(WAL_MAGIC);
+        let mut w = Vec::with_capacity(WAL2_HEAD + (ids.len() + 1) * (4 + PAGE_SIZE) + 16);
+        w.extend_from_slice(WAL2_MAGIC);
+        w.extend_from_slice(&self.wal_seq.to_le_bytes());
+        w.extend_from_slice(&(ids.len() as u32 + 1).to_le_bytes());
         w.extend_from_slice(&0u32.to_le_bytes());
         w.extend_from_slice(&hdr[..]);
         for id in &ids {
             w.extend_from_slice(&id.to_le_bytes());
             w.extend_from_slice(&self.cache[id][..]);
         }
-        let sum = fnv64(&w);
+        let sum = sum64(&w);
         w.extend_from_slice(WAL_END);
         w.extend_from_slice(&sum.to_le_bytes());
         (w, ids, hdr)
     }
 
-    fn write_wal(&self, w: &[u8]) -> Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&self.wal_path)?;
-        f.write_all(w)?;
-        f.sync_all()?;
+    /// WAL の終わりに記録を足す（同期の仕方 1 なら、ディスクまで届ける）
+    fn write_wal(&mut self, w: &[u8]) -> Result<()> {
+        let Some(f) = self.wal.get(self.wal_active) else {
+            return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
+        };
+        (&**f).write_all(w)?;
+        if self.sync_mode() == 1 {
+            f.sync_data()?;
+        } else {
+            self.wal_unsynced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.wal_len += w.len() as u64;
+        self.wal_seq += 1;
         Ok(())
     }
 
@@ -533,12 +761,13 @@ impl Pager {
             if self.file.metadata()?.len() > want {
                 self.file.set_len(want)?;
             }
-            self.file.sync_all()?;
         }
-        // 本体に届いたので WAL は要らない（ここで落ちても、やり直しは同じ結果になる）
-        OpenOptions::new().write(true).open(&self.wal_path)?.set_len(0)?;
+        // 本体の同期は待たない（WAL に残っているので、落ちてもやり直せる）
         self.dirty.clear();
         self.header_dirty = false;
+        if self.wal_len >= self.ckpt_bytes {
+            self.rotate_wal()?;
+        }
         Ok(())
     }
 
@@ -592,8 +821,40 @@ impl Pager {
     #[doc(hidden)]
     pub fn crash_after_wal(&mut self) -> Result<()> {
         let (w, _, _) = self.build_wal();
+        self.crashed = true;
         self.write_wal(&w)
     }
+
+    /// テスト用：閉じるときのチェックポイントをしない（このまま捨てると「落ちた」ことになる）
+    #[doc(hidden)]
+    pub fn simulate_crash(&mut self) {
+        self.crashed = true;
+    }
+}
+
+/// 今の形の WAL：読める記録を前から順に（壊れた記録から先は捨てる）
+/// WAL の 1 つの記録（通し番号, (ページ番号, ページの中身)）
+type WalRecord<'a> = (u64, Vec<(PageId, &'a [u8])>);
+
+fn parse_wal2(d: &[u8]) -> Vec<WalRecord<'_>> {
+    const REC: usize = 4 + PAGE_SIZE;
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while d.len() >= pos + WAL2_HEAD && &d[pos..pos + 8] == WAL2_MAGIC {
+        let seq = u64::from_le_bytes(d[pos + 8..pos + 16].try_into().unwrap());
+        let n = get_u32(d, pos + 16) as usize;
+        let body = pos + WAL2_HEAD + n * REC;
+        if n == 0 || d.len() < body + 16 || &d[body..body + 8] != WAL_END {
+            break;
+        }
+        let sum = u64::from_le_bytes(d[body + 8..body + 16].try_into().unwrap());
+        if sum64(&d[pos..body]) != sum {
+            break;
+        }
+        out.push((seq, d[pos + WAL2_HEAD..body].chunks(REC).map(|c| (get_u32(c, 0), &c[4..])).collect()));
+        pos = body + 16;
+    }
+    out
 }
 
 fn parse_wal(d: &[u8]) -> Option<Vec<(PageId, &[u8])>> {

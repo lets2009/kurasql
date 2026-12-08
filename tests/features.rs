@@ -23,6 +23,7 @@ impl TempFile {
     fn clean(&self) {
         let _ = std::fs::remove_file(&self.0);
         let _ = std::fs::remove_file(self.wal());
+        let _ = std::fs::remove_file(format!("{}2", self.wal().display()));
     }
 }
 impl Drop for TempFile {
@@ -584,4 +585,76 @@ fn processlist_and_time_limit_without_server() {
     db.execute("UPDATE t SET x = x + 0").unwrap();
     assert_eq!(one(&mut db, "SELECT /*+ BKA(t) */ COUNT(*) FROM t"), int(3000));
     assert_eq!(one(&mut db, "SELECT COUNT(*) /*+ x */ FROM t"), int(3000));
+}
+
+#[test]
+fn lost_data_writes_come_back_from_the_wal() {
+    // 確定では WAL だけを同期する。本体への書き込みが OS ごと失われても、WAL から戻る
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT, INDEX (v))").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    db.checkpoint().unwrap();
+    let snapshot = std::fs::read(&f.0).unwrap();
+    for i in 2..=50 {
+        db.execute(&format!("INSERT INTO t VALUES ({i}, '{}')", "x".repeat(i * 15))).unwrap();
+    }
+    db.execute("UPDATE t SET v = 'b' WHERE id = 1; DELETE FROM t WHERE id = 3").unwrap();
+    db.simulate_crash();
+    // 本体を、最後に同期した時点に戻す（それより後の書き込みは届いていなかったことにする）
+    std::fs::write(&f.0, &snapshot).unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(49));
+    assert_eq!(one(&mut db, "SELECT v FROM t WHERE id = 1"), text("b"));
+    assert_eq!(one(&mut db, "SELECT id FROM t WHERE v = 'b'"), int(1));
+    assert_eq!(one(&mut db, "SELECT LENGTH(v) FROM t WHERE id = 50"), int(750));
+    assert_eq!(std::fs::metadata(f.wal()).unwrap().len(), 0);
+}
+
+#[test]
+fn wal_switching_and_background_checkpoints() {
+    // WAL を何度も切り替え（裏でチェックポイント）ながら書き、途中で落ちても全部戻る
+    let f = TempFile::new();
+    let wal2 = PathBuf::from(format!("{}2", f.wal().display()));
+    let mut db = Database::open(&f.0).unwrap();
+    db.set_checkpoint_bytes(64 * 1024);
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    let mut used2 = false;
+    for i in 0..400 {
+        db.execute(&format!("INSERT INTO t VALUES ({i}, {i})")).unwrap();
+        if i % 7 == 0 {
+            db.execute(&format!("UPDATE t SET v = v + 1 WHERE id = {}", i / 2)).unwrap();
+        }
+        used2 |= std::fs::metadata(&wal2).map(|m| m.len() > 0).unwrap_or(false);
+    }
+    assert!(used2, "-wal2 が使われていません");
+    db.simulate_crash();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(400));
+    assert_eq!(one(&mut db, "SELECT SUM(v) FROM t"), int((0..400).sum::<i64>() + 58));
+    // 閉じると両方とも空になる
+    db.execute("INSERT INTO t VALUES (1000, 0)").unwrap();
+    drop(db);
+    assert_eq!(std::fs::metadata(f.wal()).unwrap().len(), 0);
+    assert_eq!(std::fs::metadata(&wal2).unwrap().len(), 0);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(401));
+}
+
+#[test]
+fn flush_log_at_trx_commit_2() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("SET GLOBAL innodb_flush_log_at_trx_commit = 2").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@innodb_flush_log_at_trx_commit"), int(2));
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+    for i in 0..100 {
+        db.execute(&format!("INSERT INTO t VALUES ({i})")).unwrap();
+    }
+    // プログラムが落ちても（OS は生きている）、確定したものは失われない
+    db.simulate_crash();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(100));
+    assert_eq!(one(&mut db, "SELECT @@innodb_flush_log_at_trx_commit"), int(1));
+    assert!(db.execute("SET GLOBAL innodb_flush_log_at_trx_commit = 3").is_err());
 }

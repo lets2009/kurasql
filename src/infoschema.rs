@@ -122,6 +122,7 @@ impl Database {
         m.insert("identity".into(), Value::Int(self.session.last_insert_id));
         m.insert("database".into(), t(&self.db_name));
         m.insert("pseudo_thread_id".into(), Value::Int(self.session.conn_id as i64));
+        m.insert("innodb_flush_log_at_trx_commit".into(), Value::Int(self.pager.sync_mode() as i64));
         m.insert("current_user".into(), t(&self.session.login));
         m.insert("in_transaction".into(), Value::Int(self.session.txn.in_txn as i64));
         let iso = crate::txn::isolation_name(self.session.isolation);
@@ -189,6 +190,20 @@ impl Database {
                             for k in ["character_set_client", "character_set_connection", "character_set_results"] {
                                 self.session.sys_vars.insert(k.into(), t("utf8mb4"));
                             }
+                        }
+                        "innodb_flush_log_at_trx_commit" => {
+                            let mode = if is_default {
+                                1
+                            } else {
+                                match v.clone().coerce(DataType::Int) {
+                                    Some(Value::Int(i)) if (0..=2).contains(&i) => i as u8,
+                                    _ => return exec_err("innodb_flush_log_at_trx_commit には 0・1・2 を指定してください"),
+                                }
+                            };
+                            if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
+                                return exec_err("権限がありません：innodb_flush_log_at_trx_commit を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                            }
+                            self.pager.set_sync_mode(mode)?;
                         }
                         "last_insert_id" | "insert_id" => {
                             if let Some(Value::Int(i)) = v.coerce(DataType::Int) {
