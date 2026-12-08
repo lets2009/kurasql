@@ -1377,7 +1377,12 @@ fn delta_encode(old: &[u8], new: &[u8], limit: usize, out: &mut Vec<u8>) -> bool
         }
         // 同じところが続けば写す
         if j < n && old[j] == new[i] {
+            // 同じところの長さ（8 バイトずつ整数で比べ、残りを 1 バイトずつ）
             let mut k = 0;
+            let w8 = |b: &[u8], at: usize| u64::from_ne_bytes(b[at..at + 8].try_into().unwrap());
+            while i + k + 8 <= n && j + k + 8 <= n && w8(old, j + k) == w8(new, i + k) {
+                k += 8;
+            }
             while i + k < n && j + k < n && old[j + k] == new[i + k] {
                 k += 1;
             }

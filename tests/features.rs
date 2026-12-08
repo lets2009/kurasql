@@ -25,6 +25,7 @@ impl TempFile {
         let _ = std::fs::remove_file(self.wal());
         let _ = std::fs::remove_file(format!("{}2", self.wal().display()));
         let _ = std::fs::remove_file(format!("{}-dblwr", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-seq", self.0.display()));
     }
 }
 impl Drop for TempFile {

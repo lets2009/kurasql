@@ -226,6 +226,8 @@ fn main() {
 
     if let Some(sql) = exec {
         let ok = run_sql(&mut db, &sql, false);
+        // きちんと閉じる（本体に書き、WAL を空にする）。process::exit は閉じる処理を飛ばすので先に閉じる
+        drop(db);
         std::process::exit(if ok { 0 } else { 1 });
     }
 
@@ -284,6 +286,7 @@ fn main() {
         println!("さようなら");
     }
     if !ok_all && !interactive {
+        drop(db);
         std::process::exit(1);
     }
 }
