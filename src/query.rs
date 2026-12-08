@@ -1614,7 +1614,13 @@ impl Database {
         if let Some(n) = self.notes.as_mut() {
             n.push(format!("テーブル {} の行を数える（中身は読まない）", t.name));
         }
-        let n = crate::executor::count_visible(&mut self.pager, t)?;
+        // 確定していない版が無ければ、いちばん小さい索引の数を数える（本体のページは読まない）
+        let clean = if self.pager.is_readonly() { !self.pager.pending() } else { self.txns.active.is_empty() };
+        let by_index = if clean { crate::executor::count_by_index(&mut self.pager, t)? } else { None };
+        let n = match by_index {
+            Some(n) => n,
+            None => crate::executor::count_visible(&mut self.pager, t)?,
+        };
         Ok(Some((vec![alias.clone().unwrap_or_else(|| header_of(expr))], vec![vec![Value::Int(n)]])))
     }
 

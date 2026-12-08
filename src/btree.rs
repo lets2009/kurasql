@@ -550,6 +550,45 @@ pub fn scan_from(pager: &mut Pager, root: PageId, start: &[u8], mut f: impl FnMu
     }
 }
 
+/// キーの数。枝から葉のページ番号を全部集め、番号の順に読んで葉ごとの数を足す
+/// （数えるだけなので並び順は要らない。葉はファイルの中で散らばるので、番号順の方が読むのが速い）
+pub fn count_keys(pager: &mut Pager, root: PageId) -> Result<i64> {
+    let mut level = vec![root];
+    loop {
+        let b = pager.page(level[0])?;
+        if !matches!(b[0], BRANCH | 2) {
+            break;
+        }
+        let mut next = Vec::new();
+        for &pid in &level {
+            let b = pager.page(pid)?;
+            match b[0] {
+                BRANCH => {
+                    let n = count(b)?;
+                    next.push(get_u32(b, 3));
+                    for i in 0..n {
+                        next.push(child_at(b, slot(b, i)));
+                    }
+                }
+                2 => next.extend(read_old(b)?.children),
+                _ => return Err(corrupt()),
+            }
+        }
+        next.sort_unstable();
+        level = next;
+    }
+    let mut n = 0i64;
+    for pid in level {
+        let b = pager.page(pid)?;
+        n += match b[0] {
+            1 => read_old(b)?.keys.len(),
+            LEAF => count(b)?,
+            _ => return Err(corrupt()),
+        } as i64;
+    }
+    Ok(n)
+}
+
 /// その値のキーが 1 つでもあるか
 pub fn contains_value(pager: &mut Pager, root: PageId, v: &Value) -> Result<bool> {
     let prefix = value_prefix(v);

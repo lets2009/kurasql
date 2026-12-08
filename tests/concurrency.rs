@@ -425,3 +425,30 @@ fn readers_keep_their_view_while_commits_go_on() {
     let mut new = Database::open_reader(&h).unwrap();
     assert_eq!(one(&mut new, "SELECT COUNT(*), SUM(v), MAX(id) FROM t"), after);
 }
+
+/// COUNT(*) は索引の数で数える（確定していない版があるときは本体を数える）。どちらも見える行の数と同じ
+#[test]
+fn count_star_by_index_matches_visible_rows() {
+    let f = TempFile::new();
+    let mut t = Two::new(&f.0);
+    t.a("CREATE TABLE c (id INT PRIMARY KEY, v INT, s VARCHAR(100), INDEX (v))").unwrap();
+    for b in 0..30 {
+        let vals: Vec<String> = (b * 1000..(b + 1) * 1000).map(|i| format!("({i}, {}, 'x{i}')", i % 13)).collect();
+        t.a(&format!("INSERT INTO c VALUES {}", vals.join(","))).unwrap();
+    }
+    t.a("DELETE FROM c WHERE id % 7 = 0").unwrap();
+    t.a("UPDATE c SET v = v + 100 WHERE id % 5 = 0").unwrap();
+    t.a("UPDATE c SET s = 'y' WHERE id % 3 = 0").unwrap();
+    let scan = |t: &mut Two, a: bool| t.col(a, "SELECT COUNT(*) FROM c WHERE id + 0 >= 0");
+    assert!(t.col(true, "EXPLAIN SELECT COUNT(*) FROM c")[0].contains("数える"));
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM c"), scan(&mut t, true));
+    // B が確定していない行を足している間：A からは見えない・B からは見える
+    t.b("BEGIN").unwrap();
+    t.b("INSERT INTO c VALUES (100000, 1, 'z'), (100001, 2, 'z')").unwrap();
+    t.b("DELETE FROM c WHERE id = 1").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM c"), scan(&mut t, true));
+    assert_eq!(t.col(false, "SELECT COUNT(*) FROM c"), scan(&mut t, false));
+    t.b("COMMIT").unwrap();
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM c"), scan(&mut t, true));
+    assert_eq!(t.col(true, "SELECT COUNT(*) FROM c")[0], (30000 - (0..30000).filter(|i| i % 7 == 0).count() - 1 + 2).to_string());
+}

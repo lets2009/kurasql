@@ -179,6 +179,21 @@ pub(crate) fn count_visible(pager: &mut Pager, t: &TableMeta) -> Result<i64> {
     Ok(n)
 }
 
+/// 索引の葉の数え上げで、行の数を数える（MySQL と同じく、いちばん小さい索引を使う）。
+/// 確定していない版が無いときだけ呼ぶこと（そのとき索引のキーの数 = 見える今の版の数）。索引が無ければ None
+pub(crate) fn count_by_index(pager: &mut Pager, t: &TableMeta) -> Result<Option<i64>> {
+    let width = |ty: DataType| match ty {
+        DataType::Bool => 2,
+        DataType::Int | DataType::Real | DataType::Date | DataType::Time | DataType::DateTime => 9,
+        DataType::Decimal => 12,
+        _ => 32,
+    };
+    let Some(ix) = t.indexes.iter().min_by_key(|ix| ix.columns.iter().map(|&c| width(t.columns[c].ty)).sum::<usize>()) else {
+        return Ok(None);
+    };
+    Ok(Some(btree::count_keys(pager, ix.root)?))
+}
+
 /// 全件を読む：見える版の、need の列だけを読み、keep が true の行を返す
 pub(crate) fn scan_select(
     pager: &mut Pager,

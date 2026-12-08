@@ -334,6 +334,8 @@ pub struct Pager {
     versions: SharedVersions,
     /// 読み手：見ている確定の番号（None は書き手）
     snap: Option<u64>,
+    /// ファイルから最後に読んだページと、先読みを頼んだ終わり（順に読んでいるときに先を OS に読ませる）
+    ahead: std::cell::Cell<(PageId, PageId)>,
     /// unflushed がこれを超えたら本体に書く
     unflushed_max: usize,
     /// まとめて確定（None なら確定のたびに自分で同期する）
@@ -413,6 +415,7 @@ impl Pager {
             unflushed: Default::default(),
             versions: Default::default(),
             snap: None,
+            ahead: Default::default(),
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
@@ -730,6 +733,7 @@ impl Pager {
         use std::sync::atomic::Ordering::SeqCst;
         let g0 = self.generation.load(SeqCst);
         if !self.read_unflushed(id, b) && !self.pool.get(id, b) {
+            self.read_ahead(id);
             self.file.read_exact_at(b, id as u64 * PAGE_SIZE as u64)?;
             // 読む間に確定が無かったときだけ共有に入れる（古い中身で新しい中身を上書きしない）
             self.pool.put_if_generation(id, b, &self.generation, g0);
@@ -743,6 +747,35 @@ impl Pager {
             b.copy_from_slice(&p[..]);
         }
         Ok(())
+    }
+
+    /// ほぼ順に読んでいるなら、先の 2MB を OS に読んでおいてもらう（全件読みでキャッシュに無いとき、
+    /// 4KB ずつ待たずに済む）。バッファプールには入れない
+    fn read_ahead(&self, id: PageId) {
+        const WINDOW: PageId = 512;
+        let (last, until) = self.ahead.get();
+        let sequential = id > last && id - last <= 8;
+        let mut until = until;
+        if sequential && id + WINDOW / 4 >= until {
+            let from = until.max(id + 1);
+            until = id + 1 + WINDOW;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: 開いているファイルの番号と範囲を渡すだけ（結果は使わない）
+                unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        from as i64 * PAGE_SIZE as i64,
+                        (until - from) as i64 * PAGE_SIZE as i64,
+                        libc::POSIX_FADV_WILLNEED,
+                    );
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = from;
+        }
+        self.ahead.set((id, until));
     }
 
     /// 読み手が見ている確定の番号
@@ -912,6 +945,7 @@ impl Pager {
             unflushed,
             versions,
             snap: Some(snap),
+            ahead: Default::default(),
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
