@@ -128,7 +128,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | ALTER TABLE | `ADD/DROP/MODIFY/CHANGE [COLUMN]`（`FIRST`・`AFTER`）、`RENAME COLUMN`・`RENAME INDEX`・`RENAME TO`、`ADD (列, 列)`、`ALTER COLUMN ... SET/DROP DEFAULT`、`ADD/DROP INDEX・UNIQUE・PRIMARY KEY・FOREIGN KEY・CHECK・CONSTRAINT`、`AUTO_INCREMENT=`、カンマでまとめて書ける。過去の版（履歴）もそろえて作り直す |
 | インデックス | `CREATE [UNIQUE] INDEX`（複数列）、`DROP INDEX`、主キーと外部キーには自動。複数列のインデックスは左から一致＋次の列の範囲で使う。`EXPLAIN`。`FULLTEXT`（`CREATE FULLTEXT INDEX`・`MATCH (...) AGAINST (...)`、自然言語モード・ブールモード `+ - "語句" 語*`、日本語は 2 文字ずつ） |
 | 追加・更新・削除 | `INSERT ... VALUES`（複数行・`DEFAULT`）、`INSERT ... SELECT`、`UPDATE`（`SET x = DEFAULT`）、`DELETE`（どれもサブクエリ可）、`INSERT`・`UPDATE`・`DELETE` の `IGNORE`（失敗した行は飛ばして `SHOW WARNINGS` に残す）、`LOAD DATA [LOCAL] INFILE`（`FIELDS`・`LINES`・`IGNORE n LINES`・`(列, @変数)`・`SET`） |
-| SELECT | `DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
+| SELECT | 別名の無い列の見出しは書いたまま（`count(*)`・`1+1`・`'あ'` → `あ`。MySQL と同じ。ビューも）、MySQL の通信では表の列の型・長さ・`NOT NULL`・主キー・`AUTO_INCREMENT`・インデックスの印・元の表名と列名を表の定義どおりに返す（式の列は値から決める）、`DISTINCT`、`*`・`t.*`、別名、`WHERE`、`ORDER BY`（列・別名・位置）、`LIMIT n OFFSET m`・`LIMIT m, n`、`FROM DUAL` |
 | 結合 | `INNER`・`LEFT`・`RIGHT`・`FULL [OUTER]`・`CROSS`・`NATURAL JOIN`、`ON`・`USING`、`FROM a, b`、自分自身との結合、`LATERAL (SELECT ...)`、`JSON_TABLE(...)`（`FOR ORDINALITY`・`EXISTS PATH`・`NESTED PATH`・`ON EMPTY`・`ON ERROR`） |
 | 集計 | `GROUP BY`（式・別名・位置）、`HAVING`、`COUNT SUM AVG MIN MAX GROUP_CONCAT`（`ORDER BY`・`SEPARATOR`）、`COUNT(DISTINCT ...)` |
 | 窓関数 | `ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE LAG LEAD FIRST_VALUE LAST_VALUE NTH_VALUE`、集計関数 `... OVER (...)`、`PARTITION BY`・`ORDER BY`、`ROWS BETWEEN ... AND ...`・`RANGE`（`UNBOUNDED`・`CURRENT ROW`・`n PRECEDING`・`INTERVAL 7 DAY PRECEDING`）、`WINDOW w AS (...)`、`GROUP BY` との組み合わせ（`SUM(SUM(x)) OVER ()`） |
@@ -189,7 +189,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割るとエラー（MySQL は NULL）
 - `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ。`SET sql_mode = ''` など `ONLY_FULL_GROUP_BY` を外すと、MySQL と同じく確かめない）
 - `LOCK TABLES`・`UNLOCK TABLES` は受け付けるだけ（書き込みどうしは行のロックで守る）
-- `TIME(3)`・`DATETIME(2)` などの小数は、値は桁で丸めるが、表示は 6 桁（MySQL は指定の桁）
+- `TIME(3)`・`DATETIME(2)` などの小数：MySQL の通信では列の桁どおりに送る（MySQL と同じ）。内蔵の対話画面・式の結果では、小数があるときだけ 6 桁で表示する
 - シーケンスは表ではない（`SELECT * FROM シーケンス` で中を見る使い方は無い。番号は `NEXTVAL`・`LASTVAL` で）。`SETVAL` の後の `CACHE` の確保の区切りは MariaDB と違うことがある（`ALTER SEQUENCE` の後は MariaDB と同じく確保の先から）。`mysqldump` はシーケンスを知らないので、写すときは `BACKUP TO` を使う
 - `USING`・`NATURAL` で重なった列は左の表の値を使う（`RIGHT`・`FULL` では右の値にならない）
 
@@ -252,6 +252,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | `src/fulltext.rs` / `src/jsontable.rs` / `src/loaddata.rs` | FULLTEXT / JSON_TABLE / LOAD DATA |
 | `src/privs.rs` | ユーザーと権限 |
 | `src/notify.rs` | 変更の通知 |
+| `src/resultmeta.rs` | 結果の列がどの表のどの列から来たか（通信で返す列の型） |
 | `src/sequence.rs` | シーケンスの番号の置き場（`<データファイル>-seq`） |
 | `src/http.rs` / `src/admin.html` | 管理画面（ブラウザ） |
 | `src/time.rs` | 履歴の時刻（現地時間との変換） |

@@ -488,3 +488,28 @@ fn auto_increment_like_mysql() {
     let e = db.execute("INSERT INTO s (v) VALUES (3)").unwrap_err().to_string();
     assert!(e.contains("127") && e.contains("既に"), "{e}");
 }
+
+#[test]
+fn headers_are_written_text_and_origins_follow_the_table() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, vc VARCHAR(20), tm TIME(3))").unwrap();
+    db.execute("INSERT INTO t (vc, tm) VALUES ('x', '10:11:12.25')").unwrap();
+    // 見出しは書いたまま（MySQL と同じ）。文字列の定数は中身、列は列名
+    let out = db.execute("SELECT count(*), 1+1, 1 + 1, 'あ', t.vc, (id) FROM t GROUP BY id, vc").unwrap().pop().unwrap();
+    let Output::Rows { columns, .. } = out else { panic!() };
+    assert_eq!(columns, vec!["count(*)", "1+1", "1 + 1", "あ", "vc", "(id)"]);
+    // 列の元：表の列そのものなら定義が分かる
+    db.execute("SELECT *, id AS x, id + 1 FROM t").unwrap();
+    let o = hakodb::resultmeta::take_result_origins();
+    assert_eq!(o.len(), 5);
+    let id = o[0].as_ref().unwrap();
+    assert!(id.primary_key && id.auto_increment && id.not_null && id.info.unsigned);
+    assert_eq!(o[2].as_ref().unwrap().info.fsp, 3);
+    assert_eq!(o[3].as_ref().unwrap().column, "id");
+    assert!(o[4].is_none());
+    // ビューの見出しも書いたまま
+    db.execute("CREATE VIEW v AS SELECT id*2, vc FROM t").unwrap();
+    let Output::Rows { columns, .. } = db.execute("SELECT * FROM v").unwrap().pop().unwrap() else { panic!() };
+    assert_eq!(columns, vec!["id*2", "vc"]);
+}

@@ -148,15 +148,30 @@ pub fn raw_bytes(s: &str) -> Vec<u8> {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>> {
+    Ok(tokenize_spans(src)?.0)
+}
+
+/// トークンごとの元の文字の範囲（文字の番号。始まり, 終わり）
+pub type Spans = Vec<(usize, usize)>;
+
+/// トークンと、それぞれの元の文字の範囲
+pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
     let cs: Vec<char> = src.chars().collect();
     let n = cs.len();
     let mut i = 0;
     let mut out = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut st = 0;
     let at = |k: usize| -> char { if k < n { cs[k] } else { '\0' } };
     // 版つきコメント /*!40101 ... */ の中にいるか（中身は SQL として読む。mysqldump が使う）
     let mut in_versioned = false;
 
     while i < n {
+        // 前の回で足したトークンの範囲を記録する
+        while spans.len() < out.len() {
+            spans.push((st, i));
+        }
+        st = i;
         let c = cs[i];
         if c.is_whitespace() {
             i += 1;
@@ -442,8 +457,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         out.push(tok);
         i += len;
     }
+    while spans.len() < out.len() {
+        spans.push((st, i));
+    }
     out.push(Token::Eof);
-    Ok(out)
+    spans.push((n, n));
+    Ok((out, spans))
 }
 
 fn hex_bytes(h: &str) -> Result<Vec<u8>> {

@@ -168,6 +168,13 @@ const STATUS_MORE_RESULTS: u16 = 8;
 // 列の型
 const T_DECIMAL: u8 = 0xf6;
 const T_TINY: u8 = 1;
+const T_SHORT: u8 = 2;
+const T_LONG: u8 = 3;
+const T_FLOAT: u8 = 4;
+const T_TIMESTAMP: u8 = 7;
+const T_INT24: u8 = 9;
+const T_YEAR: u8 = 13;
+const T_STRING: u8 = 0xfe;
 const T_DOUBLE: u8 = 5;
 const T_LONGLONG: u8 = 8;
 const T_DATE: u8 = 10;
@@ -456,6 +463,107 @@ struct ColInfo {
     decimals: u8,
 }
 
+/// 表の列から来た結果の列：表の定義どおりの型・長さ・印（MySQL と同じ）
+fn col_info_from(o: &crate::resultmeta::ColumnOrigin) -> ColInfo {
+    use crate::value::DataType as D;
+    const NOT_NULL: u16 = 1;
+    const PRI: u16 = 2;
+    const BLOB: u16 = 16;
+    const UNSIGNED: u16 = 32;
+    const BINARY: u16 = 128;
+    const ENUM: u16 = 256;
+    const AUTO_INC: u16 = 512;
+    const SET: u16 = 2048;
+    const NUM: u16 = 32768;
+    let t = &o.info;
+    let up = t.display.to_ascii_uppercase();
+    const UNIQUE: u16 = 4;
+    const MULTIPLE: u16 = 8;
+    const ZEROFILL: u16 = 64;
+    const PART_KEY: u16 = 16384;
+    let mut flags = [
+        (o.not_null, NOT_NULL),
+        (o.primary_key, PRI),
+        (o.auto_increment, AUTO_INC),
+        (o.unique_key, UNIQUE),
+        (o.multiple_key, MULTIPLE),
+        (o.part_key, PART_KEY),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .fold(0, |a, (_, f)| a | f);
+    let bin = |ty, len, flags| ColInfo { ty, charset: CHARSET_BINARY, len, flags: flags | BINARY, decimals: 0 };
+    let chars = |ty, len, flags| ColInfo { ty, charset: CHARSET_UTF8MB4, len, flags, decimals: 0 };
+    // TEXT・BLOB の長さ（バイト）
+    let lob = if up.starts_with("TINY") { 255 } else if up.starts_with("MEDIUM") { 16_777_215 } else if up.starts_with("LONG") { u32::MAX } else { 65_535 };
+    match o.ty {
+        D::Int => {
+            flags |= NUM | if t.unsigned { UNSIGNED } else { 0 };
+            let (ty, len) = if up.starts_with("YEAR") {
+                flags |= UNSIGNED | ZEROFILL;
+                (T_YEAR, 4)
+            } else {
+                match t.int_bits {
+                    8 => (T_TINY, 4),
+                    16 => (T_SHORT, 6),
+                    24 => (T_INT24, 9),
+                    32 => (T_LONG, 11),
+                    _ => (T_LONGLONG, 20),
+                }
+            };
+            ColInfo { ty, charset: CHARSET_BINARY, len: len - t.unsigned as u32, flags, decimals: 0 }
+        }
+        D::Bool => ColInfo { ty: T_TINY, charset: CHARSET_BINARY, len: 1, flags: flags | NUM, decimals: 0 },
+        D::Real if up.starts_with("FLOAT") => ColInfo { ty: T_FLOAT, charset: CHARSET_BINARY, len: 12, flags: flags | NUM, decimals: 31 },
+        D::Real => ColInfo { ty: T_DOUBLE, charset: CHARSET_BINARY, len: 22, flags: flags | NUM, decimals: 31 },
+        D::Decimal => ColInfo {
+            ty: T_DECIMAL,
+            charset: CHARSET_BINARY,
+            len: t.prec as u32 + (t.scale > 0) as u32 + !t.unsigned as u32,
+            flags: flags | NUM | if t.unsigned { UNSIGNED } else { 0 },
+            decimals: t.scale,
+        },
+        D::Date => bin(T_DATE, 10, flags),
+        D::DateTime => {
+            let ty = if up.starts_with("TIMESTAMP") { T_TIMESTAMP } else { T_DATETIME };
+            ColInfo { ty, charset: CHARSET_BINARY, len: 19 + if t.fsp > 0 { t.fsp as u32 + 1 } else { 0 }, flags: flags | BINARY, decimals: t.fsp }
+        }
+        D::Time => ColInfo { ty: T_TIME, charset: CHARSET_BINARY, len: 10 + if t.fsp > 0 { t.fsp as u32 + 1 } else { 0 }, flags: flags | BINARY, decimals: t.fsp },
+        D::Json => ColInfo { ty: T_JSON, charset: CHARSET_BINARY, len: u32::MAX, flags: flags | BINARY | BLOB, decimals: 0 },
+        D::Text if up.starts_with("ENUM") || up.starts_with("SET") => {
+            let w = t.enums.iter().map(|e| e.chars().count()).max().unwrap_or(1) as u32;
+            let w = if up.starts_with("SET") { t.enums.iter().map(|e| e.chars().count() as u32 + 1).sum::<u32>().max(1) - 1 } else { w };
+            chars(T_STRING, w * 4, flags | if up.starts_with("SET") { SET } else { ENUM })
+        }
+        D::Text if up.starts_with("CHAR") => chars(T_STRING, t.len.unwrap_or(1) * 4, flags),
+        D::Text if up.starts_with("VARCHAR") => chars(T_VAR_STRING, t.len.unwrap_or(255) * 4, flags),
+        D::Text => chars(T_BLOB, if lob == u32::MAX { lob } else { lob * 4 }, flags | BLOB),
+        D::Blob if up.starts_with("BINARY") => bin(T_STRING, t.len.unwrap_or(1), flags),
+        D::Blob if up.starts_with("VARBINARY") => bin(T_VAR_STRING, t.len.unwrap_or(255), flags),
+        D::Blob => bin(T_BLOB, lob, flags | BLOB),
+    }
+}
+
+/// 文字で送るときの値（秒の小数は列の桁にそろえる）
+fn value_bytes_typed(v: &Value, ci: &ColInfo) -> Option<Vec<u8>> {
+    match v {
+        Value::DateTime(_) | Value::Time(_) if matches!(ci.ty, T_DATETIME | T_TIMESTAMP | T_TIME) && ci.decimals <= 6 => {
+            let s = v.to_string();
+            let (head, frac) = match s.split_once('.') {
+                Some((h, f)) => (h.to_string(), f.to_string()),
+                None => (s, String::new()),
+            };
+            let d = ci.decimals as usize;
+            if d == 0 {
+                return Some(head.into_bytes());
+            }
+            let f: String = frac.chars().chain(std::iter::repeat('0')).take(d).collect();
+            Some(format!("{head}.{f}").into_bytes())
+        }
+        _ => value_bytes(v),
+    }
+}
+
 fn col_info(rows: &[Vec<Value>], i: usize) -> ColInfo {
     const NUM: u16 = 32768;
     const BINARY: u16 = 128;
@@ -507,7 +615,19 @@ fn binary_value(b: &mut Vec<u8>, v: &Value, ty: u8) {
     match (ty, v) {
         (_, Value::Null) => {}
         (T_LONGLONG, Value::Int(i)) => b.extend_from_slice(&i.to_le_bytes()),
-        (T_TINY, Value::Bool(x)) => b.push(*x as u8),
+        (T_TINY | T_SHORT | T_YEAR | T_LONG | T_INT24, v @ (Value::Int(_) | Value::Bool(_))) => {
+            let i = match v {
+                Value::Int(i) => *i,
+                Value::Bool(x) => *x as i64,
+                _ => 0,
+            };
+            match ty {
+                T_TINY => b.push(i as u8),
+                T_SHORT | T_YEAR => b.extend_from_slice(&(i as u16).to_le_bytes()),
+                _ => b.extend_from_slice(&(i as u32).to_le_bytes()),
+            }
+        }
+        (T_FLOAT, Value::Real(r)) => b.extend_from_slice(&(*r as f32).to_le_bytes()),
         (T_DOUBLE, Value::Real(r)) => b.extend_from_slice(&r.to_le_bytes()),
         (T_DATE, Value::Date(d)) => {
             let (y, m, dd) = civil_from_days(*d);
@@ -515,7 +635,7 @@ fn binary_value(b: &mut Vec<u8>, v: &Value, ty: u8) {
             b.extend_from_slice(&(y as u16).to_le_bytes());
             b.extend_from_slice(&[m as u8, dd as u8]);
         }
-        (T_DATETIME, Value::DateTime(n)) => {
+        (T_DATETIME | T_TIMESTAMP, Value::DateTime(n)) => {
             let (y, m, dd) = civil_from_days(n.div_euclid(DAY_US));
             let rest = n.rem_euclid(DAY_US);
             let s = rest / SEC_US;
@@ -554,8 +674,21 @@ fn binary_value(b: &mut Vec<u8>, v: &Value, ty: u8) {
             };
             b.extend_from_slice(&r.to_le_bytes());
         }
-        (T_TINY, v) => b.push(matches!(v.clone().coerce(crate::value::DataType::Int), Some(Value::Int(i)) if i != 0) as u8),
-        (T_DATE | T_DATETIME | T_TIME, v) => {
+        (T_TINY | T_SHORT | T_YEAR | T_LONG | T_INT24, v) => {
+            let i = match v.clone().coerce(crate::value::DataType::Int) {
+                Some(Value::Int(i)) => i,
+                _ => 0,
+            };
+            binary_value(b, &Value::Int(i), ty);
+        }
+        (T_FLOAT, v) => {
+            let r = match v.clone().coerce(crate::value::DataType::Real) {
+                Some(Value::Real(r)) => r,
+                _ => 0.0,
+            };
+            b.extend_from_slice(&(r as f32).to_le_bytes());
+        }
+        (T_DATE | T_DATETIME | T_TIMESTAMP | T_TIME, v) => {
             // 日付の列に違う型の値：0 の日付として送る
             let _ = v;
             b.push(0);
@@ -708,14 +841,20 @@ impl Conn {
     }
 
     fn column_def(&mut self, table: &str, name: &str, c: &ColInfo) -> io::Result<()> {
-        let db = self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).database_name().to_string();
+        self.column_def_full(table, name, name, c)
+    }
+
+    /// 列の定義（org_name は元の列名。別名のときに違う）
+    fn column_def_full(&mut self, table: &str, name: &str, org_name: &str, c: &ColInfo) -> io::Result<()> {
+        // 式の列（表の無い列）はデータベース名も空（MySQL と同じ）
+        let db = if table.is_empty() { String::new() } else { self.shared.db.lock().unwrap_or_else(|e| e.into_inner()).database_name().to_string() };
         let mut b = Vec::new();
         put_lenenc_str(&mut b, b"def");
         put_lenenc_str(&mut b, db.as_bytes());
         put_lenenc_str(&mut b, table.as_bytes());
         put_lenenc_str(&mut b, table.as_bytes());
         put_lenenc_str(&mut b, name.as_bytes());
-        put_lenenc_str(&mut b, name.as_bytes());
+        put_lenenc_str(&mut b, org_name.as_bytes());
         b.push(0x0c);
         b.extend_from_slice(&c.charset.to_le_bytes());
         b.extend_from_slice(&c.len.to_le_bytes());
@@ -1068,9 +1207,22 @@ impl Conn {
                 let mut b = Vec::new();
                 put_lenenc_int(&mut b, columns.len() as u64);
                 self.write_packet(&b)?;
-                let infos: Vec<ColInfo> = (0..columns.len()).map(|i| col_info(&rows, i)).collect();
-                for (name, ci) in columns.iter().zip(&infos) {
-                    self.column_def("", name, ci)?;
+                // 表の列そのものなら表の定義から、ほかは値から型を決める
+                let mut origins = crate::resultmeta::take_result_origins();
+                if origins.len() != columns.len() {
+                    origins = vec![None; columns.len()];
+                }
+                let infos: Vec<ColInfo> = (0..columns.len())
+                    .map(|i| match &origins[i] {
+                        Some(o) => col_info_from(o),
+                        None => col_info(&rows, i),
+                    })
+                    .collect();
+                for ((name, ci), o) in columns.iter().zip(&infos).zip(&origins) {
+                    match o {
+                        Some(o) => self.column_def_full(&o.table, name, &o.column, ci)?,
+                        None => self.column_def("", name, ci)?,
+                    }
                 }
                 self.send_eof(false)?;
                 for r in &rows {
@@ -1089,8 +1241,8 @@ impl Conn {
                             binary_value(&mut b, v, ci.ty);
                         }
                     } else {
-                        for v in r {
-                            match value_bytes(v) {
+                        for (v, ci) in r.iter().zip(&infos) {
+                            match value_bytes_typed(v, ci) {
                                 Some(x) => put_lenenc_str(&mut b, &x),
                                 None => b.push(0xfb),
                             }

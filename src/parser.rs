@@ -27,11 +27,7 @@ pub(crate) fn empty_select() -> Select {
 
 /// 式 1 つを読む（既定値・CHECK の保存した文字列用）
 pub fn parse_expr(sql: &str) -> Result<Expr> {
-    let mut p = Parser {
-        toks: tokenize(sql)?,
-        pos: 0,
-        params: 0,
-    };
+    let mut p = Parser { toks: tokenize(sql)?, ..Default::default() };
     let e = p.expr()?;
     if p.peek() != &Token::Eof {
         return p.err("式の終わり");
@@ -46,14 +42,16 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
 
 /// SQL を解析し、? の数も返す（プリペアド文用）
 pub fn parse_with_params(sql: &str) -> Result<(Vec<Statement>, usize)> {
-    parse_tokens(tokenize(sql)?)
+    let (toks, spans) = crate::lexer::tokenize_spans(sql)?;
+    parse_tokens(toks, sql.chars().collect(), spans)
 }
 
 /// ? に値を入れてから解析する（プリペアド文の実行用）
 pub fn parse_bound(sql: &str, vals: &[Value]) -> Result<Vec<Statement>> {
     let mut i = 0;
     let mut toks = Vec::new();
-    for t in tokenize(sql)? {
+    let (raw, spans) = crate::lexer::tokenize_spans(sql)?;
+    for t in raw {
         if t != Token::Param {
             toks.push(t);
             continue;
@@ -75,11 +73,11 @@ pub fn parse_bound(sql: &str, vals: &[Value]) -> Result<Vec<Statement>> {
     if i != vals.len() {
         return syntax_err(format!("? は {i} 個ですが、値が {} 個あります", vals.len()));
     }
-    Ok(parse_tokens(toks)?.0)
+    Ok(parse_tokens(toks, sql.chars().collect(), spans)?.0)
 }
 
-fn parse_tokens(toks: Vec<Token>) -> Result<(Vec<Statement>, usize)> {
-    let mut p = Parser { toks, pos: 0, params: 0 };
+fn parse_tokens(toks: Vec<Token>, text: Vec<char>, spans: Vec<(usize, usize)>) -> Result<(Vec<Statement>, usize)> {
+    let mut p = Parser { toks, pos: 0, params: 0, text, spans };
     let mut out = Vec::new();
     loop {
         while p.eat(&Token::Semi) {}
@@ -94,11 +92,15 @@ fn parse_tokens(toks: Vec<Token>) -> Result<(Vec<Statement>, usize)> {
     Ok((out, p.params))
 }
 
+#[derive(Default)]
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
     /// ? の数
     params: usize,
+    /// 元の SQL（文字）と、トークンごとの範囲（列の見出しを書いたままにする。無ければ空）
+    text: Vec<char>,
+    spans: Vec<(usize, usize)>,
 }
 
 impl Parser {
@@ -720,7 +722,7 @@ impl Parser {
                 INDEX_LENGTH AS Index_length, 0 AS Data_free, AUTO_INCREMENT AS `Auto_increment`, CREATE_TIME AS Create_time, \
                 UPDATE_TIME AS Update_time, NULL AS Check_time, TABLE_COLLATION AS `Collation`, NULL AS `Checksum`, \
                 '' AS Create_options, TABLE_COMMENT AS `Comment` FROM information_schema.TABLES ORDER BY TABLE_NAME";
-            let mut p = Parser { toks: tokenize(sql)?, pos: 0, params: 0 };
+            let mut p = Parser { toks: tokenize(sql)?, ..Default::default() };
             return Ok(Statement::Select(Box::new(p.select()?)));
         }
         if self.eat_kw("CHANGES") {
@@ -748,7 +750,7 @@ impl Parser {
 
     /// 0 行を返す SELECT（SHOW WARNINGS など用）
     fn empty_select() -> Select {
-        let mut p = Parser { toks: tokenize("SELECT 1 FROM DUAL WHERE FALSE").unwrap(), pos: 0, params: 0 };
+        let mut p = Parser { toks: tokenize("SELECT 1 FROM DUAL WHERE FALSE").unwrap(), ..Default::default() };
         p.select().unwrap()
     }
 
@@ -970,7 +972,11 @@ impl Parser {
         let start = self.pos;
         let query = self.select()?;
         // SHOW CREATE VIEW 用に SELECT の部分を文字に戻しておく
-        let sql = self.toks[start..self.pos].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ");
+        // 元の文字があればそのまま（列の見出しが書いたとおりになる）
+        let sql = match self.slice(start, self.pos) {
+            Some(t) => t,
+            None => self.toks[start..self.pos].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "),
+        };
         let check_option = self.eat_kw("WITH");
         if check_option {
             self.eat_kw("CASCADED");
@@ -1861,8 +1867,12 @@ impl Parser {
                 self.advance();
                 items.push(SelectItem::TableWildcard(t));
             } else {
+                let from = self.pos;
                 let expr = self.expr()?;
-                let alias = self.opt_alias()?;
+                let mut alias = self.opt_alias()?;
+                if alias.is_none() {
+                    alias = self.written_header(&expr, from);
+                }
                 items.push(SelectItem::Expr { expr, alias });
             }
             if !self.eat(&Token::Comma) {
@@ -2209,6 +2219,31 @@ impl Parser {
             }
         }
         Ok(o)
+    }
+
+    /// 別名の無い列の見出し：MySQL と同じく、書いたままの文字（文字列の定数はその中身）。列そのものは列名のまま
+    fn written_header(&self, e: &Expr, from: usize) -> Option<String> {
+        if let Expr::Literal(Value::Text(t)) = e {
+            return Some(t.clone());
+        }
+        let t = self.slice(from, self.pos)?;
+        // 列そのものは列名のまま（(a) のようにかっこがあれば書いたまま）
+        if matches!(e, Expr::Column { .. }) && !t.starts_with('(') {
+            return None;
+        }
+        Some(t.chars().take(256).collect())
+    }
+
+    /// トークン from..to の元の文字（無ければ None）
+    fn slice(&self, from: usize, to: usize) -> Option<String> {
+        if self.spans.len() != self.toks.len() || to <= from {
+            return None;
+        }
+        let (a, b) = (self.spans.get(from)?.0, self.spans.get(to - 1)?.1);
+        if a >= b || b > self.text.len() {
+            return None;
+        }
+        Some(self.text[a..b].iter().collect::<String>().trim().to_string())
     }
 
     fn uint(&mut self) -> Result<u64> {

@@ -39,6 +39,7 @@ mod jsontable;
 mod fulltext;
 mod loaddata;
 mod window;
+pub mod resultmeta;
 pub mod sequence;
 
 use std::collections::HashMap;
@@ -393,7 +394,9 @@ impl Database {
                 })
             });
         }
+        let origins = if matches!(stmt, Statement::Select(_)) { self.statement_origins(&stmt) } else { Vec::new() };
         let res = self.execute_inner(stmt);
+        resultmeta::set(if res.is_ok() { origins } else { Vec::new() });
         if seq_on && let Some(c) = sequence::CTX.with(|c| c.borrow_mut().take()) {
             self.session.seq_last = c.last;
         }
