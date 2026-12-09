@@ -1194,6 +1194,11 @@ impl Pager {
                 return Ok(self.fresh_page(id));
             }
         }
+        // 取っておいたまとまりを使い切った：空きページがあれば先に使う（消した行・縮めた古い版・
+        // インデックスの詰め直しで空いたページ。使わずに新しいまとまりを取るとファイルが伸び続ける）
+        if self.h.free_head != 0 && slot.is_some_and(|i| self.h.ext[i].end != 0) {
+            return self.allocate();
+        }
         // 小さいうちは空きページを 1 枚ずつ使う
         let frag = slot.map(|i| self.h.ext[i]).filter(|e| e.end == 0).map_or(0, |e| e.size);
         if self.h.free_head != 0 && frag < FRAG_PAGES && slot.is_none_or(|i| self.h.ext[i].end == 0) {
