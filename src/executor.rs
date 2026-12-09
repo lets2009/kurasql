@@ -1221,8 +1221,55 @@ impl Database {
         Ok(())
     }
 
+    /// SQL の PREPARE・EXECUTE・DEALLOCATE（接続ごと。? には EXECUTE ... USING の @変数の値を入れる）
+    fn prepared_statement(&mut self, stmt: Statement) -> Result<Output> {
+        match stmt {
+            Statement::Prepare { name, source } => {
+                let sql = match &source {
+                    crate::ast::Expr::Literal(Value::Text(t)) => t.clone(),
+                    crate::ast::Expr::UserVar(v) => match crate::eval::USER_VARS.with(|u| u.borrow().get(&v.to_lowercase()).cloned()) {
+                        Some(Value::Null) | None => return crate::error::exec_err(format!("PREPARE {name}：@{v} が NULL です（文を入れてください）")),
+                        Some(x) => x.to_string(),
+                    },
+                    crate::ast::Expr::Literal(v) if !v.is_null() => v.to_string(),
+                    e => return crate::error::exec_err(format!("PREPARE {name} の FROM は '文' か @変数です（{e}）")),
+                };
+                // ここで構文を確かめる（? はそのまま）。複数の文は MySQL と同じく断る
+                let n = crate::parser::parse(&sql)?.len();
+                if n != 1 {
+                    return crate::error::exec_err(format!("PREPARE {name}：文は 1 つだけです（{n} 個あります）"));
+                }
+                self.session.prepared.insert(name.to_lowercase(), sql);
+                Ok(Output::Message("Statement prepared".into()))
+            }
+            Statement::ExecutePrepared { name, using } => {
+                let Some(sql) = self.session.prepared.get(&name.to_lowercase()).cloned() else {
+                    return crate::error::exec_err(format!("Unknown prepared statement handler ({name}) given to EXECUTE"));
+                };
+                let vals: Vec<Value> = using
+                    .iter()
+                    .map(|v| crate::eval::USER_VARS.with(|u| u.borrow().get(&v.to_lowercase()).cloned()).unwrap_or(Value::Null))
+                    .collect();
+                let params = crate::lexer::tokenize(&sql)?.iter().filter(|t| **t == crate::lexer::Token::Param).count();
+                if params != vals.len() {
+                    return crate::error::exec_err(format!("Incorrect arguments to EXECUTE（? が {params} 個、USING の値が {} 個）", vals.len()));
+                }
+                let st = crate::parser::parse_bound(&sql, &vals)?.into_iter().next().ok_or_else(|| DbError::Exec("Query was empty".into()))?;
+                self.run(st)
+            }
+            Statement::Deallocate(name) => {
+                if self.session.prepared.remove(&name.to_lowercase()).is_none() {
+                    return crate::error::exec_err(format!("Unknown prepared statement handler ({name}) given to DEALLOCATE PREPARE"));
+                }
+                Ok(Output::Message("Statement deallocated".into()))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn run_inner(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
+            st @ (Statement::Prepare { .. } | Statement::ExecutePrepared { .. } | Statement::Deallocate(_)) => self.prepared_statement(st),
             Statement::CreateTable(ct) => self.create_table(*ct),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, if_exists),
             Statement::CreateTrigger(ct) => self.create_trigger(*ct),

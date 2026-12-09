@@ -225,6 +225,8 @@ pub(crate) fn walk_stmt(st: &mut Statement, f: &mut dyn FnMut(&mut Expr) -> Resu
             walk_stmt(stmt, f)
         }
         Statement::Explain(inner) => walk_stmt(inner, f),
+        // PREPARE s FROM 変数（プロシージャの中の変数も使える）
+        Statement::Prepare { source, .. } => walk_expr(source, f),
         _ => Ok(()),
     }
 }

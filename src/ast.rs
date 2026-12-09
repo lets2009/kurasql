@@ -73,6 +73,12 @@ pub enum Statement {
     ShowCreateTable(String),
     /// SHOW [FULL] COLUMNS（FULL なら照合順序・権限・コメントも）
     ShowColumns(String, bool),
+    /// PREPARE 名前 FROM '文' | @変数
+    Prepare { name: String, source: Expr },
+    /// EXECUTE 名前 [USING @a, @b]
+    ExecutePrepared { name: String, using: Vec<String> },
+    /// DEALLOCATE PREPARE 名前・DROP PREPARE 名前
+    Deallocate(String),
     ShowIndex(String),
     CreateIndex {
         name: String,

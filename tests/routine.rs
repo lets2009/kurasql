@@ -298,3 +298,35 @@ fn procedure_statements_commit_like_mysql() {
     db.execute("CREATE TRIGGER z_bi BEFORE INSERT ON z FOR EACH ROW CALL p_commit()").unwrap();
     assert_eq!(code(&mut db, "INSERT INTO z VALUES (1)"), 1422);
 }
+
+#[test]
+fn sql_prepare_execute_deallocate() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    setup(&mut db);
+    db.execute("PREPARE p FROM 'SELECT name FROM emp WHERE sal > ? ORDER BY id LIMIT ?'; SET @s = 300, @n = 1").unwrap();
+    assert_eq!(col(&mut db, "EXECUTE p USING @s, @n"), ["b"]);
+    assert_eq!(code(&mut db, "EXECUTE p USING @s"), 1210);
+    db.execute("SET @q = 'UPDATE emp SET sal = sal + ? WHERE id = 1'; PREPARE u FROM @q; SET @d = 5; EXECUTE u USING @d").unwrap();
+    assert_eq!(col(&mut db, "SELECT sal FROM emp WHERE id = 1"), ["305"]);
+    db.execute("DEALLOCATE PREPARE u").unwrap();
+    assert_eq!(code(&mut db, "EXECUTE u USING @d"), 1243);
+    assert_eq!(code(&mut db, "DROP PREPARE u"), 1243);
+    // プロシージャの中の動的 SQL（変数からも @変数からも）
+    db.execute(
+        "CREATE PROCEDURE cnt(IN tbl VARCHAR(10), IN d VARCHAR(10))
+         BEGIN
+           DECLARE q VARCHAR(100);
+           SET q = CONCAT('SELECT COUNT(*) FROM ', tbl, ' WHERE dept = ?');
+           SET @dd = d;
+           PREPARE st FROM q;
+           EXECUTE st USING @dd;
+           DEALLOCATE PREPARE st;
+         END",
+    )
+    .unwrap();
+    match db.execute("CALL cnt('emp', 'ops')").unwrap().pop().unwrap() {
+        Output::Results(v) => assert!(matches!(&v[0], Output::Rows { rows, .. } if rows[0][0].to_string() == "2"), "{v:?}"),
+        o => panic!("{o:?}"),
+    }
+}

@@ -356,6 +356,11 @@ impl Parser {
             self.expect_kw("TABLE")?;
             return self.create_table();
         }
+        if self.is_kw("DROP") && self.is_kw_at(1, "PREPARE") {
+            self.advance();
+            self.advance();
+            return Ok(Statement::Deallocate(self.ident()?));
+        }
         if self.eat_kw("DROP") {
             if self.is_kw("PROCEDURE") || self.is_kw("FUNCTION") {
                 let function = self.is_kw("FUNCTION");
@@ -587,6 +592,34 @@ impl Parser {
             };
             return Ok(Statement::WaitChanges { since, timeout: t });
         }
+        if self.eat_kw("PREPARE") {
+            let name = self.ident()?;
+            self.expect_kw("FROM")?;
+            let source = self.primary()?;
+            return Ok(Statement::Prepare { name, source });
+        }
+        if self.is_kw("EXECUTE") && matches!(self.peek_at(1), Token::Ident(_) | Token::QIdent(_)) {
+            self.advance();
+            let name = self.ident()?;
+            let mut using = Vec::new();
+            if self.eat_kw("USING") {
+                loop {
+                    match self.advance() {
+                        Token::UserVar(v) => using.push(v),
+                        t => return syntax_err(format!("EXECUTE ... USING の後は @変数です（'{t}'）")),
+                    }
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            return Ok(Statement::ExecutePrepared { name, using });
+        }
+        if (self.is_kw("DEALLOCATE") || self.is_kw("DROP")) && self.is_kw_at(1, "PREPARE") {
+            self.advance();
+            self.advance();
+            return Ok(Statement::Deallocate(self.ident()?));
+        }
         if self.eat_kw("KILL") {
             let connection = !self.eat_kw("QUERY");
             self.eat_kw("CONNECTION");
@@ -768,6 +801,21 @@ impl Parser {
             }
             return Ok(Statement::ShowGrants(None));
         }
+        if self.is_kw("CREATE") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
+            self.advance();
+            self.advance();
+            if self.is_kw("IF") {
+                self.advance();
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+            }
+            let db = self.ident()?;
+            let lit = db.replace('\\', "\\\\").replace('\'', "''");
+            let q = db.replace('`', "``").replace('\\', "\\\\").replace('\'', "''");
+            return Self::select_sql(&format!(
+                "SELECT SCHEMA_NAME AS `Database`, CONCAT('CREATE DATABASE `{q}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION=''N'' */') AS `Create Database` FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{lit}'"
+            ));
+        }
         if self.eat_kw("CREATE") {
             if self.eat_kw("VIEW") {
                 return Ok(Statement::ShowCreateView(self.table_name()?));
@@ -842,13 +890,44 @@ impl Parser {
             let like = if self.eat_kw("LIKE") { Some(self.string()?) } else { None };
             return Ok(Statement::ShowTriggers(like));
         }
-        if self.eat_kw("ERRORS") || self.eat_kw("ENGINES") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
+        // SHOW CHARACTER SET・SHOW COLLATION・SHOW ENGINES・SHOW CREATE DATABASE は information_schema から（MySQL と同じ見出し）
+        if (self.is_kw("CHARACTER") && self.is_kw_at(1, "SET")) || self.is_kw("CHARSET") {
+            // CHARACTER SET（2 語）か CHARSET（1 語）
+            if self.eat_kw("CHARACTER") {
+                self.advance();
+            } else {
+                self.eat_kw("CHARSET");
+            }
+            return Self::select_sql(
+                "SELECT CHARACTER_SET_NAME AS `Charset`, DESCRIPTION AS `Description`, DEFAULT_COLLATE_NAME AS `Default collation`, MAXLEN AS `Maxlen` FROM information_schema.CHARACTER_SETS",
+            );
+        }
+        if self.eat_kw("COLLATION") {
+            return Self::select_sql(
+                "SELECT COLLATION_NAME AS `Collation`, CHARACTER_SET_NAME AS `Charset`, ID AS `Id`, IS_DEFAULT AS `Default`, IS_COMPILED AS `Compiled`, SORTLEN AS `Sortlen`, PAD_ATTRIBUTE AS `Pad_attribute` FROM information_schema.COLLATIONS ORDER BY 1",
+            );
+        }
+        if self.eat_kw("ENGINES") || (self.is_kw("STORAGE") && self.is_kw_at(1, "ENGINES")) {
+            if self.eat_kw("STORAGE") {
+                self.advance();
+            }
+            return Self::select_sql(
+                "SELECT ENGINE AS `Engine`, SUPPORT AS `Support`, COMMENT AS `Comment`, TRANSACTIONS AS `Transactions`, XA AS `XA`, SAVEPOINTS AS `Savepoints` FROM information_schema.ENGINES",
+            );
+        }
+        if self.eat_kw("ERRORS") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
         {
             // 中身の無い結果を返すだけ
             from_db(self)?;
             return Ok(Statement::Select(Box::new(Parser::empty_select())));
         }
         self.err("TABLES・DATABASES・CREATE TABLE・COLUMNS・INDEX・VARIABLES")
+    }
+
+    /// SHOW を SELECT に置き換える
+    fn select_sql(sql: &str) -> Result<Statement> {
+        let mut p = Parser { toks: tokenize(sql)?, ..Default::default() };
+        Ok(Statement::Select(Box::new(p.select()?)))
     }
 
     /// 0 行を返す SELECT（SHOW WARNINGS など用）

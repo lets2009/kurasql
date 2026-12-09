@@ -111,6 +111,8 @@ pub struct Session {
     pub seq_last: HashMap<String, i64>,
     /// SET ROLE で決めた有効なロール（None は既定のロール）
     pub roles: Option<Vec<(String, String)>>,
+    /// PREPARE で作った文（名前は小文字 → SQL）
+    pub prepared: HashMap<String, String>,
 }
 
 impl Default for Session {
@@ -138,6 +140,7 @@ impl Default for Session {
             interrupt: Default::default(),
             seq_last: HashMap::new(),
             roles: None,
+            prepared: HashMap::new(),
         }
     }
 }

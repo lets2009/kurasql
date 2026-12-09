@@ -541,7 +541,7 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1136, "21S01")
             } else if has("の選択肢にありません") {
                 (1265, "01000")
-            } else if has("列 ") && has("にありません") {
+            } else if (has("列 ") && has("にありません")) || has("Unknown column") {
                 (1054, "42S22")
             } else if has("Operand should contain") {
                 (1241, "21000")
@@ -563,6 +563,10 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1049, "42000")
             } else if has("列") && has("がありません") {
                 (1054, "42S22")
+            } else if has("Unknown prepared statement handler") {
+                (1243, "HY000")
+            } else if has("Incorrect arguments to EXECUTE") {
+                (1210, "HY000")
             } else if has("Invalid use of NULL value") {
                 (1138, "22004")
             } else if has("NULL にできません") {
@@ -581,6 +585,8 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1265, "01000")
             } else if has("文字まで") || has("バイトまで") {
                 (1406, "22001")
+            } else if has("数の範囲を超えました") {
+                (1690, "22003")
             } else if has("範囲") {
                 (1264, "22003")
             } else if has("入れられません") || has("変換できません") {

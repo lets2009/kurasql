@@ -249,6 +249,16 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
         || ["JSON_", "REGEXP_", "ST_"].iter().any(|p| up.starts_with(p))
 }
 
+/// 値が読めないとき：書き込みの値を作っていて厳格モードならエラー、ほかは警告にして続ける（MySQL と同じ）
+pub(crate) fn warn_or_fail(msg: String) -> Result<()> {
+    let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_ascii_uppercase().contains("STRICT_"));
+    if WRITING.with(|w| w.get()) && strict {
+        return exec_err(msg);
+    }
+    WARNINGS.with(|w| w.borrow_mut().push(msg));
+    Ok(())
+}
+
 /// 警告を 1 つ足す（SHOW WARNINGS で見える）
 pub fn push_warning(msg: String) {
     WARNINGS.with(|w| w.borrow_mut().push(msg));

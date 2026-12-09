@@ -16,16 +16,27 @@ pub fn to_dt(v: &Value) -> Result<Option<i64>> {
         Value::DateTime(n) => Some(*n),
         Value::Date(d) => Some(d * DAY_US),
         Value::Time(t) => Some(time::now_local().div_euclid(DAY_US) * DAY_US + t),
+        // 読めない日付（'2026-02-30' など）は NULL と警告 1292（MySQL と同じ。書き込みの値で厳格モードならエラー）
         Value::Text(s) => match time::parse_datetime(s) {
             Some(n) => Some(n),
-            None => return exec_err(format!("'{s}' は日付として読めません")),
+            None => {
+                crate::eval::warn_or_fail(format!("Incorrect datetime value: '{s}'（日付として読めません）"))?;
+                None
+            }
         },
         Value::Int(i) if *i >= 10000101 => {
             // 20261207 のような数
             match time::parse_datetime(&i.to_string()) {
                 Some(n) => Some(n),
-                None => return exec_err(format!("{i} は日付として読めません")),
+                None => {
+                    crate::eval::warn_or_fail(format!("Incorrect datetime value: '{i}'（日付として読めません）"))?;
+                    None
+                }
             }
+        }
+        Value::Int(_) | Value::Real(_) | Value::Decimal(_) => {
+            crate::eval::warn_or_fail(format!("Incorrect datetime value: '{}'（日付として読めません）", v.to_sql()))?;
+            None
         }
         v => return exec_err(format!("{} は日付ではありません", v.to_sql())),
     })

@@ -759,10 +759,20 @@ impl Database {
                 cols(&["CHARACTER_SET_NAME", "DEFAULT_COLLATE_NAME", "DESCRIPTION", "MAXLEN"])
             }
             "collations" => {
-                for (n, id) in [("utf8mb4_0900_ai_ci", 255), ("utf8mb4_bin", 46), ("utf8mb4_general_ci", 45), ("utf8mb4_unicode_ci", 224)] {
-                    rows.push(vec![t(n), t("utf8mb4"), Value::Int(id), t(if id == 255 { "Yes" } else { "" }), t("Yes"), Value::Int(0)]);
+                for (n, id) in [
+                    ("utf8mb4_0900_ai_ci", 255),
+                    ("utf8mb4_0900_as_cs", 278),
+                    ("utf8mb4_0900_bin", 309),
+                    ("utf8mb4_bin", 46),
+                    ("utf8mb4_general_ci", 45),
+                    ("utf8mb4_ja_0900_as_cs", 303),
+                    ("utf8mb4_unicode_ci", 224),
+                ] {
+                    let pad = if n.contains("_0900_") { "NO PAD" } else { "PAD SPACE" };
+                    let sortlen = if n.contains("_0900_") && !n.ends_with("_bin") { 0 } else { 1 };
+                    rows.push(vec![t(n), t("utf8mb4"), Value::Int(id), t(if id == 255 { "Yes" } else { "" }), t("Yes"), Value::Int(sortlen), t(pad)]);
                 }
-                cols(&["COLLATION_NAME", "CHARACTER_SET_NAME", "ID", "IS_DEFAULT", "IS_COMPILED", "SORTLEN"])
+                cols(&["COLLATION_NAME", "CHARACTER_SET_NAME", "ID", "IS_DEFAULT", "IS_COMPILED", "SORTLEN", "PAD_ATTRIBUTE"])
             }
             "engines" => {
                 rows.push(vec![t("InnoDB"), t("DEFAULT"), t("hakodb の保存方式（MySQL の道具のため InnoDB として見せる）"), t("YES"), t("NO"), t("YES")]);

@@ -276,6 +276,18 @@ fn sort_by_keys<T>(items: Vec<T>, keys: Vec<Vec<Value>>, desc: &[bool], keep: Op
     idx.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
+/// ORDER BY 3・GROUP BY 3 の番号が列の数を超えていればエラー（MySQL と同じ 1054）
+fn check_positions(s: &Select, n: usize) -> Result<()> {
+    for (e, clause) in s.order_by.iter().map(|(e, _)| (e, "order clause")).chain(s.group_by.iter().map(|g| (g, "group statement"))) {
+        if let Expr::Literal(Value::Int(k)) = e
+            && (*k < 1 || *k as usize > n)
+        {
+            return exec_err(format!("Unknown column '{k}' in '{clause}'（列は {n} 個です）"));
+        }
+    }
+    Ok(())
+}
+
 /// ORDER BY 2・ORDER BY 別名・GROUP BY 別名 を元の式に直す
 fn resolve_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Expr {
     match e {
@@ -937,6 +949,7 @@ fn prelude(s: &Select, scope: &Scope) -> Result<Prelude> {
         }
     }
     let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
+    check_positions(s, outs.len())?;
     let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| resolve_ref(e, &outs, scope)).collect();
     let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
     let having = s.having.clone().map(|mut h| {
@@ -1044,6 +1057,7 @@ fn finish_rows(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, su
         }
     }
     let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
+    check_positions(s, outs.len())?;
     let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| resolve_ref(e, &outs, scope)).collect();
     let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
     let having = s.having.clone().map(|mut h| {
