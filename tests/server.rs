@@ -1254,3 +1254,19 @@ fn call_waits_for_locks() {
     assert_eq!(a.value("SELECT n FROM w").unwrap(), "200");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// ストアド関数を呼ぶ SELECT は書き込み側で動く（中で書き込む関数も使える）
+#[test]
+fn select_with_writing_function() {
+    let (port, dir) = start("himitsu", Duration::from_secs(5));
+    let mut c = Client::connect(port, "root", "himitsu", "app").unwrap();
+    c.one("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10), (2, 20); CREATE TABLE lg (x INT)");
+    c.one("CREATE FUNCTION f(x INT) RETURNS INT BEGIN INSERT INTO lg VALUES (x); RETURN x + 1; END");
+    c.one("CREATE FUNCTION g(x INT) RETURNS INT DETERMINISTIC RETURN x * 3");
+    match c.one("SELECT id, f(v), g(v) FROM t ORDER BY id") {
+        Reply::Rows { rows, .. } => assert_eq!(rows, vec![vec![Some("1".into()), Some("11".into()), Some("30".into())], vec![Some("2".into()), Some("21".into()), Some("60".into())]]),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(c.value("SELECT COUNT(*) FROM lg").as_deref(), Some("2"));
+    let _ = std::fs::remove_dir_all(dir);
+}

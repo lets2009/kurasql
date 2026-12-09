@@ -205,10 +205,13 @@ fn exec(sh: &Shared, s: &mut Session, st: Statement) -> Result<Output, DbError> 
     if st.is_read_only() && !in_txn {
         let _g = sh.io_lock.read().unwrap_or_else(|e| e.into_inner());
         let mut rdb = Database::open_reader(&sh.reader)?;
-        std::mem::swap(&mut rdb.session, s);
-        let r = rdb.execute_statement(st);
-        std::mem::swap(&mut rdb.session, s);
-        return r;
+        // ストアド関数を呼ぶ文は、中で書き込むかもしれないので書き込み側で動かす
+        if !rdb.uses_stored_functions(&st) {
+            std::mem::swap(&mut rdb.session, s);
+            let r = rdb.execute_statement(st);
+            std::mem::swap(&mut rdb.session, s);
+            return r;
+        }
     }
     let deadline = Instant::now() + sh.cfg.lock_wait;
     loop {

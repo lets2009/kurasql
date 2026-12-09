@@ -103,6 +103,29 @@ pub(crate) fn in_routine() -> bool {
 }
 
 thread_local! {
+    /// 列を引数に取る BEGIN ... END の関数の値（文ごと。関数名（小文字）と引数 → 値）。入れ子の文ごとに積む
+    static SF_MEMO: RefCell<Vec<std::collections::HashMap<String, Value>>> = const { RefCell::new(Vec::new()) };
+    /// 値がまだ無かった呼び出し（関数名, 引数）。文をやり直す前に呼んで SF_MEMO に入れる
+    static SF_PENDING: RefCell<Vec<(String, Vec<Value>)>> = const { RefCell::new(Vec::new()) };
+    /// 文の中に、後で呼ぶ関数の呼び出し（__SF__）を作ったか
+    static SF_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn memo_key(name: &str, vals: &[Value]) -> String {
+    format!("{name}\u{1}{vals:?}")
+}
+
+/// 式の中の __SF__(関数名, 引数...) の値：覚えていればその値、無ければ書き留めて NULL（文をやり直したときに入る）
+pub(crate) fn deferred_function_value(name: &str, vals: Vec<Value>) -> Value {
+    let key = memo_key(name, &vals);
+    if let Some(v) = SF_MEMO.with(|m| m.borrow().last().and_then(|x| x.get(&key).cloned())) {
+        return v;
+    }
+    SF_PENDING.with(|p| p.borrow_mut().push((name.to_string(), vals)));
+    Value::Null
+}
+
+thread_local! {
     /// この CALL の中で確定・取り消しをしたか（したら CALL 全体の取り消し・やり直しはできない）
     static CALL_COMMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1347,14 +1370,68 @@ impl Database {
 
     /// 文の中のストアド関数の呼び出しを、本文の式に置き換える（RETURN 式 だけの関数）か、
     /// 引数が定数なら呼んだ値に置き換える（文を動かす前に呼ぶ）
-    pub(crate) fn expand_functions(&mut self, st: &mut Statement) -> Result<()> {
+    /// 戻り値：後で呼ぶ印（__SF__）を作ったか（作ったら run_deferred で動かす）
+    pub(crate) fn expand_functions(&mut self, st: &mut Statement) -> Result<bool> {
         if !self.catalog.routines.iter().any(|r| r.function) {
-            return Ok(());
+            return Ok(false);
         }
-        walk_stmt(st, &mut |e| self.expand_functions_in(e, 0))
+        let prev = SF_DEFERRED.with(|d| d.replace(false));
+        let r = walk_stmt(st, &mut |e| self.expand_functions_with(e, 0, true));
+        let made = SF_DEFERRED.with(|d| d.replace(prev));
+        r.map(|_| made)
+    }
+
+    /// 後で呼ぶ関数（__SF__）のある文を動かす：動かしながら値の要る組を集め、あれば書き込みを取り消し、
+    /// 関数を呼んで覚えてからやり直す（同じ文の中で同じ引数なら 1 回だけ呼ぶ）
+    pub(crate) fn run_deferred(&mut self, stmt: Statement) -> Result<Output> {
+        SF_MEMO.with(|m| m.borrow_mut().push(Default::default()));
+        let saved_pending = SF_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let r = self.run_deferred_passes(stmt);
+        SF_PENDING.with(|p| *p.borrow_mut() = saved_pending);
+        SF_MEMO.with(|m| m.borrow_mut().pop());
+        r
+    }
+
+    fn run_deferred_passes(&mut self, stmt: Statement) -> Result<Output> {
+        for _ in 0..64 {
+            let outer = self.pager.begin_nested();
+            let marks = (self.session.txn.touches.len(), self.session.txn.rows.len());
+            let res = self.run_dispatch(stmt.clone());
+            let mut pending = SF_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            let done = pending.is_empty();
+            let ok = res.is_ok() && done;
+            self.pager.end_nested(outer, ok);
+            if !ok {
+                self.reload_catalog()?;
+                self.session.txn.touches.truncate(marks.0);
+                self.session.txn.rows.truncate(marks.1);
+            }
+            if done {
+                return res;
+            }
+            // 値の要る組を呼んで覚える
+            let mut keyed: Vec<(String, String, Vec<Value>)> = pending.drain(..).map(|(n, v)| (memo_key(&n, &v), n, v)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            keyed.dedup_by(|a, b| a.0 == b.0);
+            for (_, name, vals) in keyed {
+                let Some(m) = self.find_routine(true, &name) else { return exec_err(format!("FUNCTION {name} does not exist")) };
+                let v = self.call_function(&m, vals.clone())?;
+                SF_MEMO.with(|mm| {
+                    if let Some(x) = mm.borrow_mut().last_mut() {
+                        x.insert(memo_key(&name, &vals), v);
+                    }
+                });
+            }
+        }
+        exec_err("ストアド関数の呼び出しが多すぎます（文を 64 回やり直しても値がそろいませんでした）")
     }
 
     fn expand_functions_in(&mut self, e: &mut Expr, depth: usize) -> Result<()> {
+        self.expand_functions_with(e, depth, false)
+    }
+
+    /// allow_deferred：引数に列のある BEGIN ... END の関数を、後で呼ぶ印（__SF__）にしてよいか（文を動かすときだけ）
+    fn expand_functions_with(&mut self, e: &mut Expr, depth: usize, allow_deferred: bool) -> Result<()> {
         if self.catalog.routines.is_empty() {
             return Ok(());
         }
@@ -1362,7 +1439,7 @@ impl Database {
             return exec_err("ストアド関数の呼び出しが深すぎます");
         }
         // 先に中（引数・副問い合わせ）を置き換える
-        walk_children(e, &mut |c| self.expand_functions_in(c, depth))?;
+        walk_children(e, &mut |c| self.expand_functions_with(c, depth, allow_deferred))?;
         let Expr::Function { name, args, .. } = e else { return Ok(()) };
         // 組み込みの関数が先（MySQL と同じ）
         if crate::eval::is_builtin_function(name) {
@@ -1396,16 +1473,20 @@ impl Database {
             }
             put(&mut b, &params)?;
             let mut b = cast(b, rty, &rinfo);
-            self.expand_functions_in(&mut b, depth + 1)?;
+            self.expand_functions_with(&mut b, depth + 1, allow_deferred)?;
             *e = b;
             return Ok(());
         }
-        // 複合文の本文：引数が定数なら、ここで呼んで値にする
+        // 複合文の本文：引数に列があれば、文を動かしながら値の要る組を集め、呼んでから文をやり直す（__SF__）
         if !args.iter().all(is_constant) {
-            return exec_err(format!(
-                "ストアド関数 {} の本文が BEGIN ... END のときは、引数に列を使えません（まだ対応していません。RETURN 式 だけの関数なら使えます）",
-                m.name
-            ));
+            if !allow_deferred {
+                return exec_err(format!("ストアド関数 {} の引数に、ここでは列を使えません", m.name));
+            }
+            let mut a = vec![Expr::Literal(Value::Text(m.name.to_lowercase()))];
+            a.extend(std::mem::take(args).into_iter().zip(&def.params).map(|(x, p)| cast(x, p.ty, &p.info)));
+            *e = Expr::Function { name: "__SF__".into(), args: a, star: false, distinct: false };
+            SF_DEFERRED.with(|d| d.set(true));
+            return Ok(());
         }
         let mut vals = Vec::new();
         for a in args.iter() {
@@ -1416,6 +1497,26 @@ impl Database {
         let v = self.call_function(&m, vals)?;
         *e = Expr::Literal(v);
         Ok(())
+    }
+
+    /// 文がストアド関数を呼ぶか（サーバーは、そういう文を読み取り専用の窓口でなく書き込み側で動かす）
+    pub fn uses_stored_functions(&self, st: &Statement) -> bool {
+        let names: Vec<String> = self.catalog.routines.iter().filter(|r| r.function).map(|r| r.name.to_lowercase()).collect();
+        if names.is_empty() {
+            return false;
+        }
+        fn find(e: &mut Expr, names: &[String], found: &mut bool) -> Result<()> {
+            if let Expr::Function { name, .. } = e
+                && names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            {
+                *found = true;
+            }
+            walk_children(e, &mut |c| find(c, names, found))
+        }
+        let mut found = false;
+        let mut st = st.clone();
+        let _ = walk_stmt(&mut st, &mut |e| find(e, &names, &mut found));
+        found
     }
 
     /// SHOW CREATE PROCEDURE・FUNCTION

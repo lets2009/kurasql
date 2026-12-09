@@ -121,8 +121,23 @@ fn functions_inline_and_compound() {
     db.execute("INSERT INTO emp VALUES (5, label(10), 'x', tax(1000))").unwrap();
     assert_eq!(rows(&mut db, "SELECT name, sal FROM emp WHERE id = 5"), vec![vec!["low", "100"]]);
     assert_eq!(col(&mut db, "SELECT @x"), vec!["high"]);
-    // 列を渡すのはまだ（はっきりエラーにする）
-    assert!(db.execute("SELECT label(sal) FROM emp").unwrap_err().to_string().contains("引数に列を使えません"));
+    // 列を渡すと、同じ文の中では引数ごとに 1 回呼んだ値を使う（WHERE・GROUP BY・UPDATE でも）
+    assert_eq!(col(&mut db, "SELECT label(sal) FROM emp ORDER BY id"), vec!["low", "high", "low", "high", "low"]);
+    assert_eq!(
+        rows(&mut db, "SELECT label(sal) AS l, COUNT(*) FROM emp WHERE label(sal + 100) = 'high' GROUP BY label(sal) ORDER BY l"),
+        vec![vec!["high", "2"], vec!["low", "2"]]
+    );
+    db.execute("UPDATE emp SET dept = label(sal + twice_tax(sal)) WHERE id <= 2").unwrap();
+    assert_eq!(col(&mut db, "SELECT dept FROM emp WHERE id <= 2 ORDER BY id"), vec!["high", "high"]);
+    // 書き込む関数も、同じ引数なら 1 回だけ
+    db.execute("CREATE TABLE calls (x INT)").unwrap();
+    db.execute("CREATE FUNCTION logged(x INT) RETURNS INT BEGIN INSERT INTO calls VALUES (x); RETURN x * 2; END").unwrap();
+    db.execute("INSERT INTO emp VALUES (6, 'f', 'dev', 400)").unwrap();
+    assert_eq!(col(&mut db, "SELECT SUM(logged(sal)) FROM emp"), vec!["3600"]);
+    assert_eq!(col(&mut db, "SELECT COUNT(*) FROM calls"), vec!["5"]);
+    // SET から呼んだ関数の書き込みも残る
+    db.execute("SET @z = logged(7)").unwrap();
+    assert_eq!(rows(&mut db, "SELECT @z, COUNT(*) FROM calls WHERE x = 7"), vec![vec!["14", "1"]]);
     // 組み込みの関数が先（MySQL と同じ）
     db.execute("CREATE FUNCTION upper(x VARCHAR(10)) RETURNS VARCHAR(10) RETURN 'mine'").unwrap();
     assert_eq!(col(&mut db, "SELECT upper('a')"), vec!["A"]);

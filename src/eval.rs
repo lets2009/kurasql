@@ -1601,6 +1601,15 @@ fn rand_u64() -> u64 {
 }
 
 fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Result<Value> {
+    // BEGIN ... END のストアド関数（文の外で呼んで覚えた値。routine.rs の run_deferred）
+    if name == "__SF__" {
+        let f = match args.first() {
+            Some(Expr::Literal(Value::Text(f))) => f.clone(),
+            _ => return exec_err("__SF__ の使い方が正しくありません"),
+        };
+        let vals = args[1..].iter().map(|a| eval(a, ctx)).collect::<Result<Vec<_>>>()?;
+        return Ok(crate::routine::deferred_function_value(&f, vals));
+    }
     if AGGREGATES.contains(&name) {
         return aggregate(name, args, star, distinct, ctx);
     }

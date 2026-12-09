@@ -1165,9 +1165,15 @@ impl Database {
 
     pub(crate) fn run(&mut self, mut stmt: Statement) -> Result<Output> {
         // ストアド関数の呼び出しを、本文の式か値に置き換えてから動かす
-        if !self.catalog.routines.is_empty() {
-            self.expand_functions(&mut stmt)?;
+        if !self.catalog.routines.is_empty() && self.expand_functions(&mut stmt)? {
+            // 列を引数に取る BEGIN ... END の関数：値を集めながら動かす
+            return self.run_deferred(stmt);
         }
+        self.run_dispatch(stmt)
+    }
+
+    /// 文を動かす（ストアド関数の置き換えの後）
+    pub(crate) fn run_dispatch(&mut self, stmt: Statement) -> Result<Output> {
         // 書き込みの値を作る文か（0 で割ったときの扱いが変わる）
         let writing = matches!(stmt, Statement::Insert(_) | Statement::Update { .. } | Statement::UpdateMulti { .. } | Statement::LoadData(_));
         let prev = crate::eval::WRITING.with(|w| w.replace(writing));

@@ -582,7 +582,8 @@ impl Database {
                 executor::SNAPSHOT.with(|v| v.set(snap));
                 self.check_privileges(&stmt)?;
                 // 書き込む文：番号を決め、ほかのトランザクションとの決まりを守る
-                let writes = !stmt.is_read_only() && !matches!(stmt, Statement::Set(_) | Statement::Use(_));
+                // ストアド関数を呼ぶ文も書き込む文として扱う（関数の中で書き込むかもしれない）
+                let writes = (!stmt.is_read_only() && !matches!(stmt, Statement::Set(_) | Statement::Use(_))) || self.uses_stored_functions(&stmt);
                 if writes || self.session.txn.id != 0 {
                     if let Err(e) = self.prepare_write(txn::is_ddl(&stmt)) {
                         self.after_failed_statement();

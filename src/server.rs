@@ -1309,10 +1309,13 @@ impl Conn {
             let shared = self.shared.clone();
             let _g = shared.io_lock.read().unwrap_or_else(|e| e.into_inner());
             let mut rdb = Database::open_reader(&shared.reader)?;
-            std::mem::swap(&mut rdb.session, &mut self.session);
-            let r = rdb.execute_statement(st);
-            std::mem::swap(&mut rdb.session, &mut self.session);
-            return r;
+            // ストアド関数を呼ぶ文は、中で書き込むかもしれないので書き込み側で動かす
+            if !rdb.uses_stored_functions(&st) {
+                std::mem::swap(&mut rdb.session, &mut self.session);
+                let r = rdb.execute_statement(st);
+                std::mem::swap(&mut rdb.session, &mut self.session);
+                return r;
+            }
         }
         // WAIT FOR CHANGES：登録した表に変更が来るまで待つ（既定 60 秒。0 は待たない）
         if let Statement::WaitChanges { since, timeout: t } = &st {
