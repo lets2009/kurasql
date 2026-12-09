@@ -579,6 +579,8 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (3819, "HY000")
             } else if has("0 で割る") {
                 (1365, "22012")
+            } else if has("の書き方の値が正しくありません") {
+                (1525, "HY000")
             } else if has("Incorrect ") && has(" for column") {
                 (1366, "HY000")
             } else if (has("Incorrect ") && has(" value:")) || has("Truncated incorrect") {

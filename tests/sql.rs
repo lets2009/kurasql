@@ -1081,3 +1081,15 @@ fn unsigned_range_and_distinct_order() {
     assert_eq!(col(&mut db, "SELECT DISTINCT dd.* FROM dd ORDER BY b").len(), 3);
     assert_eq!(col(&mut db, "SELECT DISTINCT a AS x FROM dd ORDER BY x"), ["1", "2"]);
 }
+
+#[test]
+fn auto_increment_is_not_given_back() {
+    let (_f, mut db) = setup();
+    db.execute("CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, u INT UNIQUE)").unwrap();
+    db.execute("INSERT INTO ai (u) VALUES (1)").unwrap();
+    assert!(db.execute("INSERT INTO ai (u) VALUES (1)").is_err());
+    db.execute("BEGIN; INSERT INTO ai (u) VALUES (5); ROLLBACK").unwrap();
+    db.execute("INSERT INTO ai (u) VALUES (2)").unwrap();
+    // 失敗した文・取り消したトランザクションで使った番号は飛ぶ（MySQL と同じ）
+    assert_eq!(col(&mut db, "SELECT id FROM ai ORDER BY id"), ["1", "4"]);
+}

@@ -3630,6 +3630,15 @@ impl Parser {
                     "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" if matches!(self.peek(), Token::Str(_)) => {
                         let Token::Str(v) = self.advance() else { unreachable!() };
                         let ty = if up == "TIMESTAMP" { "DATETIME".to_string() } else { up };
+                        // 読めない値はここで断る（MySQL と同じ 1525）
+                        let dt = match ty.as_str() {
+                            "DATE" => crate::value::DataType::Date,
+                            "TIME" => crate::value::DataType::Time,
+                            _ => crate::value::DataType::DateTime,
+                        };
+                        if Value::Text(v.clone()).coerce(dt).is_none() {
+                            return crate::error::exec_err(format!("Incorrect {ty} value: '{v}'（{ty} '...' の書き方の値が正しくありません）"));
+                        }
                         return Ok(Self::func("CAST", vec![Expr::Literal(Value::Text(v)), Expr::Literal(Value::Text(ty))]));
                     }
                     // MATCH (列, ...) AGAINST ('語' [IN NATURAL LANGUAGE MODE | IN BOOLEAN MODE | WITH QUERY EXPANSION])

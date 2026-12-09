@@ -639,8 +639,18 @@ impl Database {
                         })
                     }
                     Err(e) => {
+                        // 行を書く段階で失敗した文（重複キー・外部キー）で使った AUTO_INCREMENT の番号は戻さない
+                        // （MySQL と同じ。値の変換・CHECK の誤りは書く前なので番号を使わない）
+                        let keep = matches!(server::error_code(&e).0, 1062 | 1452);
+                        let ai: Vec<(String, i64)> =
+                            if keep { self.catalog.tables.iter().map(|t| (t.name.clone(), t.auto_inc)).collect() } else { Vec::new() };
                         self.pager.undo_statement();
                         self.reload_catalog()?;
+                        for (n, v) in ai {
+                            if let Some(t) = self.catalog.tables.iter_mut().find(|t| t.name == n) {
+                                t.auto_inc = t.auto_inc.max(v);
+                            }
+                        }
                         self.session.txn.touches.truncate(mark);
                         self.session.txn.rows.truncate(rows_mark);
                         if !self.session.txn.in_txn {

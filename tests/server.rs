@@ -300,7 +300,8 @@ fn login_query_and_errors() {
     assert!(matches!(rs[2], Reply::Err { code: 1054, .. }));
     // 日本語
     c.one("INSERT INTO t (name) VALUES ('日本語の名前')");
-    assert_eq!(c.value("SELECT name FROM t WHERE id = 3").unwrap(), "日本語の名前");
+    // 上の重複キーの失敗で番号 3 は使ったので 4（MySQL と同じ）
+    assert_eq!(c.value("SELECT name FROM t WHERE id = 4").unwrap(), "日本語の名前");
     let _ = std::fs::remove_dir_all(dir);
 }
 
