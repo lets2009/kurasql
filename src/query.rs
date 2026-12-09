@@ -2221,7 +2221,7 @@ impl Database {
                                     for (_, _, _, rid) in cands {
                                         if let Some(b) = crate::heap::get(&mut self.pager, rid)? {
                                             let (since, until) = (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()));
-                                            out.push(crate::executor::VRow { rid, since, until, vals: crate::value::decode_row_some(&b[16..], t.columns.len(), need)? });
+                                            out.push(crate::executor::VRow { rid, since, until, vals: crate::executor::version_vals(&mut self.pager, t, &b, need)? });
                                         }
                                     }
                                     out

@@ -75,6 +75,12 @@ pub struct TxnState {
     pub(crate) moved_saves: Vec<(String, crate::executor::Moved)>,
 }
 
+
+thread_local! {
+    /// 確定の途中で集める、差分にする終わった版（表の番号, 位置）
+    static DELTA_CANDS: std::cell::RefCell<Vec<(usize, RowId)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl TxnState {
     /// 見る時点を決めたので、台帳に登録する番号を振る
     pub(crate) fn register_snapshot(&mut self, table: &mut TxnTable) {
@@ -262,6 +268,8 @@ impl Database {
                 let mut root = t.hist_root;
                 crate::btree::insert(&mut self.pager, &mut root, key)?;
                 self.catalog.tables[ti].hist_root = root;
+                // 確定の最後に、次の版との差分にする
+                DELTA_CANDS.with(|d| d.borrow_mut().push((ti, rid)));
             }
         }
         if mine_in && mine_out {
@@ -337,6 +345,13 @@ impl Database {
             names.dedup();
             for n in names {
                 self.table_commits.insert(n, ts);
+            }
+            // 終わった版を、次の版との差分にする（履歴を小さくする）
+            let cands = DELTA_CANDS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+            for (ti, rid) in cands {
+                if ti < self.catalog.tables.len() {
+                    crate::executor::make_delta(&mut self.pager, &mut self.catalog.tables[ti], rid, ts)?;
+                }
             }
             self.record_changes(col, ts, schema)?;
             self.purge_ended()?;
@@ -481,6 +496,7 @@ impl Database {
             let mut root = t.hist_root;
             crate::btree::insert(&mut self.pager, &mut root, key)?;
             self.catalog.tables[ti].hist_root = root;
+            DELTA_CANDS.with(|d| d.borrow_mut().push((ti, y)));
         }
         Ok(())
     }

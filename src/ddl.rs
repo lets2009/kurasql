@@ -673,6 +673,11 @@ impl Database {
         match (pk, t.hist_root) {
             (None, 0) | (Some(_), 1..) => Ok(()),
             (None, root) => {
+                // 差分の版は、履歴のインデックスが無いと戻せないので、先に元の行に戻す
+                crate::executor::expand_deltas(&mut self.pager, &mut self.catalog.tables[ti])?;
+                // 戻すときに入れ直した行があれば根が変わっている
+                let _ = root;
+                let root = self.catalog.tables[ti].hist_root;
                 btree::free_all(&mut self.pager, root)?;
                 self.catalog.tables[ti].hist_root = 0;
                 Ok(())
@@ -1150,6 +1155,16 @@ impl Database {
         // 主キーが変わったら、履歴のインデックスも作り直す
         let pk_of = |t: &TableMeta| t.primary().map(|p| t.col_names(&p.columns));
         if !rebuild && pk_of(&orig) != pk_of(&self.catalog.tables[ti]) && self.catalog.tables[ti].hist_root != 0 {
+            // 差分の版は古い主キーでつながっているので、先に元の行に戻す
+            {
+                let mut tmp = self.catalog.tables[ti].clone();
+                tmp.indexes = orig.indexes.clone();
+                tmp.columns = orig.columns.clone();
+                crate::executor::expand_deltas(&mut self.pager, &mut tmp)?;
+                self.catalog.tables[ti].hist_root = tmp.hist_root;
+                self.catalog.tables[ti].last_page = tmp.last_page;
+                self.catalog.tables[ti].first_page = tmp.first_page;
+            }
             let r = self.catalog.tables[ti].hist_root;
             btree::free_all(&mut self.pager, r)?;
             self.catalog.tables[ti].hist_root = 0;
