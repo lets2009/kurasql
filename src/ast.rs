@@ -115,6 +115,15 @@ pub enum Statement {
         where_: Option<Expr>,
     },
     Truncate(String),
+    /// CREATE TRIGGER
+    CreateTrigger(Box<CreateTrigger>),
+    DropTrigger {
+        name: String,
+        if_exists: bool,
+    },
+    /// SHOW TRIGGERS [LIKE '表名']
+    ShowTriggers(Option<String>),
+    ShowCreateTrigger(String),
     CreateUser {
         users: Vec<(UserSpec, Option<String>)>,
         if_not_exists: bool,
@@ -425,6 +434,59 @@ pub enum JtOn {
     Default(Value),
 }
 
+/// CREATE TRIGGER 名前 {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON 表 FOR EACH ROW 本文
+#[derive(Debug, Clone)]
+pub struct CreateTrigger {
+    pub name: String,
+    pub if_not_exists: bool,
+    /// BEFORE・AFTER
+    pub timing: String,
+    /// INSERT・UPDATE・DELETE
+    pub event: String,
+    pub table: String,
+    /// FOLLOWS・PRECEDES ほかのトリガー（true = FOLLOWS）
+    pub order: Option<(bool, String)>,
+    pub body: Vec<PStmt>,
+    /// 本文の書いたままの文字（SHOW TRIGGERS・SHOW CREATE TRIGGER に出す。保存もこれ）
+    pub body_text: String,
+}
+
+/// 複合文（BEGIN ... END）の中の文。トリガー（・ストアドプロシージャ）の本文
+#[derive(Debug, Clone)]
+pub enum PStmt {
+    /// ふつうの SQL 文
+    Sql(Box<Statement>),
+    /// [ラベル:] BEGIN ... END
+    Block { label: Option<String>, body: Vec<PStmt> },
+    /// DECLARE 名前, ... 型 [DEFAULT 式]
+    Declare { names: Vec<String>, ty: Option<crate::value::DataType>, default: Option<Expr> },
+    /// SET 代入先 = 式, ...
+    Set(Vec<(RTarget, Expr)>),
+    /// IF 条件 THEN ... [ELSEIF ...] [ELSE ...] END IF
+    If { branches: Vec<(Expr, Vec<PStmt>)>, else_: Option<Vec<PStmt>> },
+    /// CASE [式] WHEN ... THEN ... [ELSE ...] END CASE
+    Case { operand: Option<Expr>, whens: Vec<(Expr, Vec<PStmt>)>, else_: Option<Vec<PStmt>> },
+    While { label: Option<String>, cond: Expr, body: Vec<PStmt> },
+    Repeat { label: Option<String>, body: Vec<PStmt>, until: Expr },
+    Loop { label: Option<String>, body: Vec<PStmt> },
+    Leave(String),
+    Iterate(String),
+    /// SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = ..., MYSQL_ERRNO = ...
+    Signal { state: String, message: Option<Expr>, errno: Option<Expr> },
+}
+
+/// 複合文の SET の代入先
+#[derive(Debug, Clone)]
+pub enum RTarget {
+    /// DECLARE した変数（無ければシステム変数）
+    Name(String),
+    /// NEW.列（BEFORE のトリガーだけ）
+    New(String),
+    Old(String),
+    User(String),
+    System(String),
+}
+
 /// 索引の指定（USE INDEX・IGNORE INDEX・FORCE INDEX）
 #[derive(Debug, Clone, Default)]
 pub struct IndexHint {
@@ -522,6 +584,8 @@ impl Statement {
             | Statement::ShowCreateTable(_)
             | Statement::ShowCreateView(_)
             | Statement::ShowCreateSequence(_)
+            | Statement::ShowTriggers(_)
+            | Statement::ShowCreateTrigger(_)
             | Statement::ShowColumns(_)
             | Statement::ShowIndex(_)
             | Statement::Describe(_)

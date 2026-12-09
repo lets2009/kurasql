@@ -668,6 +668,7 @@ impl Database {
         for &i in idx.iter().rev() {
             let t = self.catalog.tables.remove(i);
             self.free_table_storage(&t)?;
+            self.drop_table_triggers(&t.name);
             dropped.push(t.name);
         }
         self.catalog.save(&mut self.pager)?;
@@ -800,6 +801,7 @@ impl Database {
                 return exec_err(format!("テーブル {b} は既にあります"));
             }
             let old = std::mem::replace(&mut self.catalog.tables[ti].name, b.clone());
+            self.rename_table_triggers(&old, b);
             self.session.txn.renames.push((old.clone(), b.clone()));
             for t in &mut self.catalog.tables {
                 for fk in &mut t.fks {
@@ -1074,6 +1076,7 @@ impl Database {
                 return exec_err(format!("テーブル {n} は既にあります"));
             }
             self.session.txn.renames.push((t.name.clone(), n.clone()));
+            self.rename_table_triggers(&t.name, &n);
             t.name = n;
         }
         let tname = t.name.clone();

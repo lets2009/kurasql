@@ -138,6 +138,8 @@ pub(crate) fn is_ddl(st: &crate::ast::Statement) -> bool {
             | S::DropIndex { .. }
             | S::CreateView { .. }
             | S::DropView { .. }
+            | S::CreateTrigger(_)
+            | S::DropTrigger { .. }
             | S::CreateSequence { .. }
             | S::AlterSequence { .. }
             | S::DropSequence { .. }

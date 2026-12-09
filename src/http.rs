@@ -254,12 +254,14 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
         let admin = user == sh.cfg.user && sh.cfg.password == pw;
         if admin {
             session.user = None;
-            session.login = format!("{user}@{peer}");
+            session.login = format!("{user}@%");
+            session.client = format!("{user}@{peer}");
         } else {
             let acct = sh.db.lock().unwrap_or_else(|e| e.into_inner()).find_account(&user, peer);
             match acct.filter(|a| Database::check_password(a, &pw)) {
                 Some(a) => {
                     session.login = format!("{}@{}", a.name, a.host);
+                    session.client = format!("{}@{peer}", a.name);
                     session.user = Some((a.name, a.host));
                 }
                 None => {
@@ -270,7 +272,7 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
             }
         }
         // 変更の通知は、全部の表を見る（通知用の状態を別に持つ）
-        let mut watch = Session { conn_id: session.conn_id, user: session.user.clone(), login: session.login.clone(), ..Session::default() };
+        let mut watch = Session { conn_id: session.conn_id, user: session.user.clone(), login: session.login.clone(), client: session.client.clone(), ..Session::default() };
         watch.listen = vec!["*".into()];
         with_db(sh, &mut watch, |db| db.session.seen = db.changes_seq());
         let sid: String = crate::server::random_hex(24);

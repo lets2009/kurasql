@@ -158,6 +158,8 @@ struct Parser {
     depth: usize,
     /// いちばん外側の SELECT の INTO @変数
     into: Option<Vec<String>>,
+    /// 複合文（BEGIN ... END）の中を読んでいる深さ（INTO 局所変数 を受け付ける）
+    routine_depth: usize,
 }
 
 impl Parser {
@@ -287,6 +289,9 @@ impl Parser {
             if self.eat_kw("VIEW") {
                 return self.create_view(or_replace);
             }
+            if self.eat_kw("TRIGGER") {
+                return self.create_trigger();
+            }
             if self.eat_kw("SEQUENCE") {
                 let if_not_exists = self.opt_if_not_exists()?;
                 let name = self.table_name()?;
@@ -341,6 +346,15 @@ impl Parser {
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("TRIGGER") {
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                return Ok(Statement::DropTrigger { name: self.table_name()?, if_exists });
+            }
             if self.eat_kw("ROLE") {
                 let if_exists = if self.eat_kw("IF") {
                     self.expect_kw("EXISTS")?;
@@ -725,6 +739,9 @@ impl Parser {
             if self.eat_kw("SEQUENCE") {
                 return Ok(Statement::ShowCreateSequence(self.table_name()?));
             }
+            if self.eat_kw("TRIGGER") {
+                return Ok(Statement::ShowCreateTrigger(self.table_name()?));
+            }
             self.expect_kw("TABLE")?;
             return Ok(Statement::ShowCreateTable(self.table_name()?));
         }
@@ -776,8 +793,13 @@ impl Parser {
         if self.eat_kw("STATUS") {
             return Ok(Statement::ShowStatus);
         }
-        if self.eat_kw("ERRORS") || self.eat_kw("ENGINES")
-            || self.eat_kw("TRIGGERS") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
+        if self.eat_kw("TRIGGERS") {
+            from_db(self)?;
+            // LIKE は表の名前で絞る（MySQL と同じ。mysqldump が使う）
+            let like = if self.eat_kw("LIKE") { Some(self.string()?) } else { None };
+            return Ok(Statement::ShowTriggers(like));
+        }
+        if self.eat_kw("ERRORS") || self.eat_kw("ENGINES") || self.eat_kw("PLUGINS") || self.eat_kw("EVENTS")
         {
             // 中身の無い結果を返すだけ
             from_db(self)?;
@@ -1856,6 +1878,230 @@ impl Parser {
         Ok(s)
     }
 
+    /// CREATE TRIGGER の後
+    fn create_trigger(&mut self) -> Result<Statement> {
+        let if_not_exists = self.opt_if_not_exists()?;
+        let name = self.table_name()?;
+        let timing = if self.eat_kw("BEFORE") {
+            "BEFORE"
+        } else {
+            self.expect_kw("AFTER")?;
+            "AFTER"
+        };
+        let event = if self.eat_kw("INSERT") {
+            "INSERT"
+        } else if self.eat_kw("UPDATE") {
+            "UPDATE"
+        } else {
+            self.expect_kw("DELETE")?;
+            "DELETE"
+        };
+        self.expect_kw("ON")?;
+        let table = self.table_name()?;
+        self.expect_kw("FOR")?;
+        self.expect_kw("EACH")?;
+        self.expect_kw("ROW")?;
+        let order = if self.eat_kw("FOLLOWS") {
+            Some((true, self.ident()?))
+        } else if self.eat_kw("PRECEDES") {
+            Some((false, self.ident()?))
+        } else {
+            None
+        };
+        let from = self.pos;
+        self.routine_depth += 1;
+        let body = self.routine_stmt();
+        self.routine_depth -= 1;
+        let body = vec![body?];
+        let body_text = self.slice(from, self.pos).unwrap_or_default();
+        Ok(Statement::CreateTrigger(Box::new(CreateTrigger {
+            name,
+            if_not_exists,
+            timing: timing.into(),
+            event: event.into(),
+            table,
+            order,
+            body,
+            body_text,
+        })))
+    }
+
+    /// 複合文の中の文を 1 つ（後ろの ; は読まない）
+    fn routine_stmt(&mut self) -> Result<PStmt> {
+        let label = if matches!(self.peek(), Token::Ident(_) | Token::QIdent(_)) && self.peek_at(1) == &Token::Colon {
+            let l = self.ident()?;
+            self.advance();
+            Some(l)
+        } else {
+            None
+        };
+        if self.eat_kw("BEGIN") {
+            let body = self.routine_list(&["END"])?;
+            self.expect_kw("END")?;
+            self.end_label(&label);
+            return Ok(PStmt::Block { label, body });
+        }
+        if self.eat_kw("WHILE") {
+            let cond = self.expr()?;
+            self.expect_kw("DO")?;
+            let body = self.routine_list(&["END"])?;
+            self.expect_kw("END")?;
+            self.expect_kw("WHILE")?;
+            self.end_label(&label);
+            return Ok(PStmt::While { label, cond, body });
+        }
+        if self.eat_kw("REPEAT") {
+            let body = self.routine_list(&["UNTIL"])?;
+            self.expect_kw("UNTIL")?;
+            let until = self.expr()?;
+            self.expect_kw("END")?;
+            self.expect_kw("REPEAT")?;
+            self.end_label(&label);
+            return Ok(PStmt::Repeat { label, body, until });
+        }
+        if self.eat_kw("LOOP") {
+            let body = self.routine_list(&["END"])?;
+            self.expect_kw("END")?;
+            self.expect_kw("LOOP")?;
+            self.end_label(&label);
+            return Ok(PStmt::Loop { label, body });
+        }
+        if label.is_some() {
+            return self.err("BEGIN・WHILE・REPEAT・LOOP");
+        }
+        if self.eat_kw("DECLARE") {
+            if self.is_kw_at(1, "CONDITION") || self.is_kw_at(1, "CURSOR") || self.is_kw("CONTINUE") || self.is_kw("EXIT") || self.is_kw("UNDO") {
+                return Err(DbError::Exec("DECLARE の CONDITION・CURSOR・HANDLER にはまだ対応していません".into()));
+            }
+            let mut names = vec![self.ident()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.ident()?);
+            }
+            let ty = Some(self.column_type()?.0);
+            let default = if self.eat_kw("DEFAULT") { Some(self.expr()?) } else { None };
+            return Ok(PStmt::Declare { names, ty, default });
+        }
+        if self.eat_kw("SET") {
+            let mut v = Vec::new();
+            loop {
+                let target = match self.peek().clone() {
+                    Token::UserVar(u) => {
+                        self.advance();
+                        RTarget::User(u)
+                    }
+                    Token::SysVar(s) => {
+                        self.advance();
+                        RTarget::System(s)
+                    }
+                    _ if (self.is_kw("NEW") || self.is_kw("OLD")) && self.peek_at(1) == &Token::Dot => {
+                        let new = self.is_kw("NEW");
+                        self.advance();
+                        self.advance();
+                        let c = self.ident()?;
+                        if new {
+                            RTarget::New(c)
+                        } else {
+                            RTarget::Old(c)
+                        }
+                    }
+                    _ if self.eat_kw("GLOBAL") || self.eat_kw("SESSION") || self.eat_kw("LOCAL") => RTarget::System(self.ident()?),
+                    _ => RTarget::Name(self.ident()?),
+                };
+                if !self.eat(&Token::Eq) {
+                    self.expect(&Token::Assign)?;
+                }
+                v.push((target, self.expr()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            return Ok(PStmt::Set(v));
+        }
+        if self.eat_kw("IF") {
+            let mut branches = Vec::new();
+            let cond = self.expr()?;
+            self.expect_kw("THEN")?;
+            branches.push((cond, self.routine_list(&["ELSEIF", "ELSE", "END"])?));
+            while self.eat_kw("ELSEIF") {
+                let cond = self.expr()?;
+                self.expect_kw("THEN")?;
+                branches.push((cond, self.routine_list(&["ELSEIF", "ELSE", "END"])?));
+            }
+            let else_ = if self.eat_kw("ELSE") { Some(self.routine_list(&["END"])?) } else { None };
+            self.expect_kw("END")?;
+            self.expect_kw("IF")?;
+            return Ok(PStmt::If { branches, else_ });
+        }
+        if self.eat_kw("CASE") {
+            let operand = if self.is_kw("WHEN") { None } else { Some(self.expr()?) };
+            let mut whens = Vec::new();
+            while self.eat_kw("WHEN") {
+                let w = self.expr()?;
+                self.expect_kw("THEN")?;
+                whens.push((w, self.routine_list(&["WHEN", "ELSE", "END"])?));
+            }
+            let else_ = if self.eat_kw("ELSE") { Some(self.routine_list(&["END"])?) } else { None };
+            self.expect_kw("END")?;
+            self.expect_kw("CASE")?;
+            return Ok(PStmt::Case { operand, whens, else_ });
+        }
+        if self.eat_kw("LEAVE") {
+            return Ok(PStmt::Leave(self.ident()?));
+        }
+        if self.eat_kw("ITERATE") {
+            return Ok(PStmt::Iterate(self.ident()?));
+        }
+        if self.eat_kw("SIGNAL") {
+            self.expect_kw("SQLSTATE")?;
+            self.eat_kw("VALUE");
+            let state = self.string()?;
+            let (mut message, mut errno) = (None, None);
+            if self.eat_kw("SET") {
+                loop {
+                    if self.eat_kw("MESSAGE_TEXT") {
+                        self.expect(&Token::Eq)?;
+                        message = Some(self.expr()?);
+                    } else if self.eat_kw("MYSQL_ERRNO") {
+                        self.expect(&Token::Eq)?;
+                        errno = Some(self.expr()?);
+                    } else {
+                        // CLASS_ORIGIN などは受け取って捨てる
+                        self.ident()?;
+                        self.expect(&Token::Eq)?;
+                        self.expr()?;
+                    }
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            return Ok(PStmt::Signal { state, message, errno });
+        }
+        Ok(PStmt::Sql(Box::new(self.statement()?)))
+    }
+
+    /// 複合文の中の文を、stops のどれかの語まで（それぞれ ; で終わる）
+    fn routine_list(&mut self, stops: &[&str]) -> Result<Vec<PStmt>> {
+        let mut v = Vec::new();
+        while !stops.iter().any(|k| self.is_kw(k)) {
+            if self.peek() == &Token::Eof {
+                return self.err(stops[0]);
+            }
+            v.push(self.routine_stmt()?);
+            self.expect(&Token::Semi)?;
+        }
+        Ok(v)
+    }
+
+    /// END の後のラベル（書いてあれば読む）
+    fn end_label(&mut self, label: &Option<String>) {
+        if let (Some(l), Token::Ident(s) | Token::QIdent(s)) = (label, self.peek().clone())
+            && s.eq_ignore_ascii_case(l)
+        {
+            self.advance();
+        }
+    }
+
     /// INTO @変数, ...（選ぶ列の後か、文の終わり）。INTO OUTFILE・DUMPFILE には対応していない
     fn select_into_vars(&mut self) -> Result<()> {
         if self.depth != 1 {
@@ -1868,13 +2114,15 @@ impl Parser {
         if self.is_kw("OUTFILE") || self.is_kw("DUMPFILE") {
             return Err(DbError::Exec("SELECT ... INTO OUTFILE・DUMPFILE には対応していません（結果はクライアントで保存してください）".into()));
         }
+        // @変数 は「@名前」、複合文の中の DECLARE した変数は「名前」で持つ
         let mut vars = Vec::new();
         loop {
             match self.peek().clone() {
                 Token::UserVar(v) => {
                     self.advance();
-                    vars.push(v);
+                    vars.push(format!("@{v}"));
                 }
+                Token::Ident(_) | Token::QIdent(_) if self.routine_depth > 0 => vars.push(self.ident()?),
                 _ => return self.err("@変数"),
             }
             if !self.eat(&Token::Comma) {

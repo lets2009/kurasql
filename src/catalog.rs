@@ -246,6 +246,25 @@ pub struct Catalog {
     pub role_edges: Vec<RoleEdge>,
     /// 既定のロール（ユーザー名, ホスト, ロール名, ロールのホスト）
     pub default_roles: Vec<(String, String, String, String)>,
+    /// トリガー（同じ表・時・操作のものは、この並びの順に動く）
+    pub triggers: Vec<TriggerMeta>,
+}
+
+/// トリガーの定義
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerMeta {
+    pub name: String,
+    pub table: String,
+    /// BEFORE・AFTER
+    pub timing: String,
+    /// INSERT・UPDATE・DELETE
+    pub event: String,
+    /// 本文（書いたまま。動かすときにこれを読む）
+    pub body: String,
+    /// 作った時刻（マイクロ秒）
+    pub created: i64,
+    /// 作った人（user@host）
+    pub definer: String,
 }
 
 /// シーケンスの定義。いま出せる番号は sequence.rs が別のファイルに持つ（確定・取り消しと関係なく進む）
@@ -469,6 +488,15 @@ impl Catalog {
                 w.str(s);
             }
         }
+        // トリガー（後ろに足した。前の版の hakodb は読み飛ばす）
+        w.u32(self.triggers.len() as u32);
+        for t in &self.triggers {
+            for s in [&t.name, &t.table, &t.timing, &t.event, &t.body] {
+                w.str(s);
+            }
+            w.i64(t.created);
+            w.str(&t.definer);
+        }
         w.0
     }
 
@@ -688,7 +716,17 @@ impl Catalog {
                 default_roles.push((r.str()?, r.str()?, r.str()?, r.str()?));
             }
         }
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles })
+        // トリガー（無ければ読まない）
+        let mut triggers = Vec::new();
+        if (v == VERSION || v12) && r.p < r.b.len() {
+            for _ in 0..r.u32()? {
+                let (name, table, timing, event, body) = (r.str()?, r.str()?, r.str()?, r.str()?, r.str()?);
+                let created = r.i64()?;
+                let definer = r.str()?;
+                triggers.push(TriggerMeta { name, table, timing, event, body, created, definer });
+            }
+        }
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles, triggers })
     }
 }
 

@@ -39,6 +39,7 @@ mod jsontable;
 mod fulltext;
 mod loaddata;
 mod window;
+mod routine;
 pub mod resultmeta;
 pub mod sequence;
 
@@ -80,8 +81,10 @@ pub struct Session {
     pub row_count: i64,
     /// ログインしたユーザー（名前, ホストの型）。None は管理者（何でもできる）
     pub user: Option<(String, String)>,
-    /// CURRENT_USER() に出す名前
+    /// CURRENT_USER() に出す名前（認証に使ったアカウント：ユーザー@ホストの型）
     pub login: String,
+    /// USER()・SESSION_USER() に出す名前（実際の接続元：ユーザー@IP）
+    pub client: String,
     /// 直前の文の警告（SHOW WARNINGS）
     pub warnings: Vec<String>,
     /// 直前の文の情報（OK の返事に付ける。「Records: 2  Duplicates: 0  Warnings: 0」など。MySQL と同じ）
@@ -119,6 +122,7 @@ impl Default for Session {
             row_count: -1,
             user: None,
             login: "root@localhost".into(),
+            client: "root@localhost".into(),
             warnings: Vec::new(),
             info: None,
             txn: txn::TxnState::default(),
@@ -210,6 +214,8 @@ pub struct Database {
     pub session: Session,
     /// シーケンスの番号の置き場（読み手とも共有する）
     seqs: sequence::Shared,
+    /// 読んだトリガーの本文（名前（小文字）→（本文の文字, 読んだ形））
+    trigger_cache: HashMap<String, (String, std::sync::Arc<Vec<ast::PStmt>>)>,
 }
 
 impl Database {
@@ -239,6 +245,7 @@ impl Database {
             db_name,
             session: Session::default(),
             seqs,
+            trigger_cache: HashMap::new(),
         };
         // 前の形式のファイルなら、インデックスを今の形（キーの作り方・ページの形）で作り直す。
         // 落ちた後の掃除がインデックスを触るので、その前に作り直す
@@ -285,6 +292,7 @@ impl Database {
             db_name: r.db_name.clone(),
             session: Session::default(),
             seqs: r.seqs.clone(),
+            trigger_cache: HashMap::new(),
         })
     }
 
@@ -376,7 +384,7 @@ impl Database {
                     None => {
                         let code = server::error_code(&DbError::Exec(m.clone())).0;
                         // IF EXISTS・IF NOT EXISTS で何もしなかったことは Note（MySQL と同じ）
-                        let level = if matches!(code, 1050 | 1051) { "Note" } else { "Warning" };
+                        let level = if matches!(code, 1050 | 1051 | 1359 | 1360) { "Note" } else { "Warning" };
                         vec![Value::Text(level.into()), Value::Int(code as i64), Value::Text(m.clone())]
                     }
                 })

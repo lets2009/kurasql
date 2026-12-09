@@ -329,6 +329,14 @@ impl Database {
             Statement::ShowCreateSequence(n) => vec![need("ANY", n)],
             Statement::Describe(t) | Statement::ShowColumns(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
+            Statement::CreateTrigger(ct) => vec![need("TRIGGER", &ct.table)],
+            Statement::DropTrigger { name, .. } => {
+                let n = name.rsplit('.').next().unwrap_or(name);
+                match self.catalog.triggers.iter().find(|t| t.name.eq_ignore_ascii_case(n)) {
+                    Some(t) => vec![need("TRIGGER", &t.table)],
+                    None => vec![global("TRIGGER")],
+                }
+            }
             Statement::Maintain { op, tables } if tables.is_empty() => vec![global(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" })],
             Statement::Maintain { op, tables } => tables.iter().map(|t| need(if op == "OPTIMIZE" { "INSERT" } else { "SELECT" }, t)).collect(),
             // 見せる範囲・止めてよい接続は、中で権限を見て決める
@@ -498,7 +506,8 @@ impl Database {
         }
         for (p, t) in self.required(st) {
             if !self.has_priv(&p, t.as_deref()) && !t.as_deref().is_some_and(|t| self.covered_by_columns(st, &p, t)) {
-                let who = &self.session.login;
+                // MySQL と同じく、実際の接続元で出す
+                let who = &self.session.client;
                 return match t {
                     Some(t) => exec_err(format!("権限がありません：{p} command denied to user {who} for table '{t}'")),
                     None => exec_err(format!("権限がありません：{p} の権限が必要です（ユーザー {who}）")),

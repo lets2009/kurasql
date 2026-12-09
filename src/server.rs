@@ -424,7 +424,23 @@ impl<'a> Cursor<'a> {
 }
 
 /// hakodb のエラーを MySQL のエラー番号と SQLSTATE に
-pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
+/// SIGNAL の SQLSTATE（5 文字）を 'static にする（種類は少ないので覚えておく）
+fn intern_state(s: &str) -> &'static str {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut v = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = v.iter().find(|x| **x == s) {
+        return x;
+    }
+    if v.len() >= 256 {
+        return "HY000";
+    }
+    let x: &'static str = Box::leak(s.to_string().into_boxed_str());
+    v.push(x);
+    x
+}
+
+/// エラーに当たる MySQL のエラー番号と SQLSTATE
+pub fn error_code(e: &DbError) -> (u16, &'static str) {
     let m = e.to_string();
     let has = |a: &str| m.contains(a);
     match e {
@@ -434,8 +450,19 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Deadlock => (1213, "40001"),
         DbError::Interrupted { timeout: false } => (1317, "70100"),
         DbError::Interrupted { timeout: true } => (3024, "HY000"),
+        DbError::Signal { code, state, .. } => (*code, intern_state(state)),
         DbError::Exec(_) => {
-            if has("Misplaced INTO clause") {
+            if has("in stored function/trigger because it is already used by statement") {
+                (1442, "HY000")
+            } else if has("Trigger already exists") {
+                (1359, "HY000")
+            } else if has("Trigger does not exist") {
+                (1360, "HY000")
+            } else if has("Updating of NEW row is not allowed") || has("Updating of OLD row is not allowed") {
+                (1362, "HY000")
+            } else if has("There is no NEW row") || has("There is no OLD row") {
+                (1363, "HY000")
+            } else if has("Misplaced INTO clause") {
                 (3954, "HY000")
             } else if has("Unknown table '") {
                 (1051, "42S02")
@@ -1083,13 +1110,16 @@ impl Conn {
             return Ok(false);
         }
         match &acct {
+            // CURRENT_USER() は認証に使ったアカウント、USER() は実際の接続元（MySQL と同じ）
             None => {
                 self.session.user = None;
-                self.session.login = format!("{user}@{}", if self.peer == "127.0.0.1" || self.peer == "::1" { "localhost" } else { &self.peer });
+                self.session.login = format!("{user}@%");
+                self.session.client = format!("{user}@{}", if self.peer == "127.0.0.1" || self.peer == "::1" { "localhost" } else { &self.peer });
             }
             Some(a) => {
                 self.session.user = Some((a.name.clone(), a.host.clone()));
                 self.session.login = format!("{}@{}", a.name, a.host);
+                self.session.client = format!("{}@{}", a.name, if self.peer == "127.0.0.1" || self.peer == "::1" { "localhost" } else { &self.peer });
             }
         }
         if let Some(d) = db_name.filter(|d| !d.is_empty()) {

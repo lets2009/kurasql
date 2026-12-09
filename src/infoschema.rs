@@ -148,6 +148,7 @@ pub(crate) struct DynVars {
     redo_bytes: u64,
     dirty_bytes: usize,
     login: String,
+    client: String,
     in_txn: bool,
     isolation: &'static str,
     /// CURRENT_ROLE()（有効なロール。無ければ NONE）
@@ -171,6 +172,7 @@ impl DynVars {
             "innodb_redo_log_capacity" => Value::Int(self.redo_bytes as i64),
             "hakodb_dirty_limit" => Value::Int(self.dirty_bytes as i64),
             "current_user" => t(&self.login),
+            "session_user" => t(&self.client),
             "in_transaction" => Value::Int(self.in_txn as i64),
             "transaction_isolation" | "tx_isolation" => t(self.isolation),
             "current_role" => t(&self.current_role),
@@ -214,6 +216,7 @@ impl Database {
             redo_bytes: self.pager.checkpoint_bytes() * 2,
             dirty_bytes: self.pager.unflushed_max() * crate::pager::PAGE_SIZE,
             login: self.session.login.clone(),
+            client: self.session.client.clone(),
             in_txn: self.session.txn.in_txn,
             isolation: crate::txn::isolation_name(self.session.isolation),
             current_role: self.current_role_text(),
@@ -736,7 +739,12 @@ impl Database {
             "files" => cols(&["FILE_ID", "FILE_NAME", "FILE_TYPE", "TABLESPACE_NAME", "LOGFILE_GROUP_NAME", "TOTAL_EXTENTS", "INITIAL_SIZE", "ENGINE", "EXTRA"]),
             "column_statistics" => cols(&["SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "HISTOGRAM"]),
             "routines" => cols(&["ROUTINE_SCHEMA", "ROUTINE_NAME", "ROUTINE_TYPE", "DATA_TYPE", "ROUTINE_DEFINITION"]),
-            "triggers" => cols(&["TRIGGER_SCHEMA", "TRIGGER_NAME", "EVENT_MANIPULATION", "EVENT_OBJECT_TABLE", "ACTION_STATEMENT"]),
+            "triggers" => {
+                let (h, r) = self.info_schema_triggers();
+                // 権限の無い表のトリガーは見せない
+                rows.extend(r.into_iter().filter(|r| self.can_see(&r[6].to_string())));
+                h
+            }
             "partitions" => cols(&["TABLE_SCHEMA", "TABLE_NAME", "PARTITION_NAME", "TABLE_ROWS"]),
             "events" => cols(&["EVENT_SCHEMA", "EVENT_NAME"]),
             "processlist" => {

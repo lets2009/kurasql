@@ -17,6 +17,8 @@ pub enum DbError {
     Deadlock,
     /// 実行中の文を止めた（KILL。timeout なら max_execution_time を超えた）
     Interrupted { timeout: bool },
+    /// SIGNAL で起こしたエラー（番号・SQLSTATE・文は書いたとおり）
+    Signal { code: u16, state: String, msg: String },
 }
 
 impl fmt::Display for DbError {
@@ -29,6 +31,7 @@ impl fmt::Display for DbError {
             DbError::LockWait(t) => write!(f, "ほかのトランザクション（{t}）が行を使っています。終わるのを待ってやり直してください"),
             DbError::Deadlock => write!(f, "デッドロックになったので、このトランザクションを取り消しました（やり直してください）"),
             DbError::Interrupted { timeout: false } => write!(f, "Query execution was interrupted（KILL で止められました）"),
+            DbError::Signal { msg, .. } => write!(f, "{msg}"),
             DbError::Interrupted { timeout: true } => {
                 write!(f, "Query execution was interrupted, maximum statement execution time exceeded（max_execution_time を超えたので止めました）")
             }

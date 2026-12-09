@@ -271,6 +271,8 @@ fn main() {
     let mut lines = stdin.lock();
     let mut buf = String::new();
     let mut ok_all = true;
+    // 文の区切り（DELIMITER // で変える。BEGIN ... END の本文に ; を書くため。mysql コマンドと同じ）
+    let mut delim = String::from(";");
     loop {
         if interactive {
             let prompt = match (buf.trim().is_empty(), db.in_transaction()) {
@@ -300,10 +302,21 @@ fn main() {
                 print_help();
                 continue;
             }
+            let lt = line.trim();
+            if lt.len() > 9 && lt[..9].eq_ignore_ascii_case("DELIMITER") && lt.as_bytes()[9].is_ascii_whitespace() {
+                delim = lt[9..].trim().to_string();
+                continue;
+            }
         }
         buf.push_str(&line);
-        if statement_complete(&buf) {
-            ok_all &= run_sql(&mut db, &buf, interactive);
+        if delim == ";" {
+            if statement_complete(&buf) {
+                ok_all &= run_sql(&mut db, &buf, interactive);
+                buf.clear();
+            }
+        } else if let Some(body) = buf.trim_end().strip_suffix(delim.as_str()) {
+            let body = body.to_string();
+            ok_all &= run_sql(&mut db, &body, interactive);
             buf.clear();
         }
     }

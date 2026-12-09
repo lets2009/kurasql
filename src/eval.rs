@@ -2437,9 +2437,9 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         "ROW_COUNT" => Ok(Value::Int(ROW_COUNT.with(|c| c.get()))),
         "FOUND_ROWS" => Ok(Value::Int(FOUND_ROWS.with(|c| c.get()))),
         "VERSION" => Ok(crate::infoschema::sys_var("version").unwrap_or(Value::Null)),
-        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
-            Ok(crate::infoschema::sys_var("current_user").unwrap_or(Value::Text("root@localhost".into())))
-        }
+        "CURRENT_USER" => Ok(crate::infoschema::sys_var("current_user").unwrap_or(Value::Text("root@localhost".into()))),
+        // USER() などは実際の接続元（CURRENT_USER() はアカウント。MySQL と同じ）
+        "USER" | "SESSION_USER" | "SYSTEM_USER" => Ok(crate::infoschema::sys_var("session_user").unwrap_or(Value::Text("root@localhost".into()))),
         "CONNECTION_ID" => Ok(crate::infoschema::sys_var("pseudo_thread_id").unwrap_or(Value::Int(0))),
         "CURRENT_ROLE" => Ok(crate::infoschema::sys_var("current_role").unwrap_or(Value::Text("NONE".into()))),
         "LAST_INSERT_ID" => Ok(Value::Int(LAST_INSERT_ID.with(|c| c.get()))),

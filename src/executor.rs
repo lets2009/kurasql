@@ -1215,6 +1215,10 @@ impl Database {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(*ct),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, if_exists),
+            Statement::CreateTrigger(ct) => self.create_trigger(*ct),
+            Statement::DropTrigger { name, if_exists } => self.drop_trigger(&name, if_exists),
+            Statement::ShowTriggers(like) => self.show_triggers(like.as_deref()),
+            Statement::ShowCreateTrigger(name) => self.show_create_trigger(&name),
             Statement::Insert(ins) => self.insert(*ins),
             Statement::Set(items) => self.set_vars(items),
             Statement::Use(db) => self.use_database(&db),
@@ -1242,12 +1246,17 @@ impl Database {
                     return exec_err("Result consisted of more than one row");
                 }
                 match rows.first() {
-                    Some(r) => crate::eval::USER_VARS.with(|m| {
-                        let mut m = m.borrow_mut();
+                    Some(r) => {
                         for (v, x) in vars.iter().zip(r) {
-                            m.insert(v.to_lowercase(), x.clone());
+                            match v.strip_prefix('@') {
+                                Some(u) => crate::eval::USER_VARS.with(|m| {
+                                    m.borrow_mut().insert(u.to_lowercase(), x.clone());
+                                }),
+                                // 複合文の中の DECLARE した変数
+                                None => crate::routine::set_local(v, x.clone())?,
+                            }
                         }
-                    }),
+                    }
                     // 0 行なら変数は変えずに警告（MySQL と同じ）
                     None => crate::eval::push_warning("No data - zero rows fetched, selected, or processed".into()),
                 }
@@ -1522,6 +1531,25 @@ impl Database {
                 }
             }
             let assigned: Vec<usize> = mine.iter().map(|(_, c)| *c).collect();
+            if self.has_triggers(ti, "UPDATE") {
+                // トリガーのある表は 1 行ずつ：BEFORE → 書き換え → AFTER
+                for (r, nv) in changes {
+                    let mut nv = nv;
+                    self.fire_triggers(ti, "BEFORE", "UPDATE", Some(&r.vals), Some(&mut nv))?;
+                    let nv = check_row(&self.catalog.tables[ti], nv)?;
+                    if nv == r.vals {
+                        continue;
+                    }
+                    let old = r.vals.clone();
+                    let mut ch = vec![(r, nv)];
+                    self.apply_on_update(ti, &assigned, &mut ch)?;
+                    let mut new = ch[0].1.clone();
+                    self.apply_updates(ti, ch, ts, 0)?;
+                    total += 1;
+                    self.fire_triggers(ti, "AFTER", "UPDATE", Some(&old), Some(&mut new))?;
+                }
+                continue;
+            }
             self.apply_on_update(ti, &assigned, &mut changes)?;
             total += changes.len();
             self.apply_updates(ti, changes, ts, 0)?;
@@ -1559,7 +1587,16 @@ impl Database {
                 }
             }
             total += hits.len();
-            self.delete_rows(ti, hits, ts, 0)?;
+            if self.has_triggers(ti, "DELETE") {
+                for r in hits {
+                    let old = r.vals.clone();
+                    self.fire_triggers(ti, "BEFORE", "DELETE", Some(&old), None)?;
+                    self.delete_rows(ti, vec![r], ts, 0)?;
+                    self.fire_triggers(ti, "AFTER", "DELETE", Some(&old), None)?;
+                }
+            } else {
+                self.delete_rows(ti, hits, ts, 0)?;
+            }
         }
         self.catalog.save(&mut self.pager)?;
         Ok(Output::Affected(total))
@@ -1692,6 +1729,10 @@ impl Database {
         let mut affected = 0;
         let mut dups = 0;
         let plain = !mode.replace && !mode.ignore && mode.on_dup.is_none();
+        // トリガー（無い表は今までどおり）
+        let trig_ins = self.has_triggers(ti, "INSERT");
+        let trig_upd = mode.on_dup.is_some() && self.has_triggers(ti, "UPDATE");
+        let trig_del = mode.replace && self.has_triggers(ti, "DELETE");
         for (ri, row) in rows.into_iter().enumerate() {
             if row.len() != targets.len() {
                 return exec_err(format!("{} 行目：値の数（{}）が列の数（{}）と合いません", ri + 1, row.len(), targets.len()));
@@ -1701,7 +1742,20 @@ impl Database {
                 vals[ci] = v;
             }
             let mut row_id = None;
-            let full = self.complete_row(ti, vals, &mut row_id)?;
+            let mut full = self.complete_row(ti, vals, &mut row_id)?;
+            if trig_ins {
+                // BEFORE INSERT は NEW を書き換えられる。書き換えた値も型・NOT NULL などを確かめ直す。
+                // 振った AUTO_INCREMENT の番号は、BEFORE の間は 0 に見せる（MySQL と同じ。トリガーが入れなければ戻す）
+                let ai = if row_id.is_some() { self.catalog.tables[ti].columns.iter().position(|c| c.auto_increment) } else { None };
+                let generated = ai.map(|i| std::mem::replace(&mut full[i], Value::Int(0)));
+                self.fire_triggers(ti, "BEFORE", "INSERT", None, Some(&mut full))?;
+                if let (Some(i), Some(g)) = (ai, generated)
+                    && matches!(full[i], Value::Int(0) | Value::Null)
+                {
+                    full[i] = g;
+                }
+                full = check_row(&self.catalog.tables[ti], full)?;
+            }
             let conflicts = if plain { Vec::new() } else { self.find_conflicts(ti, &full)? };
             if conflicts.is_empty() {
                 if mode.ignore
@@ -1717,6 +1771,9 @@ impl Database {
                     first_id = row_id;
                 }
                 affected += 1;
+                if trig_ins {
+                    self.fire_triggers(ti, "AFTER", "INSERT", None, Some(&mut full.clone()))?;
+                }
             } else if let Some((alias, assigns)) = &mode.on_dup {
                 // ON DUPLICATE KEY UPDATE：ぶつかった行を書き換える
                 dups += 1;
@@ -1730,25 +1787,46 @@ impl Database {
                     self.resolve_subqueries(&mut e, &scope)?;
                     nr[*ci] = eval(&e, &Ctx::row(&scope, &target.vals, None))?;
                 }
-                let nr = check_row(&t, nr)?;
+                let mut nr = check_row(&t, nr)?;
+                if trig_upd {
+                    self.fire_triggers(ti, "BEFORE", "UPDATE", Some(&target.vals), Some(&mut nr))?;
+                    nr = check_row(&t, nr)?;
+                }
                 if nr != target.vals {
                     let assigned: Vec<usize> = assigns.iter().map(|(i, _)| *i).collect();
+                    let old = target.vals.clone();
                     let mut changes = vec![(target, nr)];
                     self.apply_on_update(ti, &assigned, &mut changes)?;
+                    let mut new = changes[0].1.clone();
                     self.apply_updates(ti, changes, ts, 0)?;
                     affected += 2;
+                    if trig_upd {
+                        self.fire_triggers(ti, "AFTER", "UPDATE", Some(&old), Some(&mut new))?;
+                    }
                 }
             } else if mode.replace {
                 // REPLACE：ぶつかった行を消してから入れる
                 dups += 1;
                 affected += conflicts.len();
-                self.delete_rows(ti, conflicts, ts, 0)?;
+                if trig_del {
+                    for c in conflicts {
+                        let old = c.vals.clone();
+                        self.fire_triggers(ti, "BEFORE", "DELETE", Some(&old), None)?;
+                        self.delete_rows(ti, vec![c], ts, 0)?;
+                        self.fire_triggers(ti, "AFTER", "DELETE", Some(&old), None)?;
+                    }
+                } else {
+                    self.delete_rows(ti, conflicts, ts, 0)?;
+                }
                 self.put_version(ti, ts, &full)?;
                 self.check_fk_child(ti, &full)?;
                 if first_id.is_none() {
                     first_id = row_id;
                 }
                 affected += 1;
+                if trig_ins {
+                    self.fire_triggers(ti, "AFTER", "INSERT", None, Some(&mut full.clone()))?;
+                }
             }
             else {
                 // INSERT IGNORE でぶつかった行は入れない
@@ -2179,6 +2257,45 @@ impl Database {
         let info = |db: &mut Self, changed: usize| {
             db.session.info = Some(format!("Rows matched: {matched}  Changed: {changed}  Warnings: {}", crate::eval::warning_count()));
         };
+        if self.has_triggers(ti, "UPDATE") {
+            // トリガーのある表は 1 行ずつ：BEFORE（NEW を書き換えられる）→ 書き換え → AFTER（MySQL と同じ順）
+            let ts = self.write_ts();
+            let mut n = 0;
+            for (r, nr) in planned {
+                let mut nr = match check_row(&self.catalog.tables[ti], nr) {
+                    Ok(nr) => nr,
+                    Err(DbError::Exec(m)) if ignore => {
+                        crate::eval::push_warning(m);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.fire_triggers(ti, "BEFORE", "UPDATE", Some(&r.vals), Some(&mut nr))?;
+                let nr = check_row(&self.catalog.tables[ti], nr)?;
+                if nr == r.vals {
+                    // 変わらない行は書き換えないが、AFTER UPDATE は動く（MySQL と同じ）
+                    let old = r.vals.clone();
+                    self.fire_triggers(ti, "AFTER", "UPDATE", Some(&old), Some(&mut old.clone()))?;
+                    continue;
+                }
+                let old = r.vals.clone();
+                let mut ch = vec![(r, nr)];
+                self.apply_on_update(ti, &assigned, &mut ch)?;
+                let mut new = ch[0].1.clone();
+                if ignore {
+                    if self.try_row(|db| db.apply_updates(ti, ch, ts, 0))?.is_none() {
+                        continue;
+                    }
+                } else {
+                    self.apply_updates(ti, ch, ts, 0)?;
+                }
+                n += 1;
+                self.fire_triggers(ti, "AFTER", "UPDATE", Some(&old), Some(&mut new))?;
+            }
+            self.catalog.save(&mut self.pager)?;
+            info(self, n);
+            return Ok(Output::Affected(n));
+        }
         for (r, nr) in planned {
             // 型をそろえてから、変わったかどうかを見る
             let nr = match check_row(&self.catalog.tables[ti], nr) {
@@ -2249,7 +2366,24 @@ impl Database {
             return Ok(Output::Affected(0));
         }
         let ts = self.write_ts();
-        let n = if ignore {
+        let n = if self.has_triggers(ti, "DELETE") {
+            // トリガーのある表は 1 行ずつ：BEFORE → 削除 → AFTER（MySQL と同じ順）
+            let mut n = 0;
+            for r in hits {
+                let old = r.vals.clone();
+                self.fire_triggers(ti, "BEFORE", "DELETE", Some(&old), None)?;
+                if ignore {
+                    if self.try_row(|db| db.delete_rows(ti, vec![r], ts, 0))?.is_none() {
+                        continue;
+                    }
+                } else {
+                    self.delete_rows(ti, vec![r], ts, 0)?;
+                }
+                n += 1;
+                self.fire_triggers(ti, "AFTER", "DELETE", Some(&old), None)?;
+            }
+            n
+        } else if ignore {
             // 外部キーで消せない行（RESTRICT）は飛ばす
             let mut n = 0;
             for r in hits {

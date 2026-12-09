@@ -20,6 +20,8 @@ pub enum Token {
     LParen,
     RParen,
     Comma,
+    /// : （ラベル）
+    Colon,
     Semi,
     Star,
     Plus,
@@ -98,6 +100,7 @@ impl fmt::Display for Token {
             Token::UserVar(v) => write!(f, "@{v}"),
             Token::SysVar(v) => write!(f, "@@{v}"),
             Token::Assign => f.write_str(":="),
+            Token::Colon => f.write_str(":"),
             Token::Param => f.write_str("?"),
             Token::Eof => f.write_str("文の終わり"),
             Token::Hint(h) => write!(f, "/*+ {h} */"),
@@ -267,6 +270,12 @@ pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
         if c == ':' && at(i + 1) == '=' {
             out.push(Token::Assign);
             i += 2;
+            continue;
+        }
+        // ラベル（名前: BEGIN ... END 名前）
+        if c == ':' {
+            out.push(Token::Colon);
+            i += 1;
             continue;
         }
         if c == '?' {
