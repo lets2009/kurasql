@@ -60,7 +60,7 @@ impl Column {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IndexMeta {
     pub name: String,
     /// 列の位置（複数列なら左から）
@@ -68,6 +68,28 @@ pub struct IndexMeta {
     pub unique: bool,
     /// B+木の根のページ
     pub root: PageId,
+    /// 列ごとの前の部分の長さ（name(10) の 10。0 は全部）。表示のためだけで、キーは値の全部で作る
+    pub prefix: Vec<u32>,
+    /// 列ごとの DESC（表示のためだけ）
+    pub desc: Vec<bool>,
+}
+
+impl IndexMeta {
+    pub fn prefix_of(&self, k: usize) -> u32 {
+        self.prefix.get(k).copied().unwrap_or(0)
+    }
+    pub fn desc_of(&self, k: usize) -> bool {
+        self.desc.get(k).copied().unwrap_or(false)
+    }
+}
+
+/// 構文の段階でインデックスの列名に付けた印（name\u{1}10\u{1}D）を分ける：(名前, 前の部分の長さ, DESC か)
+pub fn split_index_col(s: &str) -> (&str, u32, bool) {
+    let mut it = s.split('\u{1}');
+    let name = it.next().unwrap_or(s);
+    let len = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let desc = it.next() == Some("D");
+    (name, len, desc)
 }
 
 /// FULLTEXT インデックス（語 → 行 の B+木）
@@ -538,6 +560,23 @@ impl Catalog {
             w.i64(r.created);
             w.str(&r.definer);
         }
+        // インデックスの前の部分の長さと DESC（後ろに足した。前の版の hakodb は読み飛ばす）
+        let marked: Vec<(&TableMeta, &IndexMeta)> = self
+            .tables
+            .iter()
+            .flat_map(|t| t.indexes.iter().map(move |ix| (t, ix)))
+            .filter(|(_, ix)| ix.prefix.iter().any(|p| *p > 0) || ix.desc.iter().any(|d| *d))
+            .collect();
+        w.u32(marked.len() as u32);
+        for (t, ix) in marked {
+            w.str(&t.name);
+            w.str(&ix.name);
+            w.u32(ix.columns.len() as u32);
+            for k in 0..ix.columns.len() {
+                w.u32(ix.prefix_of(k));
+                w.u8(ix.desc_of(k) as u8);
+            }
+        }
         w.0
     }
 
@@ -623,6 +662,7 @@ impl Catalog {
                     columns: cols,
                     unique,
                     root,
+                    ..Default::default()
                 });
             }
             let nch = r.u32()?;
@@ -778,6 +818,22 @@ impl Catalog {
                 let definer = r.str()?;
                 let characteristics = if ch.is_empty() { Vec::new() } else { ch.split('\u{1}').map(String::from).collect() };
                 routines.push(RoutineMeta { name, function, params, returns, characteristics, comment, body, created, definer });
+            }
+        }
+        if (v == VERSION || v12) && r.p < r.b.len() {
+            for _ in 0..r.u32()? {
+                let (tn, iname) = (r.str()?, r.str()?);
+                let n = r.u32()? as usize;
+                let mut prefix = Vec::with_capacity(n);
+                let mut desc = Vec::with_capacity(n);
+                for _ in 0..n {
+                    prefix.push(r.u32()?);
+                    desc.push(r.u8()? != 0);
+                }
+                if let Some(ix) = tables.iter_mut().find(|t| t.name == tn).and_then(|t| t.indexes.iter_mut().find(|ix| ix.name == iname)) {
+                    ix.prefix = prefix;
+                    ix.desc = desc;
+                }
             }
         }
         Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles, triggers, routines })

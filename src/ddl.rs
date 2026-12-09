@@ -287,7 +287,12 @@ fn rename_in_expr(text: &str, old: &str, new: &str) -> Result<String> {
 /// 列の番号が変わったとき、インデックス・外部キーの列の番号を直す（None は消えた列）
 fn remap_columns(t: &mut TableMeta, f: impl Fn(usize) -> Option<usize>) {
     for ix in &mut t.indexes {
-        ix.columns = ix.columns.iter().filter_map(|&c| f(c)).collect();
+        // 前の部分の長さ・DESC も残った列に合わせる
+        let kept: Vec<(usize, u32, bool)> = ix.columns.iter().enumerate().filter_map(|(k, &c)| f(c).map(|n| (n, ix.prefix_of(k), ix.desc_of(k)))).collect();
+        let marked = !ix.prefix.is_empty() || !ix.desc.is_empty();
+        ix.columns = kept.iter().map(|x| x.0).collect();
+        ix.prefix = if marked { kept.iter().map(|x| x.1).collect() } else { Vec::new() };
+        ix.desc = if marked { kept.iter().map(|x| x.2).collect() } else { Vec::new() };
     }
     t.indexes.retain(|ix| !ix.columns.is_empty());
     for ft in &mut t.fulltext {
@@ -310,9 +315,21 @@ fn position(t: &TableMeta, pos: &ColumnPos) -> Result<usize> {
 impl Database {
     /// 表の制約を 1 つ足す（インデックスは root = 0 で足し、後で fill_new_indexes が作る）
     fn apply_constraint(&self, t: &mut TableMeta, c: TableConstraint) -> Result<()> {
+        // 列名に付いた印（前の部分の長さ・DESC）を分ける
+        let marks = |names: &[String]| -> (Vec<u32>, Vec<bool>) {
+            let v: Vec<(u32, bool)> = names.iter().map(|n| {
+                let (_, l, d) = crate::catalog::split_index_col(n);
+                (l, d)
+            }).collect();
+            if v.iter().all(|(l, d)| *l == 0 && !*d) {
+                return (Vec::new(), Vec::new());
+            }
+            v.into_iter().unzip()
+        };
         let cols = |t: &TableMeta, names: &[String]| -> Result<Vec<usize>> {
             let mut v = Vec::new();
             for n in names {
+                let n = crate::catalog::split_index_col(n).0;
                 let i = t.col_index(n).ok_or_else(|| DbError::Exec(format!("列 {n} は表 {} にありません", t.name)))?;
                 if v.contains(&i) {
                     return exec_err(format!("列 {n} が 2 回書かれています"));
@@ -332,7 +349,8 @@ impl Database {
                     t.columns[i].primary_key = true;
                     t.columns[i].not_null = true;
                 }
-                t.indexes.insert(0, IndexMeta { name: PRIMARY.into(), columns: cs, unique: true, root: 0 });
+                let (prefix, desc) = marks(&names);
+                t.indexes.insert(0, IndexMeta { name: PRIMARY.into(), columns: cs, unique: true, root: 0, prefix, desc });
             }
             ConstraintKind::Unique { index, columns } | ConstraintKind::Index { index, columns } => {
                 let unique = is_unique;
@@ -342,7 +360,8 @@ impl Database {
                     return exec_err("インデックス名 PRIMARY は主キーにしか使えません");
                 }
                 let name = free_index_name(t, &base);
-                t.indexes.push(IndexMeta { name, columns: cs, unique, root: 0 });
+                let (prefix, desc) = marks(&columns);
+                t.indexes.push(IndexMeta { name, columns: cs, unique, root: 0, prefix, desc });
             }
             ConstraintKind::Fulltext { index, columns } => {
                 let cs = cols(t, &columns)?;
@@ -390,7 +409,7 @@ impl Database {
                 // 子の側にもインデックスを作る（MySQL と同じ）
                 if t.index_on(&cs).is_none() {
                     let iname = free_index_name(t, &name);
-                    t.indexes.push(IndexMeta { name: iname, columns: cs.clone(), unique: false, root: 0 });
+                    t.indexes.push(IndexMeta { name: iname, columns: cs.clone(), unique: false, root: 0, ..Default::default() });
                 }
                 t.fks.push(ForeignKey {
                     name,
@@ -529,13 +548,24 @@ impl Database {
         constraints.extend(ct.constraints);
         let mut select_rows = None;
         if let Some(q) = ct.as_select {
+            // 表の列をそのまま選んだ列は、元の列の型と NOT NULL を引き継ぐ（MySQL と同じ）。式は値から決める
+            let origins = self.statement_origins(&crate::ast::Statement::Select(q.clone()));
             let (h, rows) = self.query(*q)?;
             for (k, hn) in h.iter().enumerate() {
                 if columns.iter().any(|c| c.name.eq_ignore_ascii_case(hn)) {
                     continue;
                 }
-                let (ty, info) = infer_type(rows.iter().map(|r| &r[k]));
-                columns.push(Column::new(hn, ty, info));
+                match origins.get(k).filter(|_| origins.len() == h.len()).cloned().flatten() {
+                    Some(o) => {
+                        let mut c = Column::new(hn, o.ty, o.info);
+                        c.not_null = o.not_null;
+                        columns.push(c);
+                    }
+                    None => {
+                        let (ty, info) = infer_type(rows.iter().map(|r| &r[k]));
+                        columns.push(Column::new(hn, ty, info));
+                    }
+                }
             }
             select_rows = Some((h, rows));
         }
@@ -576,18 +606,32 @@ impl Database {
 
     fn free_table_storage(&mut self, t: &TableMeta) -> Result<()> {
         heap::free_chain(&mut self.pager, t.first_page)?;
-        for ix in &t.indexes {
-            if ix.root != 0 {
-                btree::free_all(&mut self.pager, ix.root)?;
+        // インデックスのページは、先に全部読めることを確かめてから空きに戻す。
+        // 読めないページがある（壊れた）ときは、途中まで戻すとほかの表のページを戻しかねないので、
+        // どれも戻さずに表だけ消す（ページは使われないまま残る。OPTIMIZE・BACKUP で詰まる）
+        let roots: Vec<crate::pager::PageId> = t
+            .indexes
+            .iter()
+            .map(|ix| ix.root)
+            .chain(t.fulltext.iter().map(|f| f.root))
+            .chain(std::iter::once(t.hist_root))
+            .filter(|r| *r != 0)
+            .collect();
+        let mut pages = Vec::new();
+        for r in roots {
+            if let Err(e) = btree::collect_pages(&mut self.pager, r, &mut pages) {
+                if !matches!(e, DbError::Corrupt(_)) {
+                    return Err(e);
+                }
+                crate::eval::push_warning(format!(
+                    "表 {} のインデックスのページが壊れていたので、インデックスのページは空きに戻さずに消しました（{e}）",
+                    t.name
+                ));
+                return Ok(());
             }
         }
-        for f in &t.fulltext {
-            if f.root != 0 {
-                btree::free_all(&mut self.pager, f.root)?;
-            }
-        }
-        if t.hist_root != 0 {
-            btree::free_all(&mut self.pager, t.hist_root)?;
+        for p in pages {
+            self.pager.free(p)?;
         }
         Ok(())
     }
@@ -785,7 +829,7 @@ impl Database {
             None => String::new(),
         };
         let opt = if v.check_option { " WITH CASCADED CHECK OPTION" } else { "" };
-        let sql = format!("CREATE VIEW {}{cols} AS {}{opt}", quote(&v.name), v.sql);
+        let sql = format!("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW {}{cols} AS {}{opt}", quote(&v.name), v.sql);
         Ok(Output::Rows {
             columns: ["View", "Create View", "character_set_client", "collation_connection"].iter().map(|s| s.to_string()).collect(),
             rows: vec![vec![Value::Text(v.name.clone()), Value::Text(sql), Value::Text("utf8mb4".into()), Value::Text("utf8mb4_0900_ai_ci".into())]],
@@ -1270,10 +1314,14 @@ impl Database {
         }
     }
 
-    fn extra(c: &Column) -> String {
+    pub(crate) fn extra(c: &Column) -> String {
         let mut v = Vec::new();
         if c.auto_increment {
             v.push("auto_increment".to_string());
+        }
+        // 既定値が式（CURRENT_TIMESTAMP・(式)）なら DEFAULT_GENERATED（MySQL 8 と同じ）
+        if c.default.as_deref().is_some_and(|d| !matches!(parse_expr(d), Ok(crate::ast::Expr::Literal(_)))) {
+            v.push("DEFAULT_GENERATED".to_string());
         }
         if let Some(u) = &c.on_update {
             v.push(format!("on update {}", u.trim_end_matches("()")));
@@ -1282,6 +1330,36 @@ impl Database {
             v.push(if c.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_string());
         }
         v.join(" ")
+    }
+
+    /// SHOW FULL COLUMNS：Collation・Privileges・Comment も（MySQL と同じ並び）
+    pub(crate) fn show_columns_full(&self, name: &str, full: bool) -> Result<Output> {
+        if !full {
+            return self.show_columns(name);
+        }
+        let t = &self.catalog.tables[self.table_index(name)?];
+        let rows = t
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                vec![
+                    Value::Text(c.name.clone()),
+                    Value::Text(c.info.display.to_lowercase()),
+                    if c.ty == DataType::Text { Value::Text("utf8mb4_0900_ai_ci".into()) } else { Value::Null },
+                    Value::Text(if c.not_null { "NO" } else { "YES" }.into()),
+                    Value::Text(Self::key_kind(t, i).into()),
+                    Self::default_shown(c),
+                    Value::Text(Self::extra(c)),
+                    Value::Text("select,insert,update,references".into()),
+                    Value::Text(c.comment.clone()),
+                ]
+            })
+            .collect();
+        Ok(Output::Rows {
+            columns: ["Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"].iter().map(|s| s.to_string()).collect(),
+            rows,
+        })
     }
 
     pub(crate) fn show_columns(&self, name: &str) -> Result<Output> {
@@ -1364,9 +1442,9 @@ impl Database {
                     Value::Text(ix.name.clone()),
                     Value::Int(k as i64 + 1),
                     Value::Text(t.columns[c].name.clone()),
-                    Value::Text("A".into()),
+                    Value::Text(if ix.desc_of(k) { "D" } else { "A" }.into()),
                     Value::Null,
-                    Value::Null,
+                    if ix.prefix_of(k) > 0 { Value::Int(ix.prefix_of(k) as i64) } else { Value::Null },
                     Value::Null,
                     Value::Text(if t.columns[c].not_null { "" } else { "YES" }.into()),
                     Value::Text("BTREE".into()),
@@ -1418,7 +1496,7 @@ impl Database {
             }
             match (&c.default, &c.generated) {
                 (_, Some(g)) => l.push_str(&format!(" GENERATED ALWAYS AS ({g}) {}", if c.stored { "STORED" } else { "VIRTUAL" })),
-                (Some(d), _) => l.push_str(&format!(" DEFAULT {}", d.trim_end_matches("()"))),
+                (Some(d), _) => l.push_str(&format!(" DEFAULT {}", show_default(d, c))),
                 (None, _) if !c.not_null && !c.auto_increment => l.push_str(" DEFAULT NULL"),
                 (None, _) => {}
             }
@@ -1434,7 +1512,23 @@ impl Database {
             lines.push(l);
         }
         for ix in &t.indexes {
-            let cols = quote_list(&t.col_names(&ix.columns));
+            // 列ごとに `name`(10)・DESC を付ける（MySQL と同じ形）
+            let cols = ix
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(k, &c)| {
+                    let mut s = quote(&t.columns[c].name);
+                    if ix.prefix_of(k) > 0 {
+                        s.push_str(&format!("({})", ix.prefix_of(k)));
+                    }
+                    if ix.desc_of(k) {
+                        s.push_str(" DESC");
+                    }
+                    s
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             lines.push(if ix.name == PRIMARY {
                 format!("  PRIMARY KEY ({cols})")
             } else if ix.unique {
@@ -1469,14 +1563,13 @@ impl Database {
             lines.push(format!("  CONSTRAINT {} CHECK (({}))", quote(&ch.name), quote_columns(&ch.expr)));
         }
         // ENGINE・照合順序は MySQL に戻せるように InnoDB として出す
+        // AUTO_INCREMENT= は ENGINE の次（MySQL と同じ並び）
+        let ai = if t.auto_inc > 0 { format!(" AUTO_INCREMENT={}", t.auto_inc + 1) } else { String::new() };
         let mut sql = format!(
-            "CREATE TABLE {} (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+            "CREATE TABLE {} (\n{}\n) ENGINE=InnoDB{ai} DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
             quote(&t.name),
             lines.join(",\n")
         );
-        if t.auto_inc > 0 {
-            sql.push_str(&format!(" AUTO_INCREMENT={}", t.auto_inc + 1));
-        }
         if !t.comment.is_empty() {
             sql.push_str(&format!(" COMMENT='{}'", t.comment.replace('\'', "''")));
         }
@@ -1555,5 +1648,24 @@ impl Database {
             columns: vec!["Table".into(), "Create Table".into()],
             rows: vec![vec![Value::Text(q.name.clone()), Value::Text(crate::sequence::create_sql(q))]],
         })
+    }
+}
+
+/// SHOW CREATE TABLE の既定値：数も '0' のように引用符で囲む（MySQL と同じ。DECIMAL は列の桁にそろえる）
+fn show_default(d: &str, c: &Column) -> String {
+    let d = d.trim_end_matches("()");
+    let up = d.to_ascii_uppercase();
+    if up == "TRUE" || up == "FALSE" {
+        return format!("'{}'", (up == "TRUE") as i32);
+    }
+    match crate::value::parse_number(d) {
+        Some(n) if !d.starts_with('\'') => {
+            let shown = match n.coerce(c.ty) {
+                Some(Value::Decimal(x)) => x.rescale(c.info.scale).map(|x| x.to_string()).unwrap_or_else(|| d.to_string()),
+                _ => d.to_string(),
+            };
+            format!("'{shown}'")
+        }
+        _ => d.to_string(),
     }
 }

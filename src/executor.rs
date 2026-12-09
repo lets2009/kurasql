@@ -1321,10 +1321,10 @@ impl Database {
                 self.show_create_view(&name)
             }
             Statement::ShowCreateTable(name) => self.show_create_table(&name),
-            Statement::ShowColumns(name) if self.catalog.views.iter().any(|v| v.name.eq_ignore_ascii_case(&name)) => {
+            Statement::ShowColumns(name, _) if self.catalog.views.iter().any(|v| v.name.eq_ignore_ascii_case(&name)) => {
                 self.show_view_columns(&name)
             }
-            Statement::ShowColumns(name) => self.show_columns(&name),
+            Statement::ShowColumns(name, full) => self.show_columns_full(&name, full),
             Statement::ShowIndex(name) => self.show_index(&name),
             Statement::CreateIndex { name, table, columns, unique } => self.create_index(name, &table, columns, unique),
             Statement::DropIndex { name, table } => self.drop_index(&name, table.as_deref()),

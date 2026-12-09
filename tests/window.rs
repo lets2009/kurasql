@@ -197,7 +197,7 @@ fn views() {
     assert!(err(&mut db, "CREATE VIEW bad AS SELECT nai FROM sales").contains("nai"));
     assert!(err(&mut db, "CREATE VIEW dup AS SELECT id, id FROM sales").contains("2 回"));
     let create = rows(&mut db, "SHOW CREATE VIEW 大口").remove(0).remove(1).to_string();
-    assert!(create.starts_with("CREATE VIEW `大口` (`店`,`合計`) AS SELECT"), "{create}");
+    assert!(create.starts_with("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `大口` (`店`,`合計`) AS SELECT"), "{create}");
     assert_eq!(lines(&mut db, "SHOW FULL TABLES"), vec!["sales|BASE TABLE", "shop_total|VIEW", "大口|VIEW"]);
     assert_eq!(lines(&mut db, "SELECT table_name FROM information_schema.views ORDER BY 1"), vec!["shop_total", "大口"]);
     // 開き直しても残る

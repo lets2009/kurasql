@@ -792,7 +792,7 @@ impl Parser {
             }
             let t = self.table_name()?;
             from_db(self)?;
-            return Ok(Statement::ShowColumns(t));
+            return Ok(Statement::ShowColumns(t, full));
         }
         if self.eat_kw("INDEX") || self.eat_kw("INDEXES") || self.eat_kw("KEYS") {
             if !self.eat_kw("FROM") {
@@ -1386,14 +1386,18 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut v = Vec::new();
         loop {
-            v.push(self.ident()?);
+            // 前の部分の長さ・DESC は名前に印として付ける（catalog::split_index_col で分ける）
+            let mut name = self.ident()?;
+            let mut len = 0;
             if self.eat(&Token::LParen) {
-                self.uint()?;
+                len = self.uint()?;
                 self.expect(&Token::RParen)?;
             }
-            if !self.eat_kw("ASC") {
-                self.eat_kw("DESC");
+            let desc = !self.eat_kw("ASC") && self.eat_kw("DESC");
+            if len > 0 || desc {
+                name = format!("{name}\u{1}{len}\u{1}{}", if desc { "D" } else { "" });
             }
+            v.push(name);
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -1423,7 +1427,7 @@ impl Parser {
     /// REFERENCES 表 (列, ...) [ON DELETE ...] [ON UPDATE ...]
     fn references(&mut self) -> Result<FkRef> {
         let table = self.table_name()?;
-        let columns = self.index_columns()?;
+        let columns: Vec<String> = self.index_columns()?.iter().map(|c| crate::catalog::split_index_col(c).0.to_string()).collect();
         let mut r = FkRef {
             table,
             columns,

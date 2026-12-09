@@ -552,16 +552,7 @@ impl Database {
                                 _ => t(d.trim_end_matches("()")),
                             },
                         };
-                        let mut extra = Vec::new();
-                        if c.auto_increment {
-                            extra.push("auto_increment".to_string());
-                        }
-                        if let Some(u) = &c.on_update {
-                            extra.push(format!("on update {}", u.trim_end_matches("()")));
-                        }
-                        if c.generated.is_some() {
-                            extra.push(if c.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_string());
-                        }
+                        let extra = [crate::Database::extra(c)];
                         let num_prec = match c.ty {
                             DataType::Int => Value::Int(match c.info.int_bits {
                                 8 => 3,
@@ -583,11 +574,18 @@ impl Database {
                             default,
                             t(if c.not_null { "NO" } else { "YES" }),
                             t(&dt),
-                            if text { Value::Int(c.info.len.map(|l| l as i64).unwrap_or(65535)) } else { Value::Null },
-                            if text { Value::Int(c.info.len.map(|l| l as i64 * 4).unwrap_or(65535)) } else { Value::Null },
-                            num_prec,
+                            match char_len(c) {
+                                Some(n) => Value::Int(n),
+                                None => Value::Null,
+                            },
+                            match char_len(c) {
+                                Some(n) if text && (c.info.len.is_some() || !c.info.enums.is_empty()) => Value::Int(n * 4),
+                                Some(n) => Value::Int(n),
+                                None => Value::Null,
+                            },
+                            if dt == "year" { Value::Null } else { num_prec },
                             match c.ty {
-                                DataType::Int => Value::Int(0),
+                                DataType::Int if dt != "year" => Value::Int(0),
                                 DataType::Decimal => Value::Int(c.info.scale as i64),
                                 _ => Value::Null,
                             },
@@ -623,9 +621,9 @@ impl Database {
                                 t(&ix.name),
                                 Value::Int(k as i64 + 1),
                                 t(&tb.columns[c].name),
-                                t("A"),
+                                t(if ix.desc_of(k) { "D" } else { "A" }),
                                 Value::Null,
-                                Value::Null,
+                                if ix.prefix_of(k) > 0 { Value::Int(ix.prefix_of(k) as i64) } else { Value::Null },
                                 Value::Null,
                                 t(if tb.columns[c].not_null { "" } else { "YES" }),
                                 t("BTREE"),
@@ -788,5 +786,25 @@ impl Database {
             other => return exec_err(format!("information_schema.{} はありません", other.trim_start_matches("ps_"))),
         };
         Ok((header, rows))
+    }
+}
+
+/// information_schema.COLUMNS の CHARACTER_MAXIMUM_LENGTH（文字の列とバイトの列。ENUM は一番長い選択肢、SET は全部をつないだ長さ）
+fn char_len(c: &crate::catalog::Column) -> Option<i64> {
+    let up = c.info.display.to_ascii_uppercase();
+    if !c.info.enums.is_empty() {
+        let n = if up.starts_with("SET") {
+            c.info.enums.iter().map(|e| e.chars().count()).sum::<usize>() + c.info.enums.len().saturating_sub(1)
+        } else {
+            c.info.enums.iter().map(|e| e.chars().count()).max().unwrap_or(0)
+        };
+        return Some(n as i64);
+    }
+    match c.ty {
+        DataType::Text | DataType::Blob => Some(c.info.len.map(|l| l as i64).or(c.info.byte_limit().map(|b| b as i64)).unwrap_or(match up.as_str() {
+            "LONGTEXT" | "LONGBLOB" => 4_294_967_295,
+            _ => 65_535,
+        })),
+        _ => None,
     }
 }

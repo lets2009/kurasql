@@ -539,6 +539,8 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (3530, "HY000")
             } else if has("値の数") && has("列の数") {
                 (1136, "21S01")
+            } else if has("の選択肢にありません") {
+                (1265, "01000")
             } else if has("列 ") && has("にありません") {
                 (1054, "42S22")
             } else if has("Operand should contain") {
@@ -575,7 +577,7 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1366, "HY000")
             } else if (has("Incorrect ") && has(" value:")) || has("Truncated incorrect") {
                 (1292, "22007")
-            } else if has("Data truncated") || has("の選択肢にありません") {
+            } else if has("Data truncated") {
                 (1265, "01000")
             } else if has("文字まで") || has("バイトまで") {
                 (1406, "22001")

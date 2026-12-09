@@ -327,7 +327,7 @@ impl Database {
             Statement::AlterSequence { name, .. } => vec![need("ALTER", name)],
             Statement::DropSequence { names, .. } => names.iter().map(|n| need("DROP", n)).collect(),
             Statement::ShowCreateSequence(n) => vec![need("ANY", n)],
-            Statement::Describe(t) | Statement::ShowColumns(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
+            Statement::Describe(t) | Statement::ShowColumns(t, _) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
             Statement::CreateTrigger(ct) => vec![need("TRIGGER", &ct.table)],
             Statement::CreateRoutine(_) => vec![global("CREATE ROUTINE")],

@@ -445,3 +445,26 @@ fn create_like_does_not_share_pages() {
     ok(&mut db, "DROP TABLE src");
     ok(&mut db, "CREATE TABLE again (x INT)");
 }
+
+#[test]
+fn index_prefix_desc_and_ctas_types_are_kept() {
+    let (_f, mut db) = open();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, code CHAR(3) NOT NULL, body TEXT, n INT DEFAULT 0, KEY ix_b (body(20)), KEY ix_n (n DESC, code))").unwrap();
+    let sct = |db: &mut Database, t: &str| match db.execute(&format!("SHOW CREATE TABLE {t}")).unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => rows[0][1].to_string(),
+        _ => panic!(),
+    };
+    let s = sct(&mut db, "p");
+    assert!(s.contains("KEY `ix_b` (`body`(20))"), "{s}");
+    assert!(s.contains("KEY `ix_n` (`n` DESC,`code`)"), "{s}");
+    assert!(s.contains("`n` int DEFAULT '0'"), "{s}");
+    // 列を消しても印は残りの列に合う
+    db.execute("ALTER TABLE p DROP COLUMN code").unwrap();
+    let s = sct(&mut db, "p");
+    assert!(s.contains("KEY `ix_n` (`n` DESC)"), "{s}");
+    // CREATE TABLE ... AS SELECT は元の列の型と NOT NULL を引き継ぐ
+    db.execute("CREATE TABLE q (code CHAR(3) NOT NULL, v INT)").unwrap();
+    db.execute("CREATE TABLE r AS SELECT code, v FROM q").unwrap();
+    let s = sct(&mut db, "r");
+    assert!(s.contains("`code` char(3) NOT NULL") && s.contains("`v` int DEFAULT NULL"), "{s}");
+}

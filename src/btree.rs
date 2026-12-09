@@ -631,6 +631,16 @@ pub fn free_all(pager: &mut Pager, root: PageId) -> Result<()> {
     pager.free(root)
 }
 
+/// 木のページを全部集める（読むだけ。読めないページがあればエラー）
+pub fn collect_pages(pager: &mut Pager, root: PageId, out: &mut Vec<PageId>) -> Result<()> {
+    let node = read(pager, root)?;
+    out.push(root);
+    for &c in &node.children {
+        collect_pages(pager, c, out)?;
+    }
+    Ok(())
+}
+
 /// 木のページ数（information_schema.TABLES の INDEX_LENGTH 用）
 pub fn page_count(pager: &mut Pager, root: PageId) -> Result<i64> {
     if root == 0 {

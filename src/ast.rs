@@ -71,7 +71,8 @@ pub enum Statement {
     ShowTables(bool),
     Describe(String),
     ShowCreateTable(String),
-    ShowColumns(String),
+    /// SHOW [FULL] COLUMNS（FULL なら照合順序・権限・コメントも）
+    ShowColumns(String, bool),
     ShowIndex(String),
     CreateIndex {
         name: String,
@@ -662,7 +663,7 @@ impl Statement {
             | Statement::ShowCreateTrigger(_)
             | Statement::ShowCreateRoutine { .. }
             | Statement::ShowRoutineStatus { .. }
-            | Statement::ShowColumns(_)
+            | Statement::ShowColumns(..)
             | Statement::ShowIndex(_)
             | Statement::Describe(_)
             | Statement::Backup(_)
