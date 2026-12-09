@@ -169,46 +169,96 @@ fn decode_delta(b: &[u8]) -> Result<(usize, Vec<(usize, Value)>)> {
     Ok((ncols, out))
 }
 
-/// 差分の版を元の行に戻す
-fn rebuild_delta(pager: &mut Pager, t: &TableMeta, b: &[u8], depth: usize) -> Result<Vec<Value>> {
-    let (_, until) = times_of(b)?;
-    let (ncols, parts) = decode_delta(b)?;
-    if ncols != t.columns.len() {
-        return Err(DbError::Corrupt("履歴の差分の列の数が表と合いません".into()));
-    }
-    let pk = t.primary().ok_or_else(|| DbError::Corrupt("主キーの無い表に履歴の差分があります".into()))?;
-    let mut key = Vec::with_capacity(pk.columns.len());
-    for c in &pk.columns {
-        key.push(parts.iter().find(|(i, _)| i == c).map(|(_, v)| v.clone()).ok_or_else(|| DbError::Corrupt("履歴の差分に主キーがありません".into()))?);
-    }
-    let mut vals = newer_version(pager, t, &key, until, depth)?;
-    for (i, v) in parts {
-        if let Some(x) = vals.get_mut(i) {
-            *x = v;
-        }
-    }
-    Ok(vals)
+/// 履歴のインデックスのキー：主キー + 版の始まった時刻 + 行の位置
+/// （主キーと時刻で、差分の元になる版を一発で探せる）
+pub(crate) fn hist_key(vals: &[Value], cols: &[usize], since: i64, rid: RowId) -> Vec<u8> {
+    let mut k = key_prefix(vals, cols);
+    btree::encode_value(&Value::Int(since), &mut k);
+    k.extend_from_slice(&rid.page.to_be_bytes());
+    k.extend_from_slice(&rid.slot.to_be_bytes());
+    k
 }
 
-/// 主キーが key で、時刻 since に始まった版の値（差分の元）
-fn newer_version(pager: &mut Pager, t: &TableMeta, key: &[Value], since: i64, depth: usize) -> Result<Vec<Value>> {
-    if depth > 100_000 {
-        return Err(DbError::Corrupt("履歴の差分のつながりが長すぎます".into()));
-    }
-    let pk = t.primary().ok_or_else(|| DbError::Corrupt("主キーがありません".into()))?;
-    let mut rids = index_rids(pager, t, &pk.columns, pk.root, key, &None, &None)?;
-    if t.hist_root != 0 {
-        rids.extend(index_rids(pager, t, &pk.columns, t.hist_root, key, &None, &None)?);
-    }
-    for rid in rids {
-        let Some(b) = heap::get(pager, rid)? else { continue };
-        let (s, _) = times_of(&b)?;
-        if s != since {
-            continue;
+/// 差分から戻した値の覚え（全件読みで同じ版を何度も戻さない）
+pub(crate) type DeltaMemo = std::collections::HashMap<RowId, Vec<Value>>;
+
+/// 主キーが key で、時刻 since に始まった版（差分の元）の（位置, 中身）
+fn version_starting(pager: &mut Pager, t: &TableMeta, key: &[Value], since: i64) -> Result<(RowId, Vec<u8>)> {
+    let pk = t.primary().ok_or_else(|| DbError::Corrupt("主キーの無い表に履歴の差分があります".into()))?;
+    // 今の版（主キーのインデックス）
+    for rid in index_rids(pager, t, &pk.columns, pk.root, key, &None, &None)? {
+        if let Some(b) = heap::get(pager, rid)?
+            && times_of(&b)?.0 == since
+        {
+            return Ok((rid, b));
         }
-        return if is_delta(&b) { rebuild_delta(pager, t, &b, depth + 1) } else { decode_row(&b[16..], t.columns.len()) };
+    }
+    // 終わった版（履歴のインデックスを、主キーと時刻で探す）
+    if t.hist_root != 0 {
+        let mut prefix = Vec::new();
+        for v in key {
+            btree::encode_value(v, &mut prefix);
+        }
+        btree::encode_value(&Value::Int(since), &mut prefix);
+        let mut found = Vec::new();
+        btree::scan_from(pager, t.hist_root, &prefix, |k| {
+            if !k.starts_with(&prefix) {
+                return false;
+            }
+            found.push(btree::rid_of(k));
+            true
+        })?;
+        for rid in found {
+            if let Some(b) = heap::get(pager, rid)?
+                && times_of(&b)?.0 == since
+            {
+                return Ok((rid, b));
+            }
+        }
     }
     Err(DbError::Corrupt(format!("表 {} の履歴の差分の元になる版が見つかりません", t.name)))
+}
+
+/// 差分の版を元の行に戻す。差分のつながりを新しい方へたどり、丸ごとの版（か覚えた版）から順に当てる
+fn rebuild_delta(pager: &mut Pager, t: &TableMeta, rid: RowId, b: &[u8], memo: &mut DeltaMemo) -> Result<Vec<Value>> {
+    if let Some(v) = memo.get(&rid) {
+        return Ok(v.clone());
+    }
+    let pkc = t.primary().map(|p| p.columns.clone()).ok_or_else(|| DbError::Corrupt("主キーの無い表に履歴の差分があります".into()))?;
+    let mut chain: Vec<(RowId, Vec<(usize, Value)>)> = Vec::new();
+    let mut cur = (rid, b.to_vec());
+    let base = loop {
+        if let Some(v) = memo.get(&cur.0) {
+            break v.clone();
+        }
+        if !is_delta(&cur.1) {
+            break decode_row(&cur.1[16..], t.columns.len())?;
+        }
+        let (_, until) = times_of(&cur.1)?;
+        let (ncols, parts) = decode_delta(&cur.1)?;
+        if ncols != t.columns.len() {
+            return Err(DbError::Corrupt("履歴の差分の列の数が表と合いません".into()));
+        }
+        let mut key = Vec::with_capacity(pkc.len());
+        for c in &pkc {
+            key.push(parts.iter().find(|(i, _)| i == c).map(|(_, v)| v.clone()).ok_or_else(|| DbError::Corrupt("履歴の差分に主キーがありません".into()))?);
+        }
+        chain.push((cur.0, parts));
+        if chain.len() > 10_000_000 {
+            return Err(DbError::Corrupt("履歴の差分のつながりが長すぎます".into()));
+        }
+        cur = version_starting(pager, t, &key, until)?;
+    };
+    let mut vals = base;
+    for (r, parts) in chain.into_iter().rev() {
+        for (i, v) in parts {
+            if let Some(x) = vals.get_mut(i) {
+                *x = v;
+            }
+        }
+        memo.insert(r, vals.clone());
+    }
+    Ok(vals)
 }
 
 /// 確定のとき：時刻 ts に終わった版 rid を、同じ主キーで ts に始まった今の版との差分にする。
@@ -241,14 +291,15 @@ pub(crate) fn make_delta(pager: &mut Pager, t: &mut TableMeta, rid: RowId, ts: i
     let Some(newer) = newer else { return Ok(()) };
     let Some(delta) = encode_delta(since, until, &old, &newer, &pk.0) else { return Ok(()) };
     if heap::replace(pager, rid, &delta)? {
-        return Ok(());
+        return heap::note_space(pager, t, rid.page);
     }
     // その場で書き換えられない（長い行を別のページに置いている）：消して入れ直し、履歴のインデックスも付け替える
     heap::delete(pager, rid)?;
+    heap::note_space(pager, t, rid.page)?;
     let nrid = heap::insert(pager, t, &delta)?;
     let mut root = t.hist_root;
-    btree::remove(pager, root, &index_key(&old, &pk.0, rid))?;
-    btree::insert(pager, &mut root, index_key(&old, &pk.0, nrid))?;
+    btree::remove(pager, root, &hist_key(&old, &pk.0, since, rid))?;
+    btree::insert(pager, &mut root, hist_key(&old, &pk.0, since, nrid))?;
     t.hist_root = root;
     Ok(())
 }
@@ -267,12 +318,13 @@ pub(crate) fn expand_deltas(pager: &mut Pager, t: &mut TableMeta) -> Result<()> 
     }
     // 先に全部を戻してから書く（書き換えている途中で、ほかの差分の元を読むため）
     let mut full = Vec::with_capacity(deltas.len());
+    let mut memo = DeltaMemo::new();
     for (rid, b) in &deltas {
-        let r = decode_version_full(pager, t, *rid, b)?;
-        full.push((*rid, encode_version(r.since, r.until, &r.vals), r.vals));
+        let r = decode_version_memo(pager, t, *rid, b, &mut memo)?;
+        full.push((*rid, r.since, encode_version(r.since, r.until, &r.vals), r.vals));
     }
     let pk = t.primary().map(|p| p.columns.clone());
-    for (rid, bytes, vals) in full {
+    for (rid, since, bytes, vals) in full {
         if heap::replace(pager, rid, &bytes)? {
             continue;
         }
@@ -282,8 +334,8 @@ pub(crate) fn expand_deltas(pager: &mut Pager, t: &mut TableMeta) -> Result<()> 
             && t.hist_root != 0
         {
             let mut root = t.hist_root;
-            btree::remove(pager, root, &index_key(&vals, cols, rid))?;
-            btree::insert(pager, &mut root, index_key(&vals, cols, nrid))?;
+            btree::remove(pager, root, &hist_key(&vals, cols, since, rid))?;
+            btree::insert(pager, &mut root, hist_key(&vals, cols, since, nrid))?;
             t.hist_root = root;
         }
     }
@@ -293,7 +345,7 @@ pub(crate) fn expand_deltas(pager: &mut Pager, t: &mut TableMeta) -> Result<()> 
 /// 版の値（差分なら元の行に戻す）。need が false の列は NULL でもよい
 pub(crate) fn version_vals(pager: &mut Pager, t: &TableMeta, b: &[u8], need: Option<&[bool]>) -> Result<Vec<Value>> {
     if is_delta(b) {
-        rebuild_delta(pager, t, b, 0)
+        rebuild_delta(pager, t, RowId { page: 0, slot: 0 }, b, &mut DeltaMemo::new())
     } else {
         crate::value::decode_row_some(&b[16..], t.columns.len(), need)
     }
@@ -301,8 +353,14 @@ pub(crate) fn version_vals(pager: &mut Pager, t: &TableMeta, b: &[u8], need: Opt
 
 /// 版を読む（差分なら元の行に戻す）
 pub(crate) fn decode_version_full(pager: &mut Pager, t: &TableMeta, rid: RowId, b: &[u8]) -> Result<VRow> {
+    decode_version_memo(pager, t, rid, b, &mut DeltaMemo::new())
+}
+
+/// decode_version_full の、戻した値を覚えて使い回す形（たくさんの版をまとめて読むとき）
+pub(crate) fn decode_version_memo(pager: &mut Pager, t: &TableMeta, rid: RowId, b: &[u8], memo: &mut DeltaMemo) -> Result<VRow> {
     let (since, until) = times_of(b)?;
-    Ok(VRow { rid, since, until, vals: version_vals(pager, t, b, None)? })
+    let vals = if is_delta(b) { rebuild_delta(pager, t, rid, b, memo)? } else { decode_row(&b[16..], t.columns.len())? };
+    Ok(VRow { rid, since, until, vals })
 }
 
 
@@ -355,8 +413,9 @@ pub(crate) fn scan_visit(pager: &mut Pager, t: &TableMeta, need: Option<&[bool]>
         }
         f(rid, crate::value::decode_row_some(&bytes[16..], ncols, need)?)
     })?;
+    let mut memo = DeltaMemo::new();
     for (rid, b) in deltas {
-        f(rid, rebuild_delta(pager, t, &b, 0)?)?;
+        f(rid, rebuild_delta(pager, t, rid, &b, &mut memo)?)?;
     }
     Ok(())
 }
@@ -420,8 +479,9 @@ pub(crate) fn scan_select(
         Ok(())
     })?;
     // 差分の版は読み終わってから元の行に戻す（読んでいる間はほかの版を引けないので）
+    let mut memo = DeltaMemo::new();
     for (rid, b) in deltas {
-        let r = decode_version_full(pager, t, rid, &b)?;
+        let r = decode_version_memo(pager, t, rid, &b, &mut memo)?;
         if keep(&r.vals)? {
             out.push(r);
         }
@@ -2757,9 +2817,10 @@ impl Database {
         let hist = t.primary().filter(|_| t.hist_root != 0).map(|p| (t.hist_root, p.columns.clone()));
         for r in &old {
             if let Some((root, cols)) = &hist {
-                btree::remove(&mut self.pager, *root, &index_key(&r.vals, cols, r.rid))?;
+                btree::remove(&mut self.pager, *root, &hist_key(&r.vals, cols, r.since, r.rid))?;
             }
             heap::delete(&mut self.pager, r.rid)?;
+            heap::note_space(&mut self.pager, &mut self.catalog.tables[ti], r.rid.page)?;
         }
         Ok(Output::Affected(old.len()))
     }

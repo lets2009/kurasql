@@ -264,7 +264,7 @@ impl Database {
                 && t.hist_root != 0
                 && let Some(pk) = t.primary()
             {
-                let key = crate::executor::index_key(&r.vals, &pk.columns, rid);
+                let key = crate::executor::hist_key(&r.vals, &pk.columns, r.since, rid);
                 let mut root = t.hist_root;
                 crate::btree::insert(&mut self.pager, &mut root, key)?;
                 self.catalog.tables[ti].hist_root = root;
@@ -274,7 +274,8 @@ impl Database {
         }
         if mine_in && mine_out {
             // 同じトランザクションで入れて終わらせた版は、だれにも見えないので消す
-            return heap::delete(&mut self.pager, rid);
+            heap::delete(&mut self.pager, rid)?;
+            return heap::note_space(&mut self.pager, &mut self.catalog.tables[ti], rid.page);
         }
         if mine_in {
             heap::write_at(&mut self.pager, rid, 0, &ts.to_le_bytes())?;
@@ -386,6 +387,9 @@ impl Database {
                 && u == until
             {
                 heap::delete(&mut self.pager, rid)?;
+                if let Some(ti) = self.catalog.find(&name) {
+                    heap::note_space(&mut self.pager, &mut self.catalog.tables[ti], rid.page)?;
+                }
             }
         }
         self.txns.purge = keep;
@@ -492,7 +496,7 @@ impl Database {
         if t.hist_root != 0
             && let Some(pk) = t.primary()
         {
-            let key = crate::executor::index_key(&xr.vals, &pk.columns, y);
+            let key = crate::executor::hist_key(&xr.vals, &pk.columns, xr.since, y);
             let mut root = t.hist_root;
             crate::btree::insert(&mut self.pager, &mut root, key)?;
             self.catalog.tables[ti].hist_root = root;

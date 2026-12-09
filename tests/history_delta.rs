@@ -141,3 +141,65 @@ fn snapshot_reader_sees_old_values_through_deltas() {
     db.execute("COMMIT").unwrap();
     assert_eq!(lines(&mut db, "SELECT id, n, tag FROM t ORDER BY id"), ["1|10|k10", "2|10|k10"]);
 }
+
+#[test]
+fn space_from_deltas_is_reused() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, n INT, body VARCHAR(2000))").unwrap();
+    let body = "x".repeat(1500);
+    let mut sql = String::from("INSERT INTO p VALUES ");
+    for i in 1..=200 {
+        if i > 1 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("({i}, 0, '{body}')"));
+    }
+    db.execute(&sql).unwrap();
+    // 1 行ずつ更新：古い版は差分になって空きができる
+    for round in 1..=3 {
+        for i in 1..=200 {
+            db.execute(&format!("UPDATE p SET n = {round} WHERE id = {i}")).unwrap();
+        }
+    }
+    let after_updates = data_len(&mut db, "p");
+    // 丸ごと残すと 600 版 × 1.5KB ≈ 900KB 増える。空きを使い回せば、行の分（200 × 1.5KB × 4 ほど）に収まる
+    assert!(after_updates < 200 * 1600 * 5, "{after_updates}");
+    assert_eq!(lines(&mut db, "SELECT COUNT(*), SUM(n), MIN(LENGTH(body)) FROM p ALL VERSIONS"), ["800|1200|1500"]);
+    assert_eq!(lines(&mut db, "SELECT SUM(n) FROM p"), ["600"]);
+}
+
+#[test]
+fn long_delta_chains_are_fast() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE acc (id INT PRIMARY KEY, bal INT, memo VARCHAR(100))").unwrap();
+    db.execute("INSERT INTO acc VALUES (1, 0, 'a'), (2, 0, 'b')").unwrap();
+    for i in 1..=3000 {
+        db.execute(&format!("UPDATE acc SET bal = {i} WHERE id = 1")).unwrap();
+    }
+    let mut other = Session::default();
+    std::mem::swap(&mut db.session, &mut other);
+    db.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION WITH CONSISTENT SNAPSHOT").unwrap();
+    assert_eq!(lines(&mut db, "SELECT bal FROM acc WHERE id = 1"), ["3000"]);
+    std::mem::swap(&mut db.session, &mut other);
+    for i in 3001..=3100 {
+        db.execute(&format!("UPDATE acc SET bal = {i} WHERE id = 1")).unwrap();
+    }
+    std::mem::swap(&mut db.session, &mut other);
+    let t0 = std::time::Instant::now();
+    for _ in 0..50 {
+        assert_eq!(lines(&mut db, "SELECT bal FROM acc WHERE id = 1"), ["3000"]);
+        assert_eq!(lines(&mut db, "SELECT SUM(bal) FROM acc"), ["3000"]);
+    }
+    db.execute("COMMIT").unwrap();
+    let t1 = std::time::Instant::now();
+    assert_eq!(lines(&mut db, "SELECT COUNT(*), SUM(bal) FROM acc ALL VERSIONS WHERE id = 1"), [format!("3101|{}", 3100 * 3101 / 2)]);
+    assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM acc ALL VERSIONS"), ["3102"]);
+    let (a, b) = (t1 - t0, t1.elapsed());
+    assert!(a.as_secs_f64() < 5.0 && b.as_secs_f64() < 5.0, "遅い：見る時点 {a:?}、全部の版 {b:?}");
+    // 開き直し（キーの形の印を読む）
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM acc ALL VERSIONS WHERE id = 1"), ["3101"]);
+}

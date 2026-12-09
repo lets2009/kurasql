@@ -140,6 +140,16 @@ pub fn insert(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId
             slot: s,
         });
     }
+    // 空きのできたページ（差分にした古い版・消した行の跡）に入れる。入らなければ候補から外す
+    while let Some(&p) = t.space.last() {
+        if let Some(s) = insert_into_page(pager.page_mut(p)?, data, big) {
+            if page_free(pager.page(p)?) < SPACE_MIN {
+                t.space.pop();
+            }
+            return Ok(RowId { page: p, slot: s });
+        }
+        t.space.pop();
+    }
     // 表の本体のページは、表ごとのまとまりから取る（最初のページが表の目印）
     let np = pager.allocate_in((t.first_page != 0).then_some(t.first_page))?;
     let s = {
@@ -154,6 +164,29 @@ pub fn insert(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId
     }
     t.last_page = np;
     Ok(RowId { page: np, slot: s })
+}
+
+/// これ以上の空きができたページを、行を入れる候補に覚える
+const SPACE_MIN: usize = 512;
+/// 候補の数の上限（多すぎる分は覚えない。OPTIMIZE で詰められる）
+const SPACE_KEEP: usize = 4096;
+
+/// ページの空き（詰め直せば使えるバイト数）
+fn page_free(b: &[u8]) -> usize {
+    let n = get_u16(b, 4) as usize;
+    let live: usize = (0..n).map(|i| slot(b, i)).filter(|s| s.0 != 0).map(|s| s.1).sum();
+    PAGE_SIZE.saturating_sub(HDR + n * SLOT + live)
+}
+
+/// 行を消した・縮めたページに空きができていれば、行を入れる候補に覚える
+pub fn note_space(pager: &mut Pager, t: &mut TableMeta, page: PageId) -> Result<()> {
+    if page == t.last_page || t.space.len() >= SPACE_KEEP || t.space.contains(&page) {
+        return Ok(());
+    }
+    if page_free(pager.page(page)?) >= SPACE_MIN {
+        t.space.push(page);
+    }
+    Ok(())
 }
 
 /// あふれページのつながりにデータを書き、最初のページを返す

@@ -174,6 +174,8 @@ pub struct TableMeta {
     pub hist_root: PageId,
     /// HISTORY = OFF：終わった版を残さない（だれも読まなくなったら消す。履歴のインデックスも持たない）
     pub no_history: bool,
+    /// 空きのできた本体のページ（行を入れる候補。ファイルには残さない。表のページを捨てたら空にする）
+    pub space: Vec<PageId>,
 }
 
 impl TableMeta {
@@ -252,6 +254,9 @@ pub struct GrantMeta {
     pub grant_option: bool,
 }
 
+/// 履歴のインデックスの新しい形の印
+const HIST_KEYS_V2: u32 = 0x4849_5332;
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: Vec<TableMeta>,
@@ -260,6 +265,8 @@ pub struct Catalog {
     pub grants: Vec<GrantMeta>,
     /// 前の形式から読んだ：文字のキーの作り方が変わったので、インデックスを作り直す必要がある
     pub needs_reindex: bool,
+    /// 前の形式の履歴のインデックス（キーに版の始まった時刻が無い）：開くときに作り直す
+    pub old_hist_keys: bool,
     /// 変更の通知を入れるページのつながり
     pub changes: ChangeStore,
     /// シーケンス（CREATE SEQUENCE）
@@ -577,6 +584,8 @@ impl Catalog {
                 w.u8(ix.desc_of(k) as u8);
             }
         }
+        // 履歴のインデックスのキーが「主キー + 時刻 + 位置」の形である印（後ろに足した）
+        w.u32(HIST_KEYS_V2);
         w.0
     }
 
@@ -722,6 +731,7 @@ impl Catalog {
                 fulltext,
                 hist_root,
                 no_history: false,
+                space: Vec::new(),
             });
         }
         let nv = r.u32()?;
@@ -840,7 +850,9 @@ impl Catalog {
                 }
             }
         }
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles, triggers, routines })
+        let hist_v2 = r.p + 4 <= r.b.len() && r.u32()? == HIST_KEYS_V2;
+        let old_hist_keys = !hist_v2 && tables.iter().any(|t| t.hist_root != 0);
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, old_hist_keys, changes, sequences, role_edges, default_roles, triggers, routines })
     }
 }
 

@@ -517,6 +517,7 @@ impl Database {
             let mut t = self.catalog.tables[self.table_index(src)?].clone();
             t.name = name.clone();
             t.first_page = 0;
+        t.space.clear();
             t.last_page = 0;
             t.auto_inc = 0;
             t.fks.clear();
@@ -585,6 +586,7 @@ impl Database {
             fulltext: Vec::new(),
             hist_root: 0,
             no_history: ct.no_history,
+            space: Vec::new(),
         };
         constraints.sort_by_key(constraint_order);
         for c in constraints {
@@ -665,6 +667,21 @@ impl Database {
         self.pager.commit()
     }
 
+    /// 前の形式の履歴のインデックス（キーに時刻が無い）を作り直す
+    pub(crate) fn rebuild_history_indexes(&mut self) -> Result<()> {
+        for ti in 0..self.catalog.tables.len() {
+            let root = self.catalog.tables[ti].hist_root;
+            if root != 0 {
+                btree::free_all(&mut self.pager, root)?;
+                self.catalog.tables[ti].hist_root = 0;
+                self.ensure_history_index(ti)?;
+            }
+        }
+        self.catalog.old_hist_keys = false;
+        self.catalog.save(&mut self.pager)?;
+        self.pager.commit()
+    }
+
     /// 履歴のインデックス（主キー → 終わった版）を、主キーがあれば作る・無ければ消す
     pub(crate) fn ensure_history_index(&mut self, ti: usize) -> Result<()> {
         let t = &self.catalog.tables[ti];
@@ -686,7 +703,7 @@ impl Database {
                 let mut root = btree::create(&mut self.pager)?;
                 for r in scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Raw)? {
                     if r.since >= 0 && r.until >= 0 && r.until != CURRENT {
-                        btree::insert(&mut self.pager, &mut root, crate::executor::index_key(&r.vals, &cols, r.rid))?;
+                        btree::insert(&mut self.pager, &mut root, crate::executor::hist_key(&r.vals, &cols, r.since, r.rid))?;
                     }
                 }
                 self.catalog.tables[ti].hist_root = root;
@@ -750,6 +767,7 @@ impl Database {
         self.free_table_storage(&t)?;
         let t = &mut self.catalog.tables[ti];
         t.first_page = 0;
+            t.space.clear();
         t.last_page = 0;
         t.auto_inc = 0;
         for ix in &mut t.indexes {
@@ -1243,6 +1261,7 @@ impl Database {
         {
             let t = &mut self.catalog.tables[ti];
             t.first_page = 0;
+            t.space.clear();
             t.last_page = 0;
         }
         for i in 0..self.catalog.tables[ti].indexes.len() {

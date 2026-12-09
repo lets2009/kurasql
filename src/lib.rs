@@ -260,6 +260,9 @@ impl Database {
         // 落ちた後の掃除がインデックスを触るので、その前に作り直す
         if db.catalog.needs_reindex {
             db.reindex_all()?;
+        } else if db.catalog.old_hist_keys {
+            // 履歴のインデックスのキーの形が変わった：作り直す（前の形式のファイルには差分の版は無い）
+            db.rebuild_history_indexes()?;
         }
         // 前回、確定していないトランザクションの版が残っていたら掃除する
         db.recover_pending()?;
