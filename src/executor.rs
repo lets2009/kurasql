@@ -1304,7 +1304,12 @@ impl Database {
             Statement::ShowIndex(name) => self.show_index(&name),
             Statement::CreateIndex { name, table, columns, unique } => self.create_index(name, &table, columns, unique),
             Statement::DropIndex { name, table } => self.drop_index(&name, table.as_deref()),
-            Statement::AlterTable { table, actions } => self.alter_table(&table, actions),
+            Statement::AlterTable { table, actions } => {
+                let out = self.alter_table(&table, actions)?;
+                // MySQL 8 の ALTER（その場で変える形）と同じ
+                self.session.info = Some(format!("Records: 0  Duplicates: 0  Warnings: {}", crate::eval::warning_count()));
+                Ok(out)
+            }
             Statement::RenameTable(pairs) => self.rename_tables(pairs),
             Statement::CreateView { name, columns, query, sql, or_replace, check_option } => {
                 self.create_view(&name, columns, *query, sql, or_replace, check_option)
@@ -1493,6 +1498,7 @@ impl Database {
         let rows = self.join_rowids(&targets, &from, assigns.iter().map(|(_, _, e)| e.clone()).collect(), where_)?;
         let ts = self.write_ts();
         let mut total = 0;
+        let mut matched = 0;
         for (k, alias) in targets.iter().enumerate() {
             let ti = self.alias_table(&from, alias)?;
             let mine: Vec<(usize, usize)> = assigns.iter().enumerate().filter(|(_, a)| a.0 == k).map(|(j, a)| (j, a.1)).collect();
@@ -1505,6 +1511,7 @@ impl Database {
                 }
                 let rid = RowId { page: (rv >> 16) as u32, slot: (rv & 0xFFFF) as u16 };
                 let Some(r) = self.current_row(ti, rid)? else { continue };
+                matched += 1;
                 let mut nv = r.vals.clone();
                 for (j, ci) in &mine {
                     nv[*ci] = row[nt + j].clone();
@@ -1520,6 +1527,7 @@ impl Database {
             self.apply_updates(ti, changes, ts, 0)?;
         }
         self.catalog.save(&mut self.pager)?;
+        self.session.info = Some(format!("Rows matched: {matched}  Changed: {total}  Warnings: {}", crate::eval::warning_count()));
         Ok(Output::Affected(total))
     }
 
@@ -1585,6 +1593,17 @@ impl Database {
     // ---------- 追加 ----------
 
     pub(crate) fn insert(&mut self, ins: Insert) -> Result<Output> {
+        let (out, records, dups, multi) = self.insert_counted(ins)?;
+        // 複数行・INSERT ... SELECT は「Records・Duplicates・Warnings」を返す（MySQL と同じ）
+        if multi {
+            self.session.info = Some(format!("Records: {records}  Duplicates: {dups}  Warnings: {}", crate::eval::warning_count()));
+        }
+        Ok(out)
+    }
+
+    /// INSERT して、(結果, 入れようとした行数, 重複した行数, 情報を返す形か) を返す
+    pub(crate) fn insert_counted(&mut self, ins: Insert) -> Result<(Output, usize, usize, bool)> {
+        let multi = matches!(&ins.source, InsertSource::Select(_)) || matches!(&ins.source, InsertSource::Values(v) if v.len() > 1);
         let ti = self.table_index(&ins.table)?;
         // 値を先に計算する（None は DEFAULT）
         let rows: Vec<Vec<Option<Value>>> = match ins.source {
@@ -1620,7 +1639,9 @@ impl Database {
             }
         };
         let mode = InsertMode { replace: ins.replace, ignore: ins.ignore, on_dup };
-        self.insert_rows_mode(ti, &targets, rows, &mode)
+        let records = rows.len();
+        let (out, dups) = self.insert_rows_mode(ti, &targets, rows, &mode)?;
+        Ok((out, records, dups, multi))
     }
 
     pub(crate) fn target_columns(&self, ti: usize, columns: Option<&[String]>) -> Result<Vec<usize>> {
@@ -1642,7 +1663,7 @@ impl Database {
     }
 
     pub(crate) fn insert_rows(&mut self, ti: usize, targets: &[usize], rows: Vec<Vec<Option<Value>>>) -> Result<Output> {
-        self.insert_rows_mode(ti, targets, rows, &InsertMode::default())
+        Ok(self.insert_rows_mode(ti, targets, rows, &InsertMode::default())?.0)
     }
 
     /// 一意のキー（主キー・UNIQUE）で、この値とぶつかる今の行
@@ -1663,11 +1684,13 @@ impl Database {
         Ok(out)
     }
 
-    fn insert_rows_mode(&mut self, ti: usize, targets: &[usize], rows: Vec<Vec<Option<Value>>>, mode: &InsertMode) -> Result<Output> {
+    /// 行を入れる。(結果, 一意のキーがぶつかった行の数) を返す
+    fn insert_rows_mode(&mut self, ti: usize, targets: &[usize], rows: Vec<Vec<Option<Value>>>, mode: &InsertMode) -> Result<(Output, usize)> {
         let ts = self.write_ts();
         let ncols = self.catalog.tables[ti].columns.len();
         let mut first_id = None;
         let mut affected = 0;
+        let mut dups = 0;
         let plain = !mode.replace && !mode.ignore && mode.on_dup.is_none();
         for (ri, row) in rows.into_iter().enumerate() {
             if row.len() != targets.len() {
@@ -1696,6 +1719,7 @@ impl Database {
                 affected += 1;
             } else if let Some((alias, assigns)) = &mode.on_dup {
                 // ON DUPLICATE KEY UPDATE：ぶつかった行を書き換える
+                dups += 1;
                 let target = conflicts.into_iter().next().unwrap();
                 let t = self.catalog.tables[ti].clone();
                 let scope = table_scope(&t, false);
@@ -1716,6 +1740,7 @@ impl Database {
                 }
             } else if mode.replace {
                 // REPLACE：ぶつかった行を消してから入れる
+                dups += 1;
                 affected += conflicts.len();
                 self.delete_rows(ti, conflicts, ts, 0)?;
                 self.put_version(ti, ts, &full)?;
@@ -1727,6 +1752,7 @@ impl Database {
             }
             else {
                 // INSERT IGNORE でぶつかった行は入れない
+                dups += 1;
                 crate::eval::push_warning(format!("{} 行目：主キーか一意インデックスに同じ値が既にあります（入れませんでした）", ri + 1));
             }
         }
@@ -1734,7 +1760,7 @@ impl Database {
             self.set_last_insert_id(id);
         }
         self.catalog.save(&mut self.pager)?;
-        Ok(Output::Affected(affected))
+        Ok((Output::Affected(affected), dups))
     }
 
     /// ON UPDATE CURRENT_TIMESTAMP などを、代入していない列に入れる
@@ -2148,7 +2174,12 @@ impl Database {
         }
         let assigned: Vec<usize> = assigns.iter().map(|(i, _)| *i).collect();
         let mut changes = Vec::new();
-        for (r, nr) in self.plan_changes(ti, where_, assigns, &order_by, limit)? {
+        let planned = self.plan_changes(ti, where_, assigns, &order_by, limit)?;
+        let matched = planned.len();
+        let info = |db: &mut Self, changed: usize| {
+            db.session.info = Some(format!("Rows matched: {matched}  Changed: {changed}  Warnings: {}", crate::eval::warning_count()));
+        };
+        for (r, nr) in planned {
             // 型をそろえてから、変わったかどうかを見る
             let nr = match check_row(&self.catalog.tables[ti], nr) {
                 Ok(nr) => nr,
@@ -2164,6 +2195,7 @@ impl Database {
             changes.push((r, nr));
         }
         if changes.is_empty() {
+            info(self, 0);
             return Ok(Output::Affected(0));
         }
         // ON UPDATE CURRENT_TIMESTAMP など
@@ -2184,6 +2216,7 @@ impl Database {
             n
         };
         self.catalog.save(&mut self.pager)?;
+        info(self, n);
         Ok(Output::Affected(n))
     }
 

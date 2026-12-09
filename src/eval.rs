@@ -213,6 +213,11 @@ fn truth(v: &Value) -> Result<Option<bool>> {
     })
 }
 
+/// この文の警告の数
+pub fn warning_count() -> usize {
+    WARNINGS.with(|w| w.borrow().len())
+}
+
 /// 警告を 1 つ足す（SHOW WARNINGS で見える）
 pub fn push_warning(msg: String) {
     WARNINGS.with(|w| w.borrow_mut().push(msg));

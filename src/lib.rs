@@ -84,6 +84,8 @@ pub struct Session {
     pub login: String,
     /// 直前の文の警告（SHOW WARNINGS）
     pub warnings: Vec<String>,
+    /// 直前の文の情報（OK の返事に付ける。「Records: 2  Duplicates: 0  Warnings: 0」など。MySQL と同じ）
+    pub info: Option<String>,
     /// トランザクション
     pub txn: txn::TxnState,
     /// 分離レベル（txn::READ_COMMITTED など）
@@ -118,6 +120,7 @@ impl Default for Session {
             user: None,
             login: "root@localhost".into(),
             warnings: Vec::new(),
+            info: None,
             txn: txn::TxnState::default(),
             isolation: txn::REPEATABLE_READ,
             next_isolation: None,
@@ -381,6 +384,7 @@ impl Database {
             return Ok(Output::Rows { columns: vec!["Level".into(), "Code".into(), "Message".into()], rows });
         }
         eval::WARNINGS.with(|w| w.borrow_mut().clear());
+        self.session.info = None;
         // KILL・max_execution_time で止められるようにする。KILL QUERY は実行中の文だけに効く
         let _ = self.session.interrupt.compare_exchange(1, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
         let deadline = match &stmt {

@@ -46,7 +46,12 @@ struct Client {
 
 #[derive(Debug)]
 enum Reply {
-    Ok { affected: u64, insert_id: u64 },
+    Ok {
+        affected: u64,
+        insert_id: u64,
+        #[allow(dead_code)]
+        info: String,
+    },
     Err {
         code: u16,
         #[allow(dead_code)]
@@ -174,7 +179,10 @@ impl Client {
                 let affected = lenenc(&r, &mut p);
                 let insert_id = lenenc(&r, &mut p);
                 let st = u16::from_le_bytes([r[p], r[p + 1]]);
-                (Reply::Ok { affected, insert_id }, st & 8 != 0)
+                // 状態 2 バイト・警告の数 2 バイトの後は、文の情報（長さつき）
+                p += 4;
+                let info = if p < r.len() { lenenc_str(&r, &mut p) } else { String::new() };
+                (Reply::Ok { affected, insert_id, info }, st & 8 != 0)
             }
             0xff => (Reply::Err { code: u16::from_le_bytes([r[1], r[2]]), msg: String::from_utf8_lossy(&r[9..]).to_string() }, false),
             _ => {
@@ -260,7 +268,7 @@ fn login_query_and_errors() {
     assert!(c.value("SELECT VERSION()").unwrap().contains("hakodb"));
     assert!(matches!(c.one("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) UNIQUE, n INT)"), Reply::Ok { .. }));
     match c.one("INSERT INTO t (name, n) VALUES ('a', 1), ('b', NULL)") {
-        Reply::Ok { affected, insert_id } => assert_eq!((affected, insert_id), (2, 1)),
+        Reply::Ok { affected, insert_id, .. } => assert_eq!((affected, insert_id), (2, 1)),
         r => panic!("{r:?}"),
     }
     match c.one("SELECT id, name, n FROM t ORDER BY id") {
@@ -480,7 +488,10 @@ fn load_data_local() {
     c.write("い\n1,dup\n".as_bytes());
     c.write(&[]);
     match c.reply().0 {
-        Reply::Ok { affected, .. } => assert_eq!(affected, 2),
+        Reply::Ok { affected, info, .. } => {
+            assert_eq!(affected, 2);
+            assert_eq!(info, "Records: 3  Deleted: 0  Skipped: 1  Warnings: 1");
+        }
         r => panic!("{r:?}"),
     }
     // 重複は飛ばして警告に残る（LOCAL の既定は IGNORE）
@@ -1188,5 +1199,26 @@ fn select_into_over_the_wire() {
         Reply::Rows { rows, .. } => assert_eq!(rows[0][1].as_deref(), Some("1329")),
         r => panic!("{r:?}"),
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// OK の返事の文の情報（Records・Duplicates・Rows matched など。MySQL と同じ）
+#[test]
+fn ok_packet_info() {
+    let (port, dir) = start("himitsu", Duration::from_secs(5));
+    let mut c = Client::connect(port, "root", "himitsu", "app").unwrap();
+    let info = |c: &mut Client, sql: &str| match c.one(sql) {
+        Reply::Ok { info, .. } => info,
+        r => panic!("{r:?}"),
+    };
+    c.one("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    assert_eq!(info(&mut c, "INSERT INTO t VALUES (1, 10)"), "");
+    assert_eq!(info(&mut c, "INSERT INTO t VALUES (2, 20), (3, 30)"), "Records: 2  Duplicates: 0  Warnings: 0");
+    assert_eq!(info(&mut c, "INSERT IGNORE INTO t VALUES (3, 0), (4, 40)"), "Records: 2  Duplicates: 1  Warnings: 1");
+    assert_eq!(info(&mut c, "UPDATE t SET n = n WHERE id < 3"), "Rows matched: 2  Changed: 0  Warnings: 0");
+    assert_eq!(info(&mut c, "UPDATE t SET n = 99 WHERE id < 4"), "Rows matched: 3  Changed: 3  Warnings: 0");
+    assert_eq!(info(&mut c, "ALTER TABLE t ADD COLUMN m INT"), "Records: 0  Duplicates: 0  Warnings: 0");
+    // 次の文には前の文の情報が残らない
+    assert_eq!(info(&mut c, "DELETE FROM t WHERE id = 4"), "");
     let _ = std::fs::remove_dir_all(dir);
 }

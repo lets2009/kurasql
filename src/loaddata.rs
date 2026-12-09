@@ -169,7 +169,13 @@ impl Database {
         }
         // LOCAL は重複を飛ばすのが既定（MySQL と同じ）
         let ignore = ld.ignore || (ld.local && !ld.replace);
-        self.insert(Insert { table: ld.table, columns: Some(columns), source: InsertSource::Values(values), replace: ld.replace, ignore, on_dup: None })
+        let replace = ld.replace;
+        let (out, records, dups, _) =
+            self.insert_counted(Insert { table: ld.table, columns: Some(columns), source: InsertSource::Values(values), replace, ignore, on_dup: None })?;
+        // MySQL と同じ「Records・Deleted・Skipped・Warnings」（REPLACE は置き換えた数、それ以外は飛ばした数）
+        let (deleted, skipped) = if replace { (dups, 0) } else { (0, dups) };
+        self.session.info = Some(format!("Records: {records}  Deleted: {deleted}  Skipped: {skipped}  Warnings: {}", crate::eval::warning_count()));
+        Ok(out)
     }
 }
 

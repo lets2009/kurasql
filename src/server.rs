@@ -895,6 +895,11 @@ impl Conn {
         let st = self.status() | if more { STATUS_MORE_RESULTS } else { 0 };
         b.extend_from_slice(&st.to_le_bytes());
         b.extend_from_slice(&(self.session.warnings.len().min(65535) as u16).to_le_bytes());
+        // 文の情報（Records: 2  Duplicates: 0  Warnings: 0 など。MySQL と同じく最後に付ける）
+        // 長さを付けて送る（mysql コマンド・PHP の mysqlnd はこの形で読む）
+        if let Some(info) = self.session.info.take() {
+            put_lenenc_str(&mut b, info.as_bytes());
+        }
         self.write_packet(&b)
     }
 
