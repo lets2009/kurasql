@@ -372,7 +372,9 @@ impl Database {
                     Some((code, msg)) => vec![Value::Text("Error".into()), Value::Int(code.parse().unwrap_or(1105)), Value::Text(msg.to_string())],
                     None => {
                         let code = server::error_code(&DbError::Exec(m.clone())).0;
-                        vec![Value::Text("Warning".into()), Value::Int(code as i64), Value::Text(m.clone())]
+                        // IF EXISTS・IF NOT EXISTS で何もしなかったことは Note（MySQL と同じ）
+                        let level = if matches!(code, 1050 | 1051) { "Note" } else { "Warning" };
+                        vec![Value::Text(level.into()), Value::Int(code as i64), Value::Text(m.clone())]
                     }
                 })
                 .collect();

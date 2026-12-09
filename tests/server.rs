@@ -1170,3 +1170,23 @@ fn roles_and_column_privileges() {
     assert_eq!(grants(&mut root, "SHOW GRANTS FOR 'writer'"), vec!["GRANT USAGE ON *.* TO `writer`@`%`", "GRANT INSERT, UPDATE ON `app`.`emp` TO `writer`@`%`"]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// SELECT ... INTO @変数 をサーバーで（読み取りの窓口で動いても、変数は接続に残る）
+#[test]
+fn select_into_over_the_wire() {
+    let (port, dir) = start("himitsu", Duration::from_secs(5));
+    let mut c = Client::connect(port, "root", "himitsu", "app").unwrap();
+    c.one("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    c.one("INSERT INTO t VALUES (1, 10), (2, 20)");
+    assert!(matches!(c.one("SELECT n INTO @a FROM t WHERE id = 2"), Reply::Ok { affected: 1, .. }));
+    assert_eq!(c.value("SELECT @a").as_deref(), Some("20"));
+    assert_eq!(err_code(c.one("SELECT n INTO @a FROM t")), 1172);
+    assert_eq!(err_code(c.one("SELECT n, id INTO @a FROM t WHERE id = 1")), 1222);
+    assert_eq!(err_code(c.one("SELECT * FROM (SELECT n INTO @z FROM t) x")), 3954);
+    assert!(matches!(c.one("SELECT n INTO @a FROM t WHERE id = 9"), Reply::Ok { affected: 0, .. }));
+    match c.one("SHOW WARNINGS") {
+        Reply::Rows { rows, .. } => assert_eq!(rows[0][1].as_deref(), Some("1329")),
+        r => panic!("{r:?}"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

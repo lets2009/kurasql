@@ -994,3 +994,39 @@ fn temporal_values_in_numeric_context() {
     db.execute("INSERT INTO d VALUES ('2026-01-02 03:04:05'), ('2026-03-01 00:00:00')").unwrap();
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM d WHERE x + 0 >= 20260201000000"), Value::Int(1));
 }
+
+/// SELECT ... INTO @変数（列の後にも、文の終わりにも書ける。行は返さない。MySQL と同じ）
+#[test]
+fn select_into_user_variables() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10), n INT)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)").unwrap();
+    assert!(matches!(db.execute("SELECT name, n INTO @nm, @n FROM t WHERE id = 2").unwrap().pop().unwrap(), Output::Affected(1)));
+    assert_eq!(one(&mut db, "SELECT CONCAT(@nm, @n)"), text("b20"));
+    db.execute("SELECT MAX(n) FROM t INTO @mx").unwrap();
+    assert_eq!(one(&mut db, "SELECT @mx"), int(30));
+    db.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE INTO @x").unwrap();
+    db.execute("SELECT id INTO @y FROM t WHERE id = 1 FOR UPDATE").unwrap();
+    assert_eq!(one(&mut db, "SELECT @x + @y"), int(4));
+    // 0 行：変数はそのまま・警告
+    assert!(matches!(db.execute("SELECT n INTO @n FROM t WHERE id = 99").unwrap().pop().unwrap(), Output::Affected(0)));
+    assert!(rows(&mut db, "SHOW WARNINGS").iter().any(|r| r.iter().any(|v| v.to_string().contains("No data"))));
+    assert_eq!(one(&mut db, "SELECT @n"), int(20));
+    // 2 行以上・列と変数の数の違いはエラー
+    assert!(err(&mut db, "SELECT n INTO @n FROM t").contains("more than one row"));
+    assert!(err(&mut db, "SELECT n, id INTO @n FROM t WHERE id = 1").contains("different number of columns"));
+    // 副問い合わせの中の INTO は書けない
+    assert!(err(&mut db, "SELECT * FROM (SELECT n INTO @z FROM t) x").contains("Misplaced INTO"));
+    // IF EXISTS・IF NOT EXISTS で何もしなかったときは Note（MySQL と同じ）
+    db.execute("DROP TABLE IF EXISTS nope").unwrap();
+    let w = rows(&mut db, "SHOW WARNINGS");
+    assert_eq!((w[0][0].to_string(), w[0][1].to_string()), ("Note".to_string(), "1051".to_string()));
+    db.execute("CREATE TABLE IF NOT EXISTS t (x INT)").unwrap();
+    let w = rows(&mut db, "SHOW WARNINGS");
+    assert_eq!((w[0][0].to_string(), w[0][1].to_string()), ("Note".to_string(), "1050".to_string()));
+    // 副問い合わせを含む SELECT の INTO
+    db.execute("SELECT (SELECT COUNT(*) FROM t), 'x' INTO @c, @s").unwrap();
+    assert_eq!(one(&mut db, "SELECT CONCAT(@c, @s)"), text("3x"));
+    assert!(err(&mut db, "SELECT n FROM t INTO OUTFILE '/tmp/x'").contains("OUTFILE"));
+}

@@ -435,7 +435,17 @@ pub(crate) fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Interrupted { timeout: false } => (1317, "70100"),
         DbError::Interrupted { timeout: true } => (3024, "HY000"),
         DbError::Exec(_) => {
-            if has("doesn't exist in table") {
+            if has("Misplaced INTO clause") {
+                (3954, "HY000")
+            } else if has("Unknown table '") {
+                (1051, "42S02")
+            } else if has("Result consisted of more than one row") {
+                (1172, "42000")
+            } else if has("different number of columns") {
+                (1222, "21000")
+            } else if has("No data - zero rows") {
+                (1329, "02000")
+            } else if has("doesn't exist in table") {
                 (1176, "42000")
             } else if has("Unknown thread id") {
                 (1094, "HY000")

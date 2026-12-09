@@ -1231,6 +1231,29 @@ impl Database {
                 let out = self.run(*inner)?;
                 self.filter_show(out, f)
             }
+            Statement::Select(mut s) if !s.into.is_empty() => {
+                // SELECT ... INTO @変数：結果の 1 行を変数に入れる（行は返さない。MySQL と同じ）
+                let vars = std::mem::take(&mut s.into);
+                let (columns, rows) = self.query(*s)?;
+                if columns.len() != vars.len() {
+                    return exec_err("The used SELECT statements have a different number of columns");
+                }
+                if rows.len() > 1 {
+                    return exec_err("Result consisted of more than one row");
+                }
+                match rows.first() {
+                    Some(r) => crate::eval::USER_VARS.with(|m| {
+                        let mut m = m.borrow_mut();
+                        for (v, x) in vars.iter().zip(r) {
+                            m.insert(v.to_lowercase(), x.clone());
+                        }
+                    }),
+                    // 0 行なら変数は変えずに警告（MySQL と同じ）
+                    None => crate::eval::push_warning("No data - zero rows fetched, selected, or processed".into()),
+                }
+                self.session.found_rows = rows.len() as i64;
+                Ok(Output::Affected(rows.len()))
+            }
             Statement::Select(mut s) => {
                 // FOUND_ROWS()：SQL_CALC_FOUND_ROWS なら LIMIT を外した件数、無ければ返した行数（MySQL と同じ）
                 if s.calc_found_rows {
@@ -1400,6 +1423,7 @@ impl Database {
             locking: false,
             share: false,
             max_time: None,
+            into: Vec::new(),
         };
         self.rowid_mode = true;
         let r = self.query(sel);

@@ -506,6 +506,8 @@ pub struct Select {
     pub share: bool,
     /// /*+ MAX_EXECUTION_TIME(ミリ秒) */
     pub max_time: Option<u64>,
+    /// SELECT ... INTO @変数, ...（空なら無し。いちばん外側の SELECT だけ）
+    pub into: Vec<String>,
 }
 
 impl Statement {

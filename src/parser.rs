@@ -11,7 +11,7 @@ const RESERVED: &[&str] = &[
     "GROUP", "HAVING", "ON", "JOIN", "LIKE", "IS", "NULL", "IN", "BETWEEN", "SET", "VALUES",
     "ALL", "FOR", "BEFORE", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
     "USING", "UNION", "INTERSECT", "EXCEPT", "MINUS", "DISTINCT", "CASE", "WHEN", "THEN", "ELSE",
-    "END", "WITH", "SELECT", "OVER", "WINDOW", "XOR", "DIV", "MOD", "REGEXP", "RLIKE", "ESCAPE", "COLLATE",
+    "END", "WITH", "SELECT", "OVER", "WINDOW", "XOR", "DIV", "MOD", "REGEXP", "RLIKE", "ESCAPE", "COLLATE", "INTO",
 ];
 
 /// 型の名前らしいか（UNIQUE や KEY が列名として使われているかの見分け用）
@@ -130,7 +130,7 @@ pub fn parse_bound(sql: &str, vals: &[Value]) -> Result<Vec<Statement>> {
 }
 
 fn parse_tokens(toks: Vec<Token>, text: Vec<char>, spans: Vec<(usize, usize)>) -> Result<(Vec<Statement>, usize)> {
-    let mut p = Parser { toks, pos: 0, params: 0, text, spans };
+    let mut p = Parser { toks, pos: 0, params: 0, text, spans, ..Default::default() };
     let mut out = Vec::new();
     loop {
         while p.eat(&Token::Semi) {}
@@ -154,6 +154,10 @@ struct Parser {
     /// 元の SQL（文字）と、トークンごとの範囲（列の見出しを書いたままにする。無ければ空）
     text: Vec<char>,
     spans: Vec<(usize, usize)>,
+    /// SELECT の入れ子の深さ（INTO はいちばん外側だけ）
+    depth: usize,
+    /// いちばん外側の SELECT の INTO @変数
+    into: Option<Vec<String>>,
 }
 
 impl Parser {
@@ -1842,6 +1846,46 @@ impl Parser {
 
     /// SELECT 文全体（WITH・UNION・ORDER BY・LIMIT を含む）
     fn select(&mut self) -> Result<Select> {
+        self.depth += 1;
+        let r = self.select_inner();
+        self.depth -= 1;
+        let mut s = r?;
+        if self.depth == 0 {
+            s.into = self.into.take().unwrap_or_default();
+        }
+        Ok(s)
+    }
+
+    /// INTO @変数, ...（選ぶ列の後か、文の終わり）。INTO OUTFILE・DUMPFILE には対応していない
+    fn select_into_vars(&mut self) -> Result<()> {
+        if self.depth != 1 {
+            return Err(DbError::Exec("Misplaced INTO clause, INTO is not allowed inside subqueries, and must be placed at end of UNION clauses.（INTO はいちばん外側の SELECT にだけ書けます）".into()));
+        }
+        if self.into.is_some() {
+            return self.err("INTO は 1 つだけ");
+        }
+        self.expect_kw("INTO")?;
+        if self.is_kw("OUTFILE") || self.is_kw("DUMPFILE") {
+            return Err(DbError::Exec("SELECT ... INTO OUTFILE・DUMPFILE には対応していません（結果はクライアントで保存してください）".into()));
+        }
+        let mut vars = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Token::UserVar(v) => {
+                    self.advance();
+                    vars.push(v);
+                }
+                _ => return self.err("@変数"),
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.into = Some(vars);
+        Ok(())
+    }
+
+    fn select_inner(&mut self) -> Result<Select> {
         let (with, recursive) = if self.eat_kw("WITH") { self.cte_list()? } else { (Vec::new(), false) };
         let mut first = self.select_core()?;
         loop {
@@ -1878,6 +1922,10 @@ impl Parser {
                 }
             }
         }
+        // INTO は FOR UPDATE の前にも後にも書ける
+        if self.is_kw("INTO") && self.depth == 1 {
+            self.select_into_vars()?;
+        }
         // FOR UPDATE・FOR SHARE・LOCK IN SHARE MODE
         if self.is_kw("FOR") && (self.is_kw_at(1, "UPDATE") || self.is_kw_at(1, "SHARE")) {
             first.share = self.is_kw_at(1, "SHARE");
@@ -1897,6 +1945,9 @@ impl Parser {
             self.expect_kw("MODE")?;
             first.locking = true;
             first.share = true;
+        }
+        if self.is_kw("INTO") && self.depth == 1 && self.into.is_none() {
+            self.select_into_vars()?;
         }
         first.with = with;
         first.recursive = recursive;
@@ -1999,6 +2050,10 @@ impl Parser {
                 break;
             }
         }
+        // SELECT 列 INTO @変数 FROM ...
+        if self.is_kw("INTO") {
+            self.select_into_vars()?;
+        }
         let mut from = Vec::new();
         if self.eat_kw("FROM") {
             if self.eat_kw("DUAL") {
@@ -2057,6 +2112,7 @@ impl Parser {
             locking: false,
             share: false,
             max_time,
+            into: Vec::new(),
         })
     }
 

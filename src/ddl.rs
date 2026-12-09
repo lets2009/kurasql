@@ -488,6 +488,8 @@ impl Database {
         }
         if self.catalog.find(&name).is_some() {
             if ct.if_not_exists {
+                // MySQL と同じく Note 1050
+                crate::eval::push_warning(format!("Table '{name}' already exists"));
                 return Ok(Output::Message(format!("テーブル {name} は既にあります（作りませんでした）")));
             }
             return exec_err(format!("テーブル {name} は既にあります"));
@@ -642,7 +644,8 @@ impl Database {
         for n in &names {
             match self.catalog.find(&self.norm_table(n)?) {
                 Some(i) => idx.push(i),
-                None if if_exists => {}
+                // MySQL と同じく Note 1051
+                None if if_exists => crate::eval::push_warning(format!("Unknown table '{}.{n}'", self.db_name)),
                 None => return exec_err(format!("テーブル {n} がありません")),
             }
         }
@@ -754,7 +757,7 @@ impl Database {
             match self.catalog.find_view(&n) {
                 Some(i) => dropped.push(self.catalog.views.remove(i).name),
                 None if self.catalog.find(&n).is_some() => return exec_err(format!("{n} はビューではなくテーブルです")),
-                None if if_exists => {}
+                None if if_exists => crate::eval::push_warning(format!("Unknown table '{}.{n}'", self.db_name)),
                 None => return exec_err(format!("ビュー {n} がありません")),
             }
         }
