@@ -335,6 +335,41 @@ fn main() {
     }
 }
 
+/// 結果を表示する（top：文の結果そのもの。日時の列の桁数をそろえる）
+fn print_output(out: Output, secs: f64, top: bool) {
+    match out {
+        Output::Rows { columns, mut rows } => {
+            // 日時の列は、秒の小数を列（式）の桁数ちょうどで出す（MySQL と同じ）
+            let origins = if top { hakodb::resultmeta::take_result_origins() } else { Vec::new() };
+            if origins.len() == columns.len() {
+                for r in &mut rows {
+                    for (v, o) in r.iter_mut().zip(&origins) {
+                        if let Some(o) = o
+                            && let Some(s) = hakodb::value::temporal_text(v, o.info.fsp)
+                        {
+                            *v = hakodb::Value::Text(s);
+                        }
+                    }
+                }
+            }
+            if rows.is_empty() {
+                println!("結果は 0 行です（{secs:.3} 秒）\n");
+            } else {
+                println!("{}", render_table(&columns, &rows));
+                println!("{} 行（{secs:.3} 秒）\n", rows.len());
+            }
+        }
+        Output::Affected(n) => println!("OK：{n} 行に反映しました（{secs:.3} 秒）\n"),
+        Output::Message(m) => println!("OK：{m}（{secs:.3} 秒）\n"),
+        // CALL：中の SELECT の結果を順に
+        Output::Results(v) => {
+            for o in v {
+                print_output(o, secs, false);
+            }
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "使える SQL:
@@ -419,29 +454,7 @@ fn run_sql(db: &mut Database, sql: &str, _interactive: bool) -> bool {
         let res = db.execute_statement(stmt);
         let secs = start.elapsed().as_secs_f64();
         match res {
-            Ok(Output::Rows { columns, mut rows }) => {
-                // 日時の列は、秒の小数を列（式）の桁数ちょうどで出す（MySQL と同じ）
-                let origins = hakodb::resultmeta::take_result_origins();
-                if origins.len() == columns.len() {
-                    for r in &mut rows {
-                        for (v, o) in r.iter_mut().zip(&origins) {
-                            if let Some(o) = o
-                                && let Some(s) = hakodb::value::temporal_text(v, o.info.fsp)
-                            {
-                                *v = hakodb::Value::Text(s);
-                            }
-                        }
-                    }
-                }
-                if rows.is_empty() {
-                    println!("結果は 0 行です（{secs:.3} 秒）\n");
-                } else {
-                    println!("{}", render_table(&columns, &rows));
-                    println!("{} 行（{secs:.3} 秒）\n", rows.len());
-                }
-            }
-            Ok(Output::Affected(n)) => println!("OK：{n} 行に反映しました（{secs:.3} 秒）\n"),
-            Ok(Output::Message(m)) => println!("OK：{m}（{secs:.3} 秒）\n"),
+            Ok(out) => print_output(out, secs, true),
             Err(e) => {
                 eprintln!("エラー: {e}\n");
                 return false;

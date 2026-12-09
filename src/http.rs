@@ -171,6 +171,11 @@ fn output_json(out: Output, sql: Option<String>) -> Json {
         }
         Output::Affected(n) => kv.push(("affected".into(), Json::Int(n as i64))),
         Output::Message(m) => kv.push(("message".into(), Json::Str(m))),
+        // CALL のいくつもの結果：最後の表を見せる（無ければ OK）
+        Output::Results(v) => {
+            let last = v.into_iter().rev().find(|o| matches!(o, Output::Rows { .. })).unwrap_or(Output::Affected(0));
+            return output_json(last, kv.into_iter().find(|(k, _)| k == "sql").and_then(|(_, j)| if let Json::Str(s) = j { Some(s) } else { None }));
+        }
     }
     // キーの並びは決まっていない Json::obj ではなく、そのままの順で返す
     Json::Obj(kv)

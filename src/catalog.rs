@@ -248,6 +248,36 @@ pub struct Catalog {
     pub default_roles: Vec<(String, String, String, String)>,
     /// トリガー（同じ表・時・操作のものは、この並びの順に動く）
     pub triggers: Vec<TriggerMeta>,
+    /// ストアドプロシージャ・関数
+    pub routines: Vec<RoutineMeta>,
+}
+
+/// ストアドプロシージャ・関数の定義
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutineMeta {
+    pub name: String,
+    pub function: bool,
+    /// かっこの中の引数（書いたまま）
+    pub params: String,
+    /// 関数の戻り値の型（表示用。プロシージャは空）
+    pub returns: String,
+    /// 特性（DETERMINISTIC・COMMENT 'x' など。書いたまま）
+    pub characteristics: Vec<String>,
+    pub comment: String,
+    /// 本文（書いたまま）
+    pub body: String,
+    pub created: i64,
+    pub definer: String,
+}
+
+impl RoutineMeta {
+    /// 読み直すための CREATE 文（DEFINER 無し）
+    pub fn create_sql(&self) -> String {
+        let kind = if self.function { "FUNCTION" } else { "PROCEDURE" };
+        let ret = if self.function { format!(" RETURNS {}", self.returns) } else { String::new() };
+        let ch: String = self.characteristics.iter().map(|c| format!("\n    {c}")).collect();
+        format!("CREATE {kind} `{}`({}){ret}{ch}\n{}", self.name.replace('`', "``"), self.params, self.body)
+    }
 }
 
 /// トリガーの定義
@@ -497,6 +527,17 @@ impl Catalog {
             w.i64(t.created);
             w.str(&t.definer);
         }
+        // ストアドプロシージャ・関数（後ろに足した）
+        w.u32(self.routines.len() as u32);
+        for r in &self.routines {
+            w.str(&r.name);
+            w.u8(r.function as u8);
+            for s in [&r.params, &r.returns, &r.characteristics.join("\u{1}"), &r.comment, &r.body] {
+                w.str(s);
+            }
+            w.i64(r.created);
+            w.str(&r.definer);
+        }
         w.0
     }
 
@@ -726,7 +767,20 @@ impl Catalog {
                 triggers.push(TriggerMeta { name, table, timing, event, body, created, definer });
             }
         }
-        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles, triggers })
+        // ストアドプロシージャ・関数（無ければ読まない）
+        let mut routines = Vec::new();
+        if (v == VERSION || v12) && r.p < r.b.len() {
+            for _ in 0..r.u32()? {
+                let name = r.str()?;
+                let function = r.u8()? != 0;
+                let (params, returns, ch, comment, body) = (r.str()?, r.str()?, r.str()?, r.str()?, r.str()?);
+                let created = r.i64()?;
+                let definer = r.str()?;
+                let characteristics = if ch.is_empty() { Vec::new() } else { ch.split('\u{1}').map(String::from).collect() };
+                routines.push(RoutineMeta { name, function, params, returns, characteristics, comment, body, created, definer });
+            }
+        }
+        Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, changes, sequences, role_edges, default_roles, triggers, routines })
     }
 }
 

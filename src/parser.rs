@@ -297,6 +297,12 @@ impl Parser {
             if self.eat_kw("TRIGGER") {
                 return self.create_trigger();
             }
+            if self.eat_kw("PROCEDURE") {
+                return self.create_routine(false);
+            }
+            if self.eat_kw("FUNCTION") {
+                return self.create_routine(true);
+            }
             if self.eat_kw("SEQUENCE") {
                 let if_not_exists = self.opt_if_not_exists()?;
                 let name = self.table_name()?;
@@ -351,6 +357,17 @@ impl Parser {
             return self.create_table();
         }
         if self.eat_kw("DROP") {
+            if self.is_kw("PROCEDURE") || self.is_kw("FUNCTION") {
+                let function = self.is_kw("FUNCTION");
+                self.advance();
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                return Ok(Statement::DropRoutine { function, name: self.table_name()?, if_exists });
+            }
             if self.eat_kw("TRIGGER") {
                 let if_exists = if self.eat_kw("IF") {
                     self.expect_kw("EXISTS")?;
@@ -687,6 +704,20 @@ impl Parser {
             }
             return Ok(Statement::Rollback);
         }
+        if self.eat_kw("CALL") {
+            let name = self.table_name()?;
+            let mut args = Vec::new();
+            if self.eat(&Token::LParen) && !self.eat(&Token::RParen) {
+                loop {
+                    args.push(self.expr()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            return Ok(Statement::Call { name, args });
+        }
         if self.eat_kw("PURGE") {
             self.expect_kw("HISTORY")?;
             self.eat_kw("FROM");
@@ -747,6 +778,11 @@ impl Parser {
             if self.eat_kw("TRIGGER") {
                 return Ok(Statement::ShowCreateTrigger(self.table_name()?));
             }
+            if self.is_kw("PROCEDURE") || self.is_kw("FUNCTION") {
+                let function = self.is_kw("FUNCTION");
+                self.advance();
+                return Ok(Statement::ShowCreateRoutine { function, name: self.table_name()? });
+            }
             self.expect_kw("TABLE")?;
             return Ok(Statement::ShowCreateTable(self.table_name()?));
         }
@@ -789,11 +825,13 @@ impl Parser {
             let since = if self.eat_kw("SINCE") { Some(self.uint()?) } else { None };
             return Ok(Statement::ShowChanges(since));
         }
-        // SHOW FUNCTION STATUS・SHOW PROCEDURE STATUS（hakodb にはまだ無いので空）
+        // SHOW FUNCTION STATUS・SHOW PROCEDURE STATUS（LIKE は名前で絞る）
         if (self.is_kw("FUNCTION") || self.is_kw("PROCEDURE")) && self.is_kw_at(1, "STATUS") {
+            let function = self.is_kw("FUNCTION");
             self.advance();
             self.advance();
-            return Ok(Statement::Select(Box::new(Parser::empty_select())));
+            let like = if self.eat_kw("LIKE") { Some(self.string()?) } else { None };
+            return Ok(Statement::ShowRoutineStatus { function, like });
         }
         if self.eat_kw("STATUS") {
             return Ok(Statement::ShowStatus);
@@ -1975,8 +2013,36 @@ impl Parser {
             return self.err("BEGIN・WHILE・REPEAT・LOOP");
         }
         if self.eat_kw("DECLARE") {
-            if self.is_kw_at(1, "CONDITION") || self.is_kw_at(1, "CURSOR") || self.is_kw("CONTINUE") || self.is_kw("EXIT") || self.is_kw("UNDO") {
-                return Err(DbError::Exec("DECLARE の CONDITION・CURSOR・HANDLER にはまだ対応していません".into()));
+            if self.is_kw("CONTINUE") || self.is_kw("EXIT") || self.is_kw("UNDO") {
+                if self.eat_kw("UNDO") {
+                    return Err(DbError::Exec("UNDO のハンドラーには対応していません（MySQL も同じ）".into()));
+                }
+                let exit = self.eat_kw("EXIT");
+                if !exit {
+                    self.expect_kw("CONTINUE")?;
+                }
+                self.expect_kw("HANDLER")?;
+                self.expect_kw("FOR")?;
+                let mut conds = vec![self.handler_cond()?];
+                while self.eat(&Token::Comma) {
+                    conds.push(self.handler_cond()?);
+                }
+                let body = Box::new(self.routine_stmt()?);
+                return Ok(PStmt::Handler { exit, conds, body });
+            }
+            if self.is_kw_at(1, "CONDITION") {
+                let name = self.ident()?;
+                self.advance();
+                self.expect_kw("FOR")?;
+                let cond = self.handler_cond()?;
+                return Ok(PStmt::Condition { name, cond });
+            }
+            if self.is_kw_at(1, "CURSOR") {
+                let name = self.ident()?;
+                self.advance();
+                self.expect_kw("FOR")?;
+                let query = Box::new(self.select()?);
+                return Ok(PStmt::Cursor { name, query });
             }
             let mut names = vec![self.ident()?];
             while self.eat(&Token::Comma) {
@@ -2053,6 +2119,29 @@ impl Parser {
         if self.eat_kw("LEAVE") {
             return Ok(PStmt::Leave(self.ident()?));
         }
+        if self.eat_kw("RETURN") {
+            return Ok(PStmt::Return(self.expr()?));
+        }
+        if self.eat_kw("OPEN") {
+            return Ok(PStmt::Open(self.ident()?));
+        }
+        if self.eat_kw("CLOSE") {
+            return Ok(PStmt::Close(self.ident()?));
+        }
+        if self.eat_kw("FETCH") {
+            if self.eat_kw("NEXT") {
+                self.expect_kw("FROM")?;
+            } else {
+                self.eat_kw("FROM");
+            }
+            let name = self.ident()?;
+            self.expect_kw("INTO")?;
+            let mut into = vec![self.ident()?];
+            while self.eat(&Token::Comma) {
+                into.push(self.ident()?);
+            }
+            return Ok(PStmt::Fetch { name, into });
+        }
         if self.eat_kw("ITERATE") {
             return Ok(PStmt::Iterate(self.ident()?));
         }
@@ -2083,6 +2172,113 @@ impl Parser {
             return Ok(PStmt::Signal { state, message, errno });
         }
         Ok(PStmt::Sql(Box::new(self.statement()?)))
+    }
+
+    /// ハンドラー・CONDITION の状態
+    fn handler_cond(&mut self) -> Result<HandlerCond> {
+        if self.eat_kw("SQLEXCEPTION") {
+            return Ok(HandlerCond::SqlException);
+        }
+        if self.eat_kw("SQLWARNING") {
+            return Ok(HandlerCond::SqlWarning);
+        }
+        if self.is_kw("NOT") && self.is_kw_at(1, "FOUND") {
+            self.advance();
+            self.advance();
+            return Ok(HandlerCond::NotFound);
+        }
+        if self.eat_kw("SQLSTATE") {
+            self.eat_kw("VALUE");
+            return Ok(HandlerCond::SqlState(self.string()?));
+        }
+        if let Token::Int(n) = self.peek().clone() {
+            self.advance();
+            return Ok(HandlerCond::Errno(n.clamp(0, 65535) as u16));
+        }
+        Ok(HandlerCond::Named(self.ident()?))
+    }
+
+    /// CREATE PROCEDURE・CREATE FUNCTION の後
+    fn create_routine(&mut self, function: bool) -> Result<Statement> {
+        let if_not_exists = self.opt_if_not_exists()?;
+        let name = self.table_name()?;
+        self.expect(&Token::LParen)?;
+        let pstart = self.pos;
+        let mut params = Vec::new();
+        if self.peek() != &Token::RParen {
+            loop {
+                let mut mode = "IN";
+                if !function && matches!(self.peek_at(1), Token::Ident(_) | Token::QIdent(_)) {
+                    for m in ["INOUT", "OUT", "IN"] {
+                        if self.eat_kw(m) {
+                            mode = m;
+                            break;
+                        }
+                    }
+                }
+                let pname = self.ident()?;
+                let (ty, info) = self.column_type()?;
+                params.push(RoutineParam { name: pname, mode: mode.into(), ty, info });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let params_text = self.slice(pstart, self.pos).unwrap_or_default();
+        self.expect(&Token::RParen)?;
+        let returns = if function {
+            self.expect_kw("RETURNS")?;
+            Some(self.column_type()?)
+        } else {
+            None
+        };
+        let mut characteristics = Vec::new();
+        let mut comment = String::new();
+        loop {
+            let from = self.pos;
+            if self.eat_kw("COMMENT") {
+                comment = self.string()?;
+            } else if self.eat_kw("LANGUAGE") {
+                self.expect_kw("SQL")?;
+            } else if self.is_kw("NOT") && self.is_kw_at(1, "DETERMINISTIC") {
+                self.advance();
+                self.advance();
+            } else if self.eat_kw("DETERMINISTIC") {
+            } else if self.eat_kw("CONTAINS") {
+                self.expect_kw("SQL")?;
+            } else if self.is_kw("NO") && self.is_kw_at(1, "SQL") {
+                self.advance();
+                self.advance();
+            } else if self.eat_kw("READS") || self.eat_kw("MODIFIES") {
+                self.expect_kw("SQL")?;
+                self.expect_kw("DATA")?;
+            } else if self.is_kw("SQL") && self.is_kw_at(1, "SECURITY") {
+                self.advance();
+                self.advance();
+                self.ident()?;
+            } else {
+                break;
+            }
+            characteristics.push(self.slice(from, self.pos).unwrap_or_default());
+        }
+        let from = self.pos;
+        self.routine_depth += 1;
+        let body = self.routine_stmt();
+        self.routine_depth -= 1;
+        let body = vec![body?];
+        let body_text = self.slice(from, self.pos).unwrap_or_default();
+        Ok(Statement::CreateRoutine(Box::new(CreateRoutine {
+            name,
+            function,
+            if_not_exists,
+            params,
+            returns,
+            characteristics,
+            comment,
+            body,
+            params_text,
+            body_text,
+        })))
     }
 
     /// 複合文の中の文を、stops のどれかの語まで（それぞれ ; で終わる）

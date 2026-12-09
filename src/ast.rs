@@ -123,6 +123,27 @@ pub enum Statement {
     },
     /// SHOW TRIGGERS [LIKE '表名']
     ShowTriggers(Option<String>),
+    /// CREATE PROCEDURE・CREATE FUNCTION
+    CreateRoutine(Box<CreateRoutine>),
+    DropRoutine {
+        function: bool,
+        name: String,
+        if_exists: bool,
+    },
+    /// CALL 名前(引数, ...)
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    ShowCreateRoutine {
+        function: bool,
+        name: String,
+    },
+    /// SHOW PROCEDURE STATUS・SHOW FUNCTION STATUS
+    ShowRoutineStatus {
+        function: bool,
+        like: Option<String>,
+    },
     ShowCreateTrigger(String),
     CreateUser {
         users: Vec<(UserSpec, Option<String>)>,
@@ -451,7 +472,48 @@ pub struct CreateTrigger {
     pub body_text: String,
 }
 
-/// 複合文（BEGIN ... END）の中の文。トリガー（・ストアドプロシージャ）の本文
+/// CREATE PROCEDURE・CREATE FUNCTION
+#[derive(Debug, Clone)]
+pub struct CreateRoutine {
+    pub name: String,
+    pub function: bool,
+    pub if_not_exists: bool,
+    pub params: Vec<RoutineParam>,
+    /// 関数の戻り値の型
+    pub returns: Option<(crate::value::DataType, crate::value::TypeInfo)>,
+    /// 特性（DETERMINISTIC・COMMENT 'x' など。書いたまま 1 つずつ）
+    pub characteristics: Vec<String>,
+    pub comment: String,
+    pub body: Vec<PStmt>,
+    /// かっこの中の引数（書いたまま）
+    pub params_text: String,
+    /// 本文（書いたまま）
+    pub body_text: String,
+}
+
+/// ストアドプロシージャ・関数の引数
+#[derive(Debug, Clone)]
+pub struct RoutineParam {
+    pub name: String,
+    /// IN・OUT・INOUT（関数はいつも IN）
+    pub mode: String,
+    pub ty: crate::value::DataType,
+    pub info: crate::value::TypeInfo,
+}
+
+/// ハンドラーが受け持つ状態
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandlerCond {
+    SqlException,
+    SqlWarning,
+    NotFound,
+    SqlState(String),
+    Errno(u16),
+    /// DECLARE 名前 CONDITION で付けた名前
+    Named(String),
+}
+
+/// 複合文（BEGIN ... END）の中の文。トリガー・ストアドプロシージャ・関数の本文
 #[derive(Debug, Clone)]
 pub enum PStmt {
     /// ふつうの SQL 文
@@ -473,6 +535,18 @@ pub enum PStmt {
     Iterate(String),
     /// SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = ..., MYSQL_ERRNO = ...
     Signal { state: String, message: Option<Expr>, errno: Option<Expr> },
+    /// RETURN 式（関数だけ）
+    Return(Expr),
+    /// DECLARE {CONTINUE|EXIT} HANDLER FOR 状態, ... 文
+    Handler { exit: bool, conds: Vec<HandlerCond>, body: Box<PStmt> },
+    /// DECLARE 名前 CONDITION FOR {SQLSTATE '...'|番号}
+    Condition { name: String, cond: HandlerCond },
+    /// DECLARE 名前 CURSOR FOR SELECT ...
+    Cursor { name: String, query: Box<Select> },
+    Open(String),
+    /// FETCH [NEXT FROM] 名前 INTO 変数, ...
+    Fetch { name: String, into: Vec<String> },
+    Close(String),
 }
 
 /// 複合文の SET の代入先
@@ -586,6 +660,8 @@ impl Statement {
             | Statement::ShowCreateSequence(_)
             | Statement::ShowTriggers(_)
             | Statement::ShowCreateTrigger(_)
+            | Statement::ShowCreateRoutine { .. }
+            | Statement::ShowRoutineStatus { .. }
             | Statement::ShowColumns(_)
             | Statement::ShowIndex(_)
             | Statement::Describe(_)

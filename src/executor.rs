@@ -1163,7 +1163,11 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(crate) fn run(&mut self, mut stmt: Statement) -> Result<Output> {
+        // ストアド関数の呼び出しを、本文の式か値に置き換えてから動かす
+        if !self.catalog.routines.is_empty() {
+            self.expand_functions(&mut stmt)?;
+        }
         // 書き込みの値を作る文か（0 で割ったときの扱いが変わる）
         let writing = matches!(stmt, Statement::Insert(_) | Statement::Update { .. } | Statement::UpdateMulti { .. } | Statement::LoadData(_));
         let prev = crate::eval::WRITING.with(|w| w.replace(writing));
@@ -1216,6 +1220,11 @@ impl Database {
             Statement::CreateTable(ct) => self.create_table(*ct),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, if_exists),
             Statement::CreateTrigger(ct) => self.create_trigger(*ct),
+            Statement::CreateRoutine(cr) => self.create_routine(*cr),
+            Statement::DropRoutine { function, name, if_exists } => self.drop_routine(function, &name, if_exists),
+            Statement::Call { name, args } => self.call_procedure(&name, args),
+            Statement::ShowCreateRoutine { function, name } => self.show_create_routine(function, &name),
+            Statement::ShowRoutineStatus { function, like } => self.show_routine_status(function, like.as_deref()),
             Statement::DropTrigger { name, if_exists } => self.drop_trigger(&name, if_exists),
             Statement::ShowTriggers(like) => self.show_triggers(like.as_deref()),
             Statement::ShowCreateTrigger(name) => self.show_create_trigger(&name),

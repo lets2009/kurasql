@@ -452,7 +452,42 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Interrupted { timeout: true } => (3024, "HY000"),
         DbError::Signal { code, state, .. } => (*code, intern_state(state)),
         DbError::Exec(_) => {
-            if has("in stored function/trigger because it is already used by statement") {
+            let routine = has("PROCEDURE ") || has("FUNCTION ");
+            if routine && has(" already exists") {
+                (1304, "42000")
+            } else if routine && has(" does not exist") {
+                (1305, "42000")
+            } else if has("Incorrect number of arguments for") {
+                (1318, "42000")
+            } else if has("as set by the max_sp_recursion_depth variable") {
+                (1456, "HY000")
+            } else if has("Recursive stored functions and triggers are not allowed") {
+                (1424, "HY000")
+            } else if has("Not allowed to return a result set from a") {
+                (1415, "0A000")
+            } else if has("RETURN is only allowed in a FUNCTION") {
+                (1313, "42000")
+            } else if has("No RETURN found in FUNCTION") {
+                (1320, "42000")
+            } else if has("ended without RETURN") {
+                (1321, "2F005")
+            } else if has("OUT or INOUT argument") {
+                (1414, "42000")
+            } else if has("Undefined CURSOR") {
+                (1324, "42000")
+            } else if has("Cursor is already open") {
+                (1325, "24000")
+            } else if has("Cursor is not open") {
+                (1326, "24000")
+            } else if has("Undeclared variable") {
+                (1327, "42000")
+            } else if has("Incorrect number of FETCH variables") {
+                (1328, "HY000")
+            } else if has("Case not found for CASE statement") {
+                (1339, "20000")
+            } else if has("Explicit or implicit commit is not allowed") {
+                (1422, "HY000")
+            } else if has("in stored function/trigger because it is already used by statement") {
                 (1442, "HY000")
             } else if has("Trigger already exists") {
                 (1359, "HY000")
@@ -1317,6 +1352,14 @@ impl Conn {
                 self.send_ok(n as u64, id, more)
             }
             Output::Message(_) => self.send_ok(0, 0, more),
+            // CALL：中の SELECT の結果を順に送り、最後に OK（あいだは「後に続く結果がある」の印つき。MySQL と同じ）
+            Output::Results(v) => {
+                let n = v.len();
+                for (i, o) in v.into_iter().enumerate() {
+                    self.send_output(o, i + 1 < n || more, insert, binary)?;
+                }
+                Ok(())
+            }
             Output::Rows { columns, rows } => {
                 let mut b = Vec::new();
                 put_lenenc_int(&mut b, columns.len() as u64);

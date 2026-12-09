@@ -218,6 +218,34 @@ pub fn warning_count() -> usize {
     WARNINGS.with(|w| w.borrow().len())
 }
 
+/// 組み込みの関数の名前（eval の call と datefn の call から抜き出したもの。ストアド関数より先に使う：MySQL と同じ）
+const BUILTIN_FUNCTIONS: &[&str] = &[
+    "ABS", "ACOS", "ADDDATE", "ADDTIME", "ANY_VALUE", "ASCII", "ASIN", "ATAN", "BIN", "BIN_TO_UUID", "BIT_COUNT", "BIT_LENGTH", "CAST",
+    "CEIL", "CEILING", "CHAR", "CHARACTER_LENGTH", "CHAR_LENGTH", "COALESCE", "CONCAT", "CONCAT_WS", "CONNECTION_ID", "CONV", "COS", "COT",
+    "CRC32", "CURDATE", "CURRENT_DATE", "CURRENT_ROLE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "CURTIME", "DATABASE", "DATE",
+    "DATEDIFF", "DATE_ADD", "DATE_FORMAT", "DATE_SUB", "DAY", "DAYNAME", "DAYOFMONTH", "DAYOFWEEK", "DAYOFYEAR", "DEGREES", "ELT", "EXP",
+    "EXTRACT", "FALSE", "FIELD", "FIND_IN_SET", "FLOOR", "FORMAT", "FOUND_ROWS", "FROM_BASE64", "FROM_DAYS", "FROM_UNIXTIME", "GREATEST",
+    "HEX", "HOUR", "IF", "IFNULL", "INSERT", "INSTR", "INTERVAL", "ISNULL", "IS_TRUTH", "LASTVAL", "LAST_DAY", "LAST_INSERT_ID", "LCASE",
+    "LEAST", "LEFT", "LENGTH", "LN", "LOCALTIME", "LOCALTIMESTAMP", "LOCATE", "LOG", "LOG10", "LOG2", "LOWER", "LPAD", "LTRIM", "MAKEDATE",
+    "MAKETIME", "MD5", "MICROSECOND", "MID", "MINUTE", "MOD", "MONTH", "MONTHNAME", "NEXTVAL", "NOW", "NULLIF", "OCT", "OCTET_LENGTH",
+    "ORD", "PI", "POW", "POWER", "QUARTER", "QUOTE", "RAND", "REGEXP_INSTR", "REGEXP_LIKE", "REGEXP_REPLACE", "REGEXP_SUBSTR", "REPEAT",
+    "REPLACE", "REVERSE", "RIGHT", "ROUND", "ROW", "ROW_COUNT", "RPAD", "RTRIM", "SCHEMA", "SECOND", "SEC_TO_TIME", "SESSION_USER",
+    "SETVAL", "SHA", "SHA1", "SHA2", "SIGN", "SIN", "SLEEP", "SPACE", "SQRT", "STRCMP", "STR_TO_DATE", "SUBDATE", "SUBSTR", "SUBSTRING",
+    "SUBSTRING_INDEX", "SUBTIME", "SYSDATE", "SYSTEM_USER", "TAN", "TIME", "TIMEDIFF", "TIMESTAMP", "TIMESTAMPADD", "TIMESTAMPDIFF",
+    "TIME_FORMAT", "TIME_TO_SEC", "TO_BASE64", "TO_DAYS", "TRIM", "TRIM_MODE", "TRUE", "TRUNCATE", "UCASE", "UNHEX", "UNIX_TIMESTAMP",
+    "UPPER", "USER", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP", "UUID", "UUID_TO_BIN", "VERSION", "WEEK", "WEEKDAY", "WEEKOFYEAR", "YEAR",
+    "YEAR_MONTH",
+];
+
+/// 組み込みの関数か（同じ名前のストアド関数より先に使う）
+pub(crate) fn is_builtin_function(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    BUILTIN_FUNCTIONS.contains(&up.as_str())
+        || AGGREGATES.contains(&up.as_str())
+        || crate::ast::WINDOW_ONLY.contains(&up.as_str())
+        || ["JSON_", "REGEXP_", "ST_"].iter().any(|p| up.starts_with(p))
+}
+
 /// 警告を 1 つ足す（SHOW WARNINGS で見える）
 pub fn push_warning(msg: String) {
     WARNINGS.with(|w| w.borrow_mut().push(msg));

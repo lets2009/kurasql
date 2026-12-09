@@ -63,6 +63,8 @@ pub enum Output {
     Affected(usize),
     /// CREATE TABLE などのメッセージ
     Message(String),
+    /// いくつもの結果（CALL：中の SELECT の結果の並びと、最後の OK）
+    Results(Vec<Output>),
 }
 
 /// 接続ごとの状態（変数・autocommit など）
@@ -216,6 +218,8 @@ pub struct Database {
     seqs: sequence::Shared,
     /// 読んだトリガーの本文（名前（小文字）→（本文の文字, 読んだ形））
     trigger_cache: HashMap<String, (String, std::sync::Arc<Vec<ast::PStmt>>)>,
+    /// 読んだストアドプロシージャ・関数の定義（種類:名前 →（CREATE 文, 読んだ形））
+    routine_cache: HashMap<String, (String, std::sync::Arc<ast::CreateRoutine>)>,
 }
 
 impl Database {
@@ -246,6 +250,7 @@ impl Database {
             session: Session::default(),
             seqs,
             trigger_cache: HashMap::new(),
+            routine_cache: HashMap::new(),
         };
         // 前の形式のファイルなら、インデックスを今の形（キーの作り方・ページの形）で作り直す。
         // 落ちた後の掃除がインデックスを触るので、その前に作り直す
@@ -293,6 +298,7 @@ impl Database {
             session: Session::default(),
             seqs: r.seqs.clone(),
             trigger_cache: HashMap::new(),
+            routine_cache: HashMap::new(),
         })
     }
 
@@ -384,7 +390,7 @@ impl Database {
                     None => {
                         let code = server::error_code(&DbError::Exec(m.clone())).0;
                         // IF EXISTS・IF NOT EXISTS で何もしなかったことは Note（MySQL と同じ）
-                        let level = if matches!(code, 1050 | 1051 | 1359 | 1360) { "Note" } else { "Warning" };
+                        let level = if matches!(code, 1050 | 1051 | 1304 | 1305 | 1359 | 1360) { "Note" } else { "Warning" };
                         vec![Value::Text(level.into()), Value::Int(code as i64), Value::Text(m.clone())]
                     }
                 })

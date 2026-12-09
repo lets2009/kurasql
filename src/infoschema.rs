@@ -110,6 +110,7 @@ fn static_variables() -> &'static HashMap<String, Value> {
         put("gtid_executed", t(""));
         put("max_execution_time", Value::Int(0));
         put("cte_max_recursion_depth", Value::Int(1000));
+        put("max_sp_recursion_depth", Value::Int(0));
         put("activate_all_roles_on_login", Value::Int(0));
         put("mandatory_roles", t(""));
         put("big_tables", Value::Int(0));
@@ -738,7 +739,11 @@ impl Database {
             }
             "files" => cols(&["FILE_ID", "FILE_NAME", "FILE_TYPE", "TABLESPACE_NAME", "LOGFILE_GROUP_NAME", "TOTAL_EXTENTS", "INITIAL_SIZE", "ENGINE", "EXTRA"]),
             "column_statistics" => cols(&["SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "HISTOGRAM"]),
-            "routines" => cols(&["ROUTINE_SCHEMA", "ROUTINE_NAME", "ROUTINE_TYPE", "DATA_TYPE", "ROUTINE_DEFINITION"]),
+            "routines" => {
+                let (h, r) = self.info_schema_routines();
+                rows.extend(r);
+                h
+            }
             "triggers" => {
                 let (h, r) = self.info_schema_triggers();
                 // 権限の無い表のトリガーは見せない

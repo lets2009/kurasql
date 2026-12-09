@@ -330,6 +330,9 @@ impl Database {
             Statement::Describe(t) | Statement::ShowColumns(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => vec![need("ANY", t)],
             Statement::PurgeHistory { table, .. } => vec![need("DELETE", table)],
             Statement::CreateTrigger(ct) => vec![need("TRIGGER", &ct.table)],
+            Statement::CreateRoutine(_) => vec![global("CREATE ROUTINE")],
+            Statement::DropRoutine { .. } => vec![global("ALTER ROUTINE")],
+            Statement::Call { .. } => vec![global("EXECUTE")],
             Statement::DropTrigger { name, .. } => {
                 let n = name.rsplit('.').next().unwrap_or(name);
                 match self.catalog.triggers.iter().find(|t| t.name.eq_ignore_ascii_case(n)) {
