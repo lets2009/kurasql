@@ -1124,6 +1124,11 @@ impl Conn {
         };
         // 応答が空なら、同じ方式で答え直してもらう（mysql --default-auth=mysql_native_password など）
         if auth.is_empty() && needs_pw {
+            // caching_sha2_password と名乗って空で来るのは、その方式を持たないクライアント（MariaDB のクライアントなど）。
+            // MySQL がアカウントの方式に切り替えさせるのと同じく、mysql_native_password で答えてもらう
+            if plugin == SHA2_PLUGIN {
+                plugin = NATIVE_PLUGIN.into();
+            }
             let mut sw = vec![0xfe];
             sw.extend_from_slice(plugin.as_bytes());
             sw.push(0);
@@ -1446,6 +1451,11 @@ impl Conn {
             Err(e) => return self.send_err(&e),
         };
         if stmts.is_empty() {
+            // 注釈だけの文（mariadb-dump の /*M!100100 ... */ など）は何もせずに OK（MySQL と同じ）。本当に空なら 1065
+            if !sql.trim().is_empty() {
+                self.send_ok(0, 0, false)?;
+                return self.flush();
+            }
             return self.send_err_code(1065, "42000", "Query was empty（SQL がありません）");
         }
         let n = stmts.len();
