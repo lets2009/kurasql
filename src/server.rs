@@ -628,17 +628,7 @@ fn col_info_from(o: &crate::resultmeta::ColumnOrigin) -> ColInfo {
 fn value_bytes_typed(v: &Value, ci: &ColInfo) -> Option<Vec<u8>> {
     match v {
         Value::DateTime(_) | Value::Time(_) if matches!(ci.ty, T_DATETIME | T_TIMESTAMP | T_TIME) && ci.decimals <= 6 => {
-            let s = v.to_string();
-            let (head, frac) = match s.split_once('.') {
-                Some((h, f)) => (h.to_string(), f.to_string()),
-                None => (s, String::new()),
-            };
-            let d = ci.decimals as usize;
-            if d == 0 {
-                return Some(head.into_bytes());
-            }
-            let f: String = frac.chars().chain(std::iter::repeat('0')).take(d).collect();
-            Some(format!("{head}.{f}").into_bytes())
+            crate::value::temporal_text(v, ci.decimals).map(String::into_bytes)
         }
         _ => value_bytes(v),
     }

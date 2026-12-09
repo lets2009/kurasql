@@ -406,7 +406,20 @@ fn run_sql(db: &mut Database, sql: &str, _interactive: bool) -> bool {
         let res = db.execute_statement(stmt);
         let secs = start.elapsed().as_secs_f64();
         match res {
-            Ok(Output::Rows { columns, rows }) => {
+            Ok(Output::Rows { columns, mut rows }) => {
+                // 日時の列は、秒の小数を列（式）の桁数ちょうどで出す（MySQL と同じ）
+                let origins = hakodb::resultmeta::take_result_origins();
+                if origins.len() == columns.len() {
+                    for r in &mut rows {
+                        for (v, o) in r.iter_mut().zip(&origins) {
+                            if let Some(o) = o
+                                && let Some(s) = hakodb::value::temporal_text(v, o.info.fsp)
+                            {
+                                *v = hakodb::Value::Text(s);
+                            }
+                        }
+                    }
+                }
                 if rows.is_empty() {
                     println!("結果は 0 行です（{secs:.3} 秒）\n");
                 } else {

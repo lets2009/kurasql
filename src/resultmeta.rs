@@ -1,7 +1,8 @@
 //! 結果の列が、どの表のどの列から来たか（MySQL の通信で、列の型・長さ・NOT NULL・主キーの印を表の定義どおりに返す）。
 //!
 //! SELECT の列が表の列そのもの（`a`・`t.a`・`*`・`t.*`）なら表の定義を返す。式などは None（値から型を決める）。
-use crate::ast::{Expr, Select, SelectItem, Source, Statement};
+use crate::ast::{BinaryOp, Expr, Select, SelectItem, Source, Statement};
+use crate::value::Value;
 use crate::catalog::TableMeta;
 use crate::value::{DataType, TypeInfo};
 use crate::Database;
@@ -142,6 +143,24 @@ impl Database {
                         _ => None,
                     });
                 }
+                // 日時の式：型と秒の小数の桁数（MAX(列)・NOW(3)・CAST(... AS DATETIME(2))・列 + INTERVAL など）
+                SelectItem::Expr { expr, .. } if temporal_of(expr, from).is_some() => {
+                    let (ty, fsp) = temporal_of(expr, from).unwrap();
+                    let name = if ty == DataType::Time { "TIME" } else { "DATETIME" };
+                    out.push(Some(ColumnOrigin {
+                        table: String::new(),
+                        column: String::new(),
+                        ty,
+                        info: TypeInfo { fsp, display: if fsp > 0 { format!("{name}({fsp})") } else { name.into() }, ..Default::default() },
+                        not_null: false,
+                        primary_key: false,
+                        auto_increment: false,
+                        unique_key: false,
+                        multiple_key: false,
+                        part_key: false,
+                        sum: false,
+                    }));
+                }
                 SelectItem::Expr { expr, .. } if is_sum(expr) => out.push(Some(ColumnOrigin {
                     table: String::new(),
                     column: String::new(),
@@ -159,5 +178,78 @@ impl Database {
             }
         }
         out
+    }
+}
+
+/// 式が日時（DATETIME・TIMESTAMP・TIME）なら、型と秒の小数の桁数（MySQL の型の決め方に合わせる）。分からなければ None
+fn temporal_of(e: &Expr, from: &[(String, Option<&TableMeta>)]) -> Option<(DataType, u8)> {
+    // 引数の数（定数）を桁数として読む
+    let lit_fsp = |args: &[Expr]| -> Option<u8> {
+        match args.first() {
+            None => Some(0),
+            Some(Expr::Literal(Value::Int(n))) if (0..=6).contains(n) => Some(*n as u8),
+            _ => None,
+        }
+    };
+    // どれも同じ日時の型なら、桁数のいちばん大きいもの（NULL は数えない）
+    let combine = |xs: &[&Expr]| -> Option<(DataType, u8)> {
+        let mut out: Option<(DataType, u8)> = None;
+        for x in xs {
+            if matches!(x, Expr::Literal(Value::Null)) {
+                continue;
+            }
+            let (t, f) = temporal_of(x, from)?;
+            out = match out {
+                None => Some((t, f)),
+                Some((t0, f0)) if t0 == t => Some((t, f0.max(f))),
+                _ => return None,
+            };
+        }
+        out
+    };
+    match e {
+        Expr::Column { table, name } | Expr::ColumnAt { table, name, .. } => {
+            let mut hits = from
+                .iter()
+                .filter(|(a, _)| table.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(a)))
+                .filter_map(|(_, m)| (*m)?.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+            let c = hits.next()?;
+            if hits.next().is_some() {
+                return None;
+            }
+            matches!(c.ty, DataType::DateTime | DataType::Time).then_some((c.ty, c.info.fsp))
+        }
+        Expr::Function { name, args, .. } => match name.as_str() {
+            "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "SYSDATE" | "UTC_TIMESTAMP" => Some((DataType::DateTime, lit_fsp(args)?)),
+            "CURTIME" | "CURRENT_TIME" | "UTC_TIME" => Some((DataType::Time, lit_fsp(args)?)),
+            "CAST" | "CONVERT" if args.len() == 2 => {
+                let ty = args[1].to_string().trim_matches('\'').to_ascii_uppercase();
+                let digits = |s: &str| s.trim_start_matches('(').trim_end_matches(')').trim().parse::<u8>().ok().filter(|n| *n <= 6);
+                if let Some(rest) = ty.strip_prefix("DATETIME") {
+                    Some((DataType::DateTime, if rest.is_empty() { 0 } else { digits(rest)? }))
+                } else if let Some(rest) = ty.strip_prefix("TIME").filter(|r| !r.starts_with("STAMP")) {
+                    Some((DataType::Time, if rest.is_empty() { 0 } else { digits(rest)? }))
+                } else {
+                    None
+                }
+            }
+            "MAX" | "MIN" | "ANY_VALUE" | "IFNULL" | "COALESCE" => combine(&args.iter().collect::<Vec<_>>()),
+            "NULLIF" => args.first().and_then(|a| temporal_of(a, from)),
+            "IF" if args.len() == 3 => combine(&[&args[1], &args[2]]),
+            "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" => args.first().and_then(|a| temporal_of(a, from)).filter(|(t, _)| *t == DataType::DateTime),
+            _ => None,
+        },
+        // 日時 ± INTERVAL は元の日時の型（秒の小数の桁数もそのまま）
+        Expr::Binary { op: BinaryOp::Add | BinaryOp::Sub, left, right } if crate::eval::as_interval(right).is_some() => {
+            temporal_of(left, from).filter(|(t, _)| *t == DataType::DateTime)
+        }
+        Expr::Case { whens, else_, .. } => {
+            let mut xs: Vec<&Expr> = whens.iter().map(|(_, r)| r).collect();
+            if let Some(e) = else_ {
+                xs.push(e);
+            }
+            combine(&xs)
+        }
+        _ => None,
     }
 }

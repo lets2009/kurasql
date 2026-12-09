@@ -1402,6 +1402,9 @@ impl Database {
             let mut l = format!("  {} {}", quote(&c.name), mysql_type_name(&c.info.display));
             if c.not_null {
                 l.push_str(" NOT NULL");
+            } else if c.info.display.to_ascii_uppercase().starts_with("TIMESTAMP") {
+                // NULL を許す TIMESTAMP は NULL と書く（MySQL と同じ）
+                l.push_str(" NULL");
             }
             match (&c.default, &c.generated) {
                 (_, Some(g)) => l.push_str(&format!(" GENERATED ALWAYS AS ({g}) {}", if c.stored { "STORED" } else { "VIRTUAL" })),

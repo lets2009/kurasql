@@ -513,3 +513,29 @@ fn headers_are_written_text_and_origins_follow_the_table() {
     let Output::Rows { columns, .. } = db.execute("SELECT * FROM v").unwrap().pop().unwrap() else { panic!() };
     assert_eq!(columns, vec!["id*2", "vc"]);
 }
+
+/// 日時の式の結果の列にも、秒の小数の桁数が付く（MySQL と同じ桁数で返す）
+#[test]
+fn temporal_expression_fsp() {
+    let (_f, mut db) = open();
+    db.execute("CREATE TABLE f (id INT PRIMARY KEY, a DATETIME, b DATETIME(3), c TIME(2), d TIMESTAMP(6))").unwrap();
+    db.execute("INSERT INTO f VALUES (1, '2026-01-02 03:04:05', '2026-01-02 03:04:05.123456', '03:04:05.9876', '2026-01-02 03:04:05.5')").unwrap();
+    let fsps = |db: &mut Database, sql: &str| -> Vec<Option<u8>> {
+        db.execute(sql).unwrap();
+        hakodb::resultmeta::take_result_origins().into_iter().map(|o| o.map(|o| o.info.fsp)).collect()
+    };
+    assert_eq!(fsps(&mut db, "SELECT MAX(b), MIN(c) FROM f"), vec![Some(3), Some(2)]);
+    assert_eq!(
+        fsps(&mut db, "SELECT b + INTERVAL 1 SECOND, IFNULL(b, a), NOW(3), CURTIME(2), CAST(a AS DATETIME(4)), CASE WHEN id = 1 THEN b ELSE d END FROM f"),
+        vec![Some(3), Some(3), Some(3), Some(2), Some(4), Some(6)]
+    );
+    // 日時でない式は付けない
+    assert_eq!(fsps(&mut db, "SELECT id + 1, CONCAT(b) FROM f"), vec![None, None]);
+    // 桁数ちょうどの文字にする
+    let v = rows(&mut db, "SELECT b, c FROM f").remove(0);
+    assert_eq!(hakodb::value::temporal_text(&v[0], 3).as_deref(), Some("2026-01-02 03:04:05.123"));
+    assert_eq!(hakodb::value::temporal_text(&v[0], 0).as_deref(), Some("2026-01-02 03:04:05"));
+    assert_eq!(hakodb::value::temporal_text(&v[1], 2).as_deref(), Some("03:04:05.99"));
+    // NULL を許す TIMESTAMP は NULL と書く（MySQL と同じ）
+    assert!(rows(&mut db, "SHOW CREATE TABLE f")[0][1].to_string().contains("`d` timestamp(6) NULL DEFAULT NULL"));
+}

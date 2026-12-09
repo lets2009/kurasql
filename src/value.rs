@@ -237,6 +237,20 @@ pub enum Value {
     Json(String),
 }
 
+/// 日時・時刻を、秒の小数を fsp 桁ちょうどにした文字にする（MySQL の列の表示と同じ）。日時でなければ None
+pub fn temporal_text(v: &Value, fsp: u8) -> Option<String> {
+    if !matches!(v, Value::DateTime(_) | Value::Time(_)) || fsp > 6 {
+        return None;
+    }
+    let s = v.to_string();
+    let (head, frac) = s.split_once('.').unwrap_or((s.as_str(), ""));
+    if fsp == 0 {
+        return Some(head.to_string());
+    }
+    let f: String = frac.chars().chain(std::iter::repeat('0')).take(fsp as usize).collect();
+    Some(format!("{head}.{f}"))
+}
+
 /// 文字列を数として読む（"12"→INT、"1.5"→DECIMAL、"1e3"→DOUBLE）
 pub fn parse_number(s: &str) -> Option<Value> {
     let t = s.trim();
