@@ -1222,3 +1222,35 @@ fn ok_packet_info() {
     assert_eq!(info(&mut c, "DELETE FROM t WHERE id = 4"), "");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// CALL の中の文がロックを待つとき：CALL 全体をやり直す（中の文は 1 回だけ効く）。
+/// 中で COMMIT した後のロック待ちは、やり直せないので 1205（確定した分は残る）
+#[test]
+fn call_waits_for_locks() {
+    let (port, dir) = start("", Duration::from_millis(1500));
+    let mut a = Client::connect(port, "root", "", "app").unwrap();
+    a.one("CREATE TABLE w (id INT PRIMARY KEY, n INT); INSERT INTO w VALUES (5, 0); CREATE TABLE lg (x INT)");
+    a.one("CREATE PROCEDURE bump() BEGIN INSERT INTO lg VALUES (1); UPDATE w SET n = n + 1 WHERE id = 5; END");
+    a.one("CREATE PROCEDURE bump2() BEGIN INSERT INTO lg VALUES (2); COMMIT; UPDATE w SET n = n + 1 WHERE id = 5; END");
+    a.one("BEGIN");
+    a.one("UPDATE w SET n = 100 WHERE id = 5");
+    let h = std::thread::spawn(move || {
+        let mut b = Client::connect(port, "root", "", "app").unwrap();
+        let r = b.one("CALL bump()");
+        (r, b)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    a.one("COMMIT");
+    let (r, mut b) = h.join().unwrap();
+    assert!(matches!(r, Reply::Ok { .. }), "{r:?}");
+    assert_eq!(a.value("SELECT COUNT(*) FROM lg").unwrap(), "1");
+    assert_eq!(a.value("SELECT n FROM w").unwrap(), "101");
+    // 中で COMMIT した後に待つことになったら 1205（待たない）。COMMIT した INSERT は残る
+    a.one("BEGIN");
+    a.one("UPDATE w SET n = 200 WHERE id = 5");
+    assert!(matches!(b.one("CALL bump2()"), Reply::Err { code: 1205, .. }));
+    a.one("COMMIT");
+    assert_eq!(a.value("SELECT COUNT(*) FROM lg WHERE x = 2").unwrap(), "1");
+    assert_eq!(a.value("SELECT n FROM w").unwrap(), "200");
+    let _ = std::fs::remove_dir_all(dir);
+}

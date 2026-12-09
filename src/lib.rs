@@ -594,6 +594,11 @@ impl Database {
                 }
                 let mark = self.session.txn.touches.len();
                 let rows_mark = self.session.txn.rows.len();
+                // いちばん外の CALL：中の文は 1 文ずつ取り消せる（失敗しても、それより前の文の変更は残す）
+                let is_call = matches!(stmt, Statement::Call { .. }) && !routine::in_routine();
+                if is_call {
+                    routine::begin_call();
+                }
                 self.pager.begin_statement();
                 let ddl = if txn::is_ddl(&stmt) { txn::ddl_targets(&stmt) } else { Vec::new() };
                 let res = self.run(stmt);
@@ -614,6 +619,19 @@ impl Database {
                             self.commit_txn()?;
                         }
                         Ok(o)
+                    }
+                    // CALL の中の文のエラー：失敗した文はもう取り消してあるので、それより前の文の変更は残して確定する
+                    // （MySQL の自動確定と同じ結果）。ロック待ち・デッドロックは CALL 全体を取り消してやり直す
+                    // （途中で確定していたらやり直せないので、時間切れのエラーにする）
+                    Err(e) if is_call && (routine::call_committed() || !matches!(e, DbError::LockWait(_) | DbError::Deadlock)) => {
+                        self.pager.end_statement();
+                        if !self.session.txn.in_txn {
+                            self.commit_txn()?;
+                        }
+                        Err(match e {
+                            DbError::LockWait(_) => DbError::Exec("Lock wait timeout exceeded; try restarting transaction".into()),
+                            e => e,
+                        })
                     }
                     Err(e) => {
                         self.pager.undo_statement();

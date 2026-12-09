@@ -92,6 +92,39 @@ fn fit(v: Value, ty: Option<DataType>) -> Value {
     }
 }
 
+/// トリガー・関数の中か（そこから呼んだプロシージャも。呼んだ文の一部なので、途中で確定できない）
+fn inside_statement() -> bool {
+    FRAMES.with(|f| f.borrow().iter().any(|fr| fr.kind != Kind::Procedure))
+}
+
+/// 複合文の本文を動かしている間か（中の文は作った人の権限で動く：SQL SECURITY DEFINER）
+pub(crate) fn in_routine() -> bool {
+    FRAMES.with(|f| !f.borrow().is_empty())
+}
+
+thread_local! {
+    /// この CALL の中で確定・取り消しをしたか（したら CALL 全体の取り消し・やり直しはできない）
+    static CALL_COMMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// いちばん外の CALL を始める
+pub(crate) fn begin_call() {
+    CALL_COMMITTED.with(|c| c.set(false));
+}
+
+/// この CALL の中で確定・取り消しをしたか
+pub(crate) fn call_committed() -> bool {
+    CALL_COMMITTED.with(|c| c.get())
+}
+
+/// 途中で確定した後のロック待ちは待てない（CALL をやり直すと、確定した分がもう一度動く）：時間切れのエラーにする
+fn no_wait(e: DbError) -> DbError {
+    match e {
+        DbError::LockWait(_) if call_committed() => DbError::Exec("Lock wait timeout exceeded; try restarting transaction".into()),
+        e => e,
+    }
+}
+
 fn top<T>(f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
     FRAMES.with(|fs| fs.borrow_mut().last_mut().map(f))
 }
@@ -422,12 +455,18 @@ impl Database {
             PStmt::Sql(st) => {
                 let mut st = (**st).clone();
                 let kind = top(|fr| fr.kind).unwrap_or_default();
-                // 確定・表の形の変更は本文では使えない（MySQL のトリガー・関数と同じ。プロシージャはまだ対応していない）
-                if crate::txn::is_ddl(&st) || matches!(st, Statement::Begin { .. } | Statement::Commit | Statement::Rollback) {
-                    return match kind {
-                        Kind::Procedure => exec_err("ストアドプロシージャの中の確定・表の形の変更にはまだ対応していません"),
-                        _ => exec_err("Explicit or implicit commit is not allowed in stored function or trigger.（トリガー・関数の中では確定・表の形の変更はできません）"),
-                    };
+                let txn_control = matches!(
+                    st,
+                    Statement::Begin { .. } | Statement::Commit | Statement::Rollback | Statement::Savepoint(_) | Statement::RollbackTo(_) | Statement::ReleaseSavepoint(_)
+                );
+                if crate::txn::is_ddl(&st) || txn_control {
+                    // トリガー・関数（と、それから呼んだプロシージャ）の中では、確定・表の形の変更はできない（MySQL と同じ）
+                    if inside_statement() {
+                        return exec_err("Explicit or implicit commit is not allowed in stored function or trigger.（トリガー・関数の中では確定・表の形の変更はできません）");
+                    }
+                    subst_statement(&mut st)?;
+                    self.procedure_txn_statement(st)?;
+                    return Ok(Flow::Next);
                 }
                 let firing = FIRING.with(|f| f.borrow().clone());
                 if let Some(t) = written_tables(&st).into_iter().find(|t| firing.contains(t)) {
@@ -439,7 +478,8 @@ impl Database {
                 if !matches!(st, Statement::Call { .. }) {
                     subst_statement(&mut st)?;
                 }
-                let out = self.run(st)?;
+                // プロシージャの文は 1 文ずつ：失敗したらその文だけを取り消す（それより前の文は残る。MySQL と同じ）
+                let out = if kind == Kind::Procedure { self.run_one_in_procedure(st)? } else { self.run(st)? };
                 // 結果の表：プロシージャは CALL で返す。トリガー・関数は返せない（MySQL と同じ）
                 let mut rows: Vec<Output> = match out {
                     o @ Output::Rows { .. } => vec![o],
@@ -668,6 +708,52 @@ impl Database {
                 Err(DbError::Signal { code, state: state.clone(), msg })
             }
         }
+    }
+}
+
+impl Database {
+    /// プロシージャの中の文を 1 つ動かす。失敗したらその文の変更だけを取り消す
+    fn run_one_in_procedure(&mut self, st: Statement) -> Result<Output> {
+        let outer = self.pager.begin_nested();
+        let marks = (self.session.txn.touches.len(), self.session.txn.rows.len());
+        let committed_before = call_committed();
+        let out = self.run(st);
+        // 途中で確定したら、確定した分はもう戻さない
+        let ok = out.is_ok() || (!committed_before && call_committed());
+        self.pager.end_nested(outer, ok);
+        if !ok {
+            self.reload_catalog()?;
+            self.session.txn.touches.truncate(marks.0);
+            self.session.txn.rows.truncate(marks.1);
+        }
+        out.map_err(no_wait)
+    }
+
+    /// プロシージャの中の START TRANSACTION・COMMIT・ROLLBACK・SAVEPOINT・表の形の変更（MySQL と同じ動き）
+    fn procedure_txn_statement(&mut self, st: Statement) -> Result<()> {
+        let ddl = crate::txn::is_ddl(&st);
+        let begin = matches!(st, Statement::Begin { .. });
+        // 表の形の変更・START TRANSACTION は、その前の変更を確定する（自動確定の CALL の途中の変更も）
+        if (ddl || begin) && self.session.txn.id != 0 && !self.session.txn.in_txn {
+            self.commit_txn()?;
+        }
+        if ddl && self.session.txn.in_txn {
+            self.commit_txn()?;
+        }
+        CALL_COMMITTED.with(|c| c.set(true));
+        self.pager.end_statement();
+        if ddl {
+            // 表の形の変更は、ふつうの文と同じく 1 文で確定する
+            self.execute_inner(st).map_err(no_wait)?;
+        } else {
+            self.execute_inner(st)?;
+        }
+        // CALL の残りの文のために、文の取り消しの控えと番号を用意し直す
+        self.pager.begin_statement();
+        if self.session.txn.id == 0 {
+            self.prepare_write(false).map_err(no_wait)?;
+        }
+        Ok(())
     }
 }
 

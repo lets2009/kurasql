@@ -521,7 +521,7 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1369, "HY000")
             } else if has("権限がありません") {
                 (1227, "42000")
-            } else if has("ロック待ち") {
+            } else if has("ロック待ち") || has("Lock wait timeout exceeded") {
                 (1205, "HY000")
             } else if has("外部キー") && has("参照しているので") {
                 (1451, "23000")

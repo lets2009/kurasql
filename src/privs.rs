@@ -504,7 +504,8 @@ impl Database {
     }
 
     pub(crate) fn check_privileges(&self, st: &Statement) -> Result<()> {
-        if self.session.user.is_none() {
+        // 管理者・ストアドプロシージャの中の文（作った人の権限で動く：SQL SECURITY DEFINER）
+        if self.session.user.is_none() || crate::routine::in_routine() {
             return Ok(());
         }
         for (p, t) in self.required(st) {

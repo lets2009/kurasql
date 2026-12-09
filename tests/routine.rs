@@ -233,3 +233,53 @@ fn recursion_and_definitions() {
     db.execute("DROP PROCEDURE IF EXISTS nope").unwrap();
     assert_eq!(rows(&mut db, "SHOW WARNINGS")[0][..2], ["Note".to_string(), "1305".to_string()]);
 }
+
+/// プロシージャの中の文は 1 文ずつ：失敗した文だけ取り消し、前の文は残る（MySQL の自動確定と同じ結果）。
+/// 中で START TRANSACTION・COMMIT・ROLLBACK・SAVEPOINT・表の形の変更も使える
+#[test]
+fn procedure_statements_commit_like_mysql() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20))").unwrap();
+    db.execute("CREATE PROCEDURE p_auto() BEGIN INSERT INTO t VALUES (1, 'first'); INSERT INTO t VALUES (1, 'dup'); INSERT INTO t VALUES (2, 'never'); END").unwrap();
+    assert_eq!(code(&mut db, "CALL p_auto()"), 1062);
+    assert_eq!(col(&mut db, "SELECT v FROM t"), vec!["first"]);
+    db.execute(
+        "CREATE PROCEDURE p_txn() BEGIN
+           START TRANSACTION; INSERT INTO t VALUES (10, 'rolled back'); ROLLBACK;
+           START TRANSACTION; INSERT INTO t VALUES (11, 'committed'); SAVEPOINT s1; INSERT INTO t VALUES (12, 'to s1'); ROLLBACK TO s1; COMMIT;
+         END",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE PROCEDURE p_ddl() BEGIN
+           CREATE TABLE tmp_p (a INT);
+           INSERT INTO tmp_p VALUES (1), (2);
+           INSERT INTO t SELECT 20 + a, 'from tmp' FROM tmp_p;
+           DROP TABLE tmp_p;
+         END",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE PROCEDURE p_handler() BEGIN
+           DECLARE CONTINUE HANDLER FOR 1062 INSERT INTO t VALUES (31, 'handled');
+           INSERT INTO t VALUES (30, 'ok'), (1, 'dup in middle'), (32, 'after dup');
+         END",
+    )
+    .unwrap();
+    db.execute("CALL p_txn()").unwrap();
+    db.execute("CALL p_ddl()").unwrap();
+    db.execute("CALL p_handler()").unwrap();
+    assert_eq!(col(&mut db, "SELECT id FROM t ORDER BY id"), vec!["1", "11", "21", "22", "31"]);
+    assert!(col(&mut db, "SHOW TABLES").iter().all(|t| t != "tmp_p"));
+    // トランザクションの中で CALL した失敗は、その文だけ取り消す（トランザクションは続く）
+    db.execute("BEGIN").unwrap();
+    assert_eq!(code(&mut db, "CALL p_auto()"), 1062);
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(col(&mut db, "SELECT COUNT(*) FROM t"), vec!["5"]);
+    // トリガーの中から呼んだプロシージャでは確定できない
+    db.execute("CREATE TABLE z (a INT)").unwrap();
+    db.execute("CREATE PROCEDURE p_commit() COMMIT").unwrap();
+    db.execute("CREATE TRIGGER z_bi BEFORE INSERT ON z FOR EACH ROW CALL p_commit()").unwrap();
+    assert_eq!(code(&mut db, "INSERT INTO z VALUES (1)"), 1422);
+}
