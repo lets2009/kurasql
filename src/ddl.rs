@@ -501,9 +501,16 @@ impl Database {
             t.last_page = 0;
             t.auto_inc = 0;
             t.fks.clear();
+            // 元の表のページを共有しないよう、索引・全文検索の索引・履歴の索引はすべて作り直す
+            // （履歴の索引を共有していて、片方を消すともう片方の索引のページまで空きに戻していた）
             for ix in &mut t.indexes {
                 ix.root = 0;
             }
+            for f in &mut t.fulltext {
+                f.root = 0;
+                f.docs = 0;
+            }
+            t.hist_root = 0;
             self.catalog.tables.push(t);
             let ti = self.catalog.tables.len() - 1;
             self.fill_new_indexes(ti)?;

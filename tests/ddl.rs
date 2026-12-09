@@ -427,3 +427,21 @@ fn rename_fulltext_index_and_sum_type_hint() {
     let o = hakodb::resultmeta::take_result_origins();
     assert_eq!(o.iter().map(|x| x.as_ref().is_some_and(|c| c.sum)).collect::<Vec<_>>(), vec![true, true, true, false]);
 }
+
+/// CREATE TABLE ... LIKE の表は元の表とページを共有しない（片方を消しても、もう片方は壊れない）
+#[test]
+fn create_like_does_not_share_pages() {
+    let (_f, mut db) = open();
+    ok(&mut db, "CREATE TABLE src (id INT PRIMARY KEY, name VARCHAR(30), body TEXT, KEY (name), FULLTEXT (body))");
+    ok(&mut db, "INSERT INTO src VALUES (1, 'a', 'hello world'), (2, 'b', 'good morning')");
+    ok(&mut db, "UPDATE src SET name = 'c' WHERE id = 2");
+    ok(&mut db, "CREATE TABLE cp LIKE src");
+    ok(&mut db, "INSERT INTO cp VALUES (9, 'z', 'other words')");
+    ok(&mut db, "UPDATE cp SET name = 'y'");
+    ok(&mut db, "RENAME TABLE cp TO cp2");
+    ok(&mut db, "DROP TABLE cp2");
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM src WHERE MATCH(body) AGAINST ('hello')"), "1");
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM src ALL VERSIONS"), "3");
+    ok(&mut db, "DROP TABLE src");
+    ok(&mut db, "CREATE TABLE again (x INT)");
+}
