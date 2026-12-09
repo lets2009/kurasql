@@ -890,3 +890,39 @@ fn opens_v12_files_and_rebuilds_btrees_in_the_new_layout() {
     let mut db = Database::open(&f.0).unwrap();
     check(&mut db);
 }
+
+/// 表・索引のページはまとめて取る（取っておいただけのページはファイルより先にあってよい）。
+/// 落ちてから開き直しても、OPTIMIZE で使っていない分を返しても、中身は変わらない
+#[test]
+fn page_extents_survive_crash_and_optimize() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE a (id INT PRIMARY KEY, v INT, s TEXT, INDEX (v))").unwrap();
+    db.execute("CREATE TABLE b (id INT PRIMARY KEY, v INT, INDEX (v))").unwrap();
+    // 2 つの表に交互に入れる（まとめて取らないと、ページが交互に並ぶ）
+    for k in 0..40 {
+        let va: Vec<String> = (k * 500..(k + 1) * 500).map(|i| format!("({i}, {}, '{}')", (i * 7919) % 20000, "x".repeat(40))).collect();
+        let vb: Vec<String> = (k * 500..(k + 1) * 500).map(|i| format!("({i}, {})", (i * 104729) % 20000)).collect();
+        db.execute(&format!("INSERT INTO a VALUES {}", va.join(","))).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {}", vb.join(","))).unwrap();
+    }
+    let pages = db.page_count();
+    db.simulate_crash();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(db.page_count(), pages);
+    for t in ["a", "b"] {
+        assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM {t}")), int(20000));
+        assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM {t} WHERE v + 0 >= 0")), int(20000));
+        assert_eq!(one(&mut db, &format!("SELECT COUNT(*) FROM {t} WHERE v >= 0")), int(20000));
+    }
+    // 表を消して OPTIMIZE すると、取っておいただけのページも返してファイルが縮む
+    db.execute("DROP TABLE a").unwrap();
+    db.execute("OPTIMIZE TABLE b").unwrap();
+    assert!(db.page_count() < pages, "{} < {pages}", db.page_count());
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(one(&mut db, "SELECT SUM(v) FROM b"), one(&mut db, "SELECT SUM(v + 0) FROM b WHERE id >= 0"));
+    // 縮んだあとも入れられる
+    db.execute("INSERT INTO b VALUES (100000, 1)").unwrap();
+    assert_eq!(one(&mut db, "SELECT COUNT(*) FROM b"), int(20001));
+}

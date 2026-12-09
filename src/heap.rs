@@ -120,7 +120,9 @@ pub fn insert(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId
     let big = data.len() > INLINE_MAX;
     let stub;
     let data: &[u8] = if big {
-        let first = write_overflow(pager, &data[INLINE_KEEP..])?;
+        // あふれページは本体のページと分けて、表ごとにまとめる（全件を読むときに本体のページが続くように）
+        let owner = (t.first_page != 0).then_some(t.first_page | crate::pager::OVERFLOW_OWNER);
+        let first = write_overflow(pager, &data[INLINE_KEEP..], owner)?;
         let mut s = Vec::with_capacity(STUB_LEN);
         s.extend_from_slice(&data[..INLINE_KEEP]);
         s.extend_from_slice(&first.to_le_bytes());
@@ -138,7 +140,8 @@ pub fn insert(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId
             slot: s,
         });
     }
-    let np = pager.allocate()?;
+    // 表の本体のページは、表ごとのまとまりから取る（最初のページが表の目印）
+    let np = pager.allocate_in((t.first_page != 0).then_some(t.first_page))?;
     let s = {
         let b = pager.page_mut(np)?;
         init_page(b);
@@ -154,11 +157,14 @@ pub fn insert(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId
 }
 
 /// あふれページのつながりにデータを書き、最初のページを返す
-fn write_overflow(pager: &mut Pager, data: &[u8]) -> Result<PageId> {
+fn write_overflow(pager: &mut Pager, data: &[u8], owner: Option<PageId>) -> Result<PageId> {
     let chunks: Vec<&[u8]> = data.chunks(OVF_DATA).collect();
     let mut ids = Vec::with_capacity(chunks.len());
     for _ in &chunks {
-        ids.push(pager.allocate()?);
+        ids.push(match owner {
+            Some(o) => pager.allocate_in(Some(o))?,
+            None => pager.allocate()?,
+        });
     }
     for (k, c) in chunks.iter().enumerate() {
         let next = ids.get(k + 1).copied().unwrap_or(0);
@@ -244,9 +250,32 @@ pub fn delete(pager: &mut Pager, rid: RowId) -> Result<()> {
 
 /// テーブルの全行を 1 行ずつ f に渡す（行ごとのコピーをしない。ページを 1 枚ずつ写して読む）
 pub fn scan_each(pager: &mut Pager, first: PageId, f: &mut dyn FnMut(RowId, &[u8]) -> Result<()>) -> Result<()> {
+    // 本体のページは表ごとのまとまりに続いて並ぶ。まとまりに飛ぶたびに、そのまとまりの分だけ先読みを頼む
+    // （順に読むときの先読みは止める。ほかの表・索引のまとまりまで読んでしまうので）
+    if first != 0 {
+        pager.prefetch_span(first, crate::pager::EXT_MAX);
+    }
+    let r = scan_pages(pager, first, f);
+    pager.prefetch_runs(&[], false);
+    r
+}
+
+fn scan_pages(pager: &mut Pager, first: PageId, f: &mut dyn FnMut(RowId, &[u8]) -> Result<()>) -> Result<()> {
     let mut page = Box::new([0u8; PAGE_SIZE]);
     let mut pid = first;
+    // 先読みを頼んだ範囲の終わり。表のまとまりはファイルの前から後ろへ並ぶ（間にほかの表・索引のまとまりを挟む）ので、
+    // 飛ぶのを待たずに、いつも 1〜2 まとまり先まで頼んでおく（飛んだ先がその中なら待たずに済む）
+    const EXT: PageId = crate::pager::EXT_MAX;
+    let mut asked = first.saturating_add(EXT);
     while pid != 0 {
+        if pid < asked.saturating_sub(2 * EXT) || pid >= asked {
+            // 遠くへ飛んだ：そこから頼み直す
+            pager.prefetch_span(pid, 2 * EXT);
+            asked = pid.saturating_add(2 * EXT);
+        } else if pid + EXT >= asked {
+            pager.prefetch_span(asked, EXT);
+            asked = asked.saturating_add(EXT);
+        }
         page.copy_from_slice(&pager.page(pid)?[..]);
         let b = &page[..];
         let n = get_u16(b, 4) as usize;

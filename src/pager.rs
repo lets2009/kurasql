@@ -271,7 +271,33 @@ struct Header {
     free_head: PageId,
     last_ts: i64,
     pending: u32,
+    /// 表・索引ごとにまとめて取っておいたページ（持ち主 0 = 空き）
+    ext: [Ext; EXT_SLOTS],
 }
+
+/// 1 つの持ち主（表の本体・索引）のために、ファイルの終わりからまとめて取っておいたページ。
+/// 同じ表・索引のページがファイルの中で続くので、全件を読むときにあちこちを読まずに済む（InnoDB のエクステントと同じ考え）
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Ext {
+    owner: PageId,
+    /// 次に使うページ（end まで）
+    next: PageId,
+    end: PageId,
+    /// まとまりを取ったことがあれば前に取った数（次は倍にする。8 から 64 まで）。
+    /// まだなら（end = 0）、空きページから 1 枚ずつもらった数
+    size: u32,
+}
+
+/// ヘッダーに持てる持ち主の数（ヘッダーのページの 64 バイト目から 16 バイトずつ）
+const EXT_SLOTS: usize = 200;
+const EXT_OFF: usize = 64;
+const EXT_FIRST: u32 = 8;
+/// まとまりの大きさの上限（1MB）。全件を読むとき、まとまりの境目ごとに飛ぶので大きめにする
+pub const EXT_MAX: u32 = 256;
+/// 持ち主の最初のこれだけのページは、空きページがあればそれを使う（小さい表は空きを使い回す。InnoDB と同じ考え）
+const FRAG_PAGES: u32 = 16;
+/// あふれページの持ち主（表の本体の持ち主と分ける）
+pub const OVERFLOW_OWNER: PageId = 0x8000_0000;
 
 /// 1 つの文の取り消し用：変更前のページと、ヘッダーの値
 pub struct Undo {
@@ -338,6 +364,8 @@ pub struct Pager {
     snap: Option<u64>,
     /// ファイルから最後に読んだページと、先読みを頼んだ終わり（順に読んでいるときに先を OS に読ませる）
     ahead: std::cell::Cell<(PageId, PageId)>,
+    /// 読むページを呼び出し側がちょうどの範囲で先読みさせているので、順に読むときの先読みはしない
+    exact_ahead: std::cell::Cell<bool>,
     /// unflushed がこれを超えたら本体に書く
     unflushed_max: usize,
     /// まとめて確定（None なら確定のたびに自分で同期する）
@@ -398,6 +426,7 @@ impl Pager {
                 free_head: 0,
                 last_ts: 0,
                 pending: 0,
+                ext: [Ext::default(); EXT_SLOTS],
             },
             header_dirty: false,
             undo: None,
@@ -418,6 +447,7 @@ impl Pager {
             versions: Default::default(),
             snap: None,
             ahead: Default::default(),
+            exact_ahead: Default::default(),
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
@@ -447,8 +477,15 @@ impl Pager {
                 return Err(DbError::Corrupt("ファイルの大きさがページの倍数ではありません".into()));
             }
             p.read_header()?;
-            if (p.h.page_count as u64) * PAGE_SIZE as u64 > len {
-                return Err(DbError::Corrupt("ページ数がファイルの大きさと合いません".into()));
+            let want = p.h.page_count as u64 * PAGE_SIZE as u64;
+            if want > len {
+                // 足りないのが、取っておいただけでまだ書いていないページだけなら正しい（0 で伸ばす）
+                let have = (len / PAGE_SIZE as u64) as PageId;
+                let reserved = |id: PageId| p.h.ext.iter().any(|e| e.owner != 0 && e.next <= id && id < e.end);
+                if !(have..p.h.page_count).all(reserved) {
+                    return Err(DbError::Corrupt("ページ数がファイルの大きさと合いません".into()));
+                }
+                p.file.set_len(want)?;
             }
         }
         Ok(p)
@@ -758,10 +795,14 @@ impl Pager {
         Ok(())
     }
 
-    /// ほぼ順に読んでいるなら、先の 2MB を OS に読んでおいてもらう（全件読みでキャッシュに無いとき、
+    /// ほぼ順に読んでいるなら、先の 1MB を OS に読んでおいてもらう（全件読みでキャッシュに無いとき、
     /// 4KB ずつ待たずに済む）。バッファプールには入れない
     fn read_ahead(&self, id: PageId) {
-        const WINDOW: PageId = 512;
+        // 1 つのまとまり（1MB）の分だけ（それより先はほかの表・索引のまとまりのことが多い）
+        const WINDOW: PageId = EXT_MAX;
+        if self.exact_ahead.get() {
+            return;
+        }
         let (last, until) = self.ahead.get();
         let sequential = id > last && id - last <= 8;
         let mut until = until;
@@ -785,6 +826,38 @@ impl Pager {
             let _ = from;
         }
         self.ahead.set((id, until));
+    }
+
+    /// これから読むページ（番号の小さい順）を、続いた範囲ごとに OS に先読みしてもらう。
+    /// on = true の間は、順に読むときの先読み（先の 2MB）をしない（ほかの表のページまで読んでしまうので）
+    pub fn prefetch_runs(&self, ids: &[PageId], on: bool) {
+        self.exact_ahead.set(on);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.file.as_raw_fd();
+            let mut i = 0;
+            while i < ids.len() {
+                let mut j = i + 1;
+                while j < ids.len() && ids[j] == ids[j - 1] + 1 {
+                    j += 1;
+                }
+                // SAFETY: 開いているファイルの番号と範囲を渡すだけ（結果は使わない）
+                unsafe {
+                    libc::posix_fadvise(fd, ids[i] as i64 * PAGE_SIZE as i64, (j - i) as i64 * PAGE_SIZE as i64, libc::POSIX_FADV_WILLNEED);
+                }
+                i = j;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ids;
+    }
+
+    /// id から n ページを OS に先読みしてもらう（つながりをたどって読む側が、飛んだ先のまとまりを頼む）
+    pub fn prefetch_span(&self, id: PageId, n: u32) {
+        let end = id.saturating_add(n).min(self.h.page_count.max(id + 1));
+        let ids: Vec<PageId> = (id..end).collect();
+        self.prefetch_runs(&ids, true);
     }
 
     /// 読み手が見ている確定の番号
@@ -858,6 +931,10 @@ impl Pager {
             free_head: get_u32(&b, 16),
             last_ts: i64::from_le_bytes(b[20..28].try_into().unwrap()),
             pending: get_u32(&b, 28),
+            ext: std::array::from_fn(|i| {
+                let o = EXT_OFF + i * 16;
+                Ext { owner: get_u32(&b, o), next: get_u32(&b, o + 4), end: get_u32(&b, o + 8), size: get_u32(&b, o + 12) }
+            }),
         };
         self.header_dirty = false;
         Ok(())
@@ -871,6 +948,13 @@ impl Pager {
         put_u32(&mut h[..], 16, self.h.free_head);
         h[20..28].copy_from_slice(&self.h.last_ts.to_le_bytes());
         put_u32(&mut h[..], 28, self.h.pending);
+        for (i, e) in self.h.ext.iter().enumerate().filter(|(_, e)| e.owner != 0) {
+            let o = EXT_OFF + i * 16;
+            put_u32(&mut h[..], o, e.owner);
+            put_u32(&mut h[..], o + 4, e.next);
+            put_u32(&mut h[..], o + 8, e.end);
+            put_u32(&mut h[..], o + 12, e.size);
+        }
         h
     }
 
@@ -935,7 +1019,7 @@ impl Pager {
             wal_path: PathBuf::new(),
             cache: HashMap::default(),
             dirty: HashSet::default(),
-            h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0, pending: 0 },
+            h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0, pending: 0, ext: [Ext::default(); EXT_SLOTS] },
             header_dirty: false,
             undo: None,
             capture: None,
@@ -955,6 +1039,7 @@ impl Pager {
             versions,
             snap: Some(snap),
             ahead: Default::default(),
+            exact_ahead: Default::default(),
             unflushed_max: UNFLUSHED_MAX,
             group: None,
             before: HashMap::default(),
@@ -999,6 +1084,7 @@ impl Pager {
     /// 空きページのつながりを番号の小さい順に並べ直す。ファイルの終わりの空きページは数から外す
     /// （確定のときにファイルを切り詰める）
     pub fn tidy_free_pages(&mut self) -> Result<()> {
+        self.release_extents();
         let mut ids = Vec::new();
         let mut p = self.h.free_head;
         while p != 0 {
@@ -1089,6 +1175,102 @@ impl Pager {
         self.cache.insert(id, Box::new([0u8; PAGE_SIZE]));
         self.dirty.insert(id);
         Ok(id)
+    }
+
+    /// 持ち主（表の本体・索引）のページを 1 枚もらう。持ち主のためにまとめて取っておいたページから順に使い、
+    /// 無くなったらファイルの終わりから次のまとまり（前の倍、64 ページまで）を取る。
+    /// owner が None なら新しい持ち主で、返すページがその持ち主の目印になる
+    pub fn allocate_in(&mut self, owner: Option<PageId>) -> Result<PageId> {
+        if self.readonly {
+            return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
+        }
+        let slot = owner.and_then(|o| self.h.ext.iter().position(|e| e.owner == o));
+        if let Some(i) = slot {
+            let e = &mut self.h.ext[i];
+            if e.next < e.end {
+                let id = e.next;
+                e.next += 1;
+                self.header_dirty = true;
+                return Ok(self.fresh_page(id));
+            }
+        }
+        // 小さいうちは空きページを 1 枚ずつ使う
+        let frag = slot.map(|i| self.h.ext[i]).filter(|e| e.end == 0).map_or(0, |e| e.size);
+        if self.h.free_head != 0 && frag < FRAG_PAGES && slot.is_none_or(|i| self.h.ext[i].end == 0) {
+            let id = self.allocate()?;
+            let o = owner.unwrap_or(id);
+            if let Some(i) = slot.or_else(|| self.h.ext.iter().position(|e| e.owner == 0)) {
+                self.h.ext[i] = Ext { owner: o, next: 0, end: 0, size: frag + 1 };
+            }
+            return Ok(id);
+        }
+        let size = match slot.map(|i| self.h.ext[i]) {
+            Some(e) if e.end != 0 => (e.size * 2).min(EXT_MAX),
+            _ => EXT_FIRST,
+        };
+        let i = match slot.or_else(|| self.h.ext.iter().position(|e| e.owner == 0)) {
+            Some(i) => i,
+            None => {
+                // 空きが無ければ、残りのいちばん少ない持ち主の残りを空きページに戻して入れ替える
+                let i = (0..EXT_SLOTS).min_by_key(|&i| self.h.ext[i].end - self.h.ext[i].next).unwrap_or(0);
+                self.release_ext(i);
+                i
+            }
+        };
+        let start = self.h.page_count;
+        self.h.page_count += size;
+        // ファイルの領域もまとめて取っておく（後で書いたときにディスクの上でも続いて並ぶように。
+        // 書いた順に領域が決まると、ファイルの中で続いていてもディスクではばらばらになる）
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: 開いているファイルの番号と範囲を渡すだけ（失敗しても、書くときに領域が取られるだけ）
+            unsafe {
+                libc::fallocate(self.file.as_raw_fd(), 0, start as i64 * PAGE_SIZE as i64, size as i64 * PAGE_SIZE as i64);
+            }
+        }
+        self.h.ext[i] = Ext { owner: owner.unwrap_or(start), next: start + 1, end: start + size, size };
+        self.header_dirty = true;
+        Ok(self.fresh_page(start))
+    }
+
+    /// 持ち主の目印を変える（索引の根が分かれて、新しい根になったとき）
+    pub fn rename_owner(&mut self, from: PageId, to: PageId) {
+        if let Some(e) = self.h.ext.iter_mut().find(|e| e.owner == from) {
+            e.owner = to;
+            self.header_dirty = true;
+        }
+    }
+
+    /// 取っておいたまま使っていないページを、全部空きページに戻す（OPTIMIZE でファイルを切り詰める前）
+    pub fn release_extents(&mut self) {
+        for i in 0..EXT_SLOTS {
+            if self.h.ext[i].owner != 0 {
+                self.release_ext(i);
+            }
+        }
+    }
+
+    fn release_ext(&mut self, i: usize) {
+        let e = self.h.ext[i];
+        // まだ一度も書いていないページなので、読まずに空きページにする
+        for id in e.next..e.end {
+            self.fresh_page(id);
+            let head = self.h.free_head;
+            put_u32(&mut self.cache.get_mut(&id).unwrap()[..], 0, head);
+            self.h.free_head = id;
+        }
+        self.h.ext[i] = Ext::default();
+        self.header_dirty = true;
+    }
+
+    /// 中身が 0 の新しいページを手元に置く（変更したことにする）
+    fn fresh_page(&mut self, id: PageId) -> PageId {
+        self.note(id);
+        self.trim_cache();
+        self.cache.insert(id, Box::new([0u8; PAGE_SIZE]));
+        self.dirty.insert(id);
+        id
     }
 
     /// 使わなくなったページを空きに戻す

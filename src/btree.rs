@@ -383,12 +383,13 @@ pub fn rank(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<f64> {
 
 /// 空の木を作り、根のページを返す
 pub fn create(pager: &mut Pager) -> Result<PageId> {
-    let pid = pager.allocate()?;
+    // 新しい木は自分のページのまとまりを持つ（葉がファイルの中で続く）
+    let pid = pager.allocate_in(None)?;
     write(pager, pid, &Node { leaf: true, keys: vec![], children: vec![], next: 0 })?;
     Ok(pid)
 }
 
-fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Vec<u8>, PageId)>> {
+fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>, owner: PageId) -> Result<Option<(Vec<u8>, PageId)>> {
     let mut node = read(pager, pid)?;
     if node.leaf {
         match node.keys.binary_search(&key) {
@@ -397,7 +398,7 @@ fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Ve
         }
     } else {
         let i = child_pos(&node, &key);
-        match insert_rec(pager, node.children[i], key)? {
+        match insert_rec(pager, node.children[i], key, owner)? {
             None => return Ok(None),
             Some((sep, right)) => {
                 node.keys.insert(i, sep);
@@ -423,7 +424,7 @@ fn insert_rec(pager: &mut Pager, pid: PageId, key: Vec<u8>) -> Result<Option<(Ve
         }
     }
     let mid = mid.clamp(1, node.keys.len() - 2);
-    let right_pid = pager.allocate()?;
+    let right_pid = pager.allocate_in(Some(owner))?;
     let (left, right, sep) = if node.leaf {
         let right_keys = node.keys.split_off(mid);
         let sep = right_keys[0].clone();
@@ -471,8 +472,9 @@ pub fn insert(pager: &mut Pager, root: &mut PageId, key: Vec<u8>) -> Result<()> 
         }
     }
     // 入りきらない（跡を詰め直せば入るなら詰め直す。それでもだめなら分ける。上から順に）
-    if let Some((sep, right)) = insert_rec(pager, *root, key)? {
-        let new_root = pager.allocate()?;
+    if let Some((sep, right)) = insert_rec(pager, *root, key, *root)? {
+        let new_root = pager.allocate_in(Some(*root))?;
+        pager.rename_owner(*root, new_root);
         write(pager, new_root, &Node { leaf: false, keys: vec![sep], children: vec![*root, right], next: 0 })?;
         *root = new_root;
     }
@@ -577,16 +579,26 @@ pub fn count_keys(pager: &mut Pager, root: PageId) -> Result<i64> {
         next.sort_unstable();
         level = next;
     }
+    // 葉は持ち主ごとのまとまりに続いて並ぶので、続いた範囲ごとに先読みを頼みながら読む
+    const AHEAD: usize = 2048;
+    pager.prefetch_runs(&level[..level.len().min(AHEAD)], true);
     let mut n = 0i64;
-    for pid in level {
-        let b = pager.page(pid)?;
-        n += match b[0] {
-            1 => read_old(b)?.keys.len(),
-            LEAF => count(b)?,
-            _ => return Err(corrupt()),
-        } as i64;
-    }
-    Ok(n)
+    let res = (|| -> Result<()> {
+        for (i, &pid) in level.iter().enumerate() {
+            if i % AHEAD == 0 && i + AHEAD < level.len() {
+                pager.prefetch_runs(&level[i + AHEAD..(i + 2 * AHEAD).min(level.len())], true);
+            }
+            let b = pager.page(pid)?;
+            n += match b[0] {
+                1 => read_old(b)?.keys.len(),
+                LEAF => count(b)?,
+                _ => return Err(corrupt()),
+            } as i64;
+        }
+        Ok(())
+    })();
+    pager.prefetch_runs(&[], false);
+    res.map(|_| n)
 }
 
 /// その値のキーが 1 つでもあるか
