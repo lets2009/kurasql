@@ -547,7 +547,8 @@ impl Database {
                         let default = match &c.default {
                             None => Value::Null,
                             Some(d) => match crate::parser::parse_expr(d) {
-                                Ok(crate::ast::Expr::Literal(v)) if !v.is_null() => Value::Text(v.to_string()),
+                                Ok(crate::ast::Expr::Literal(Value::Bool(b))) => Value::Text((b as i32).to_string()),
+                Ok(crate::ast::Expr::Literal(v)) if !v.is_null() => Value::Text(v.to_string()),
                                 Ok(crate::ast::Expr::Literal(_)) => Value::Null,
                                 _ => t(d.trim_end_matches("()")),
                             },
@@ -723,7 +724,7 @@ impl Database {
             "check_constraints" => {
                 for tb in &tables {
                     for ch in &tb.checks {
-                        rows.push(vec![def.clone(), db.clone(), t(&ch.name), t(&ch.expr)]);
+                        rows.push(vec![def.clone(), db.clone(), t(&ch.name), t(&format!("({})", crate::ddl::quote_columns(&ch.expr)))]);
                     }
                 }
                 cols(&["CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "CHECK_CLAUSE"])

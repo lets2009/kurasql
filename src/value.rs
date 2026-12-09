@@ -162,7 +162,18 @@ impl TypeInfo {
             "JSON" => DataType::Json,
             _ => return Err(format!("型 {name} は使えません")),
         };
-        let mut disp = up.clone();
+        // 表示の型名は MySQL の正式な名前にする（INTEGER → INT、BOOL → TINYINT(1) など。MySQL と同じ）
+        let mut disp = canonical_type_name(&up).to_string();
+        let nums: &[i64] = if ty == DataType::Bool {
+            &[1]
+        } else if ty == DataType::Int && up != "TINYINT" && up != "BIT" {
+            // 整数の表示幅（INT(11)）は MySQL 8 と同じく出さない（TINYINT(1) だけ残す）
+            &[]
+        } else if ty == DataType::Int && up == "TINYINT" && nums != [1] {
+            &[]
+        } else {
+            nums
+        };
         if !strs.is_empty() {
             let q: Vec<String> = strs.iter().map(|s| format!("'{}'", s.replace('\'', "''"))).collect();
             disp.push_str(&format!("({})", q.join(",")));
@@ -182,6 +193,25 @@ impl TypeInfo {
     /// YEAR の列
     pub fn is_year(&self) -> bool {
         self.display.get(..4).is_some_and(|d| d.eq_ignore_ascii_case("YEAR"))
+    }
+
+    /// 前の版で保存した型名（BOOL・INTEGER・INT(11) など）を今の形にする
+    pub fn normalize_display(&mut self, ty: DataType) {
+        let d = self.display.clone();
+        let (name, rest) = match d.find(['(', ' ']) {
+            Some(i) => (&d[..i], &d[i..]),
+            None => (d.as_str(), ""),
+        };
+        let up = name.to_ascii_uppercase();
+        let canon = canonical_type_name(&up);
+        if ty == DataType::Bool {
+            self.display = "TINYINT(1)".into();
+        } else if ty == DataType::Int && rest.starts_with('(') && !(up == "TINYINT" && rest.starts_with("(1)")) && up != "BIT" {
+            let tail = rest.find(')').map(|i| &rest[i + 1..]).unwrap_or("");
+            self.display = format!("{canon}{tail}");
+        } else if canon != up {
+            self.display = format!("{canon}{rest}");
+        }
     }
 
     /// TINYBLOB・BLOB・MEDIUMBLOB（TEXT も）のバイト数の上限（型名から決める）
@@ -219,6 +249,19 @@ impl TypeInfo {
         } else {
             (-(1i128 << (b - 1)), (1i128 << (b - 1)) - 1)
         }
+    }
+}
+
+/// MySQL が表示に使う型名（別名を正式な名前に）
+fn canonical_type_name(up: &str) -> &str {
+    match up {
+        "INTEGER" => "INT",
+        "BOOL" | "BOOLEAN" => "TINYINT",
+        "DEC" | "NUMERIC" | "FIXED" => "DECIMAL",
+        "REAL" => "DOUBLE",
+        "NCHAR" => "CHAR",
+        "NVARCHAR" => "VARCHAR",
+        u => u,
     }
 }
 

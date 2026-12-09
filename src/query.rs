@@ -439,6 +439,39 @@ fn subst_alias(e: &mut Expr, outs: &[(String, Expr)], scope: &Scope) {
     }
 }
 
+thread_local! {
+    /// いまの SELECT の表ごとの、値が 1 行を決めるキー（主キー・NOT NULL の一意キー）：(別名, キーの列名の並び)
+    static GROUP_KEYS: std::cell::RefCell<Vec<(String, Vec<Vec<String>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// GROUP_KEYS を SELECT の間だけ置く（入れ子の SELECT が終わったら戻す）
+struct GroupKeysGuard(Vec<(String, Vec<Vec<String>>)>);
+impl Drop for GroupKeysGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.0);
+        GROUP_KEYS.with(|g| *g.borrow_mut() = prev);
+    }
+}
+
+/// GROUP BY にある表のキーが全部入っていれば、その表の列はどれも 1 つに決まる（MySQL の関数従属と同じ）。
+/// その表の列を GROUP BY に入っている扱いにする
+fn extend_by_keys(gidx: &mut Vec<usize>, scope: &Scope) {
+    GROUP_KEYS.with(|g| {
+        for (alias, keys) in g.borrow().iter() {
+            let covered = keys.iter().any(|k| {
+                k.iter().all(|c| scope.find(Some(alias), c).is_ok_and(|i| gidx.contains(&i)))
+            });
+            if covered {
+                for (i, c) in scope.cols.iter().enumerate() {
+                    if c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(alias)) && !gidx.contains(&i) {
+                        gidx.push(i);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// GROUP BY のとき、集計関数の外の列が GROUP BY に入っているか確かめる
 fn check_grouped(e: &Expr, scope: &Scope, gidx: &[usize], gstr: &[String]) -> Result<()> {
     if gstr.contains(&e.to_string()) {
@@ -973,6 +1006,8 @@ fn prelude(s: &Select, scope: &Scope) -> Result<Prelude> {
                 _ => None,
             })
             .collect();
+        let mut gidx = gidx;
+        extend_by_keys(&mut gidx, scope);
         let gstr: Vec<String> = gexprs.iter().map(|g| g.to_string()).collect();
         // sql_mode に ONLY_FULL_GROUP_BY が無ければ（mysqldump は '' にする）、MySQL と同じく確かめない
         let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_uppercase().contains("ONLY_FULL_GROUP_BY"));
@@ -1104,6 +1139,8 @@ fn finish_rows(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, su
                 _ => None,
             })
             .collect();
+        let mut gidx = gidx;
+        extend_by_keys(&mut gidx, scope);
         let gstr: Vec<String> = gexprs.iter().map(|g| g.to_string()).collect();
         // sql_mode に ONLY_FULL_GROUP_BY が無ければ（mysqldump は '' にする）、MySQL と同じく確かめない
         let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_uppercase().contains("ONLY_FULL_GROUP_BY"));
@@ -1658,6 +1695,24 @@ impl Database {
         }
         self.expand_using(&mut srcs, &usings)?;
         let full = srcs.iter().fold(Scope::default(), |a, s| a.concat(&s.scope));
+        // GROUP BY の確かめ用に、表ごとのキーを置く
+        let keys: Vec<(String, Vec<Vec<String>>)> = srcs
+            .iter()
+            .filter_map(|x| match &x.data {
+                SrcData::Table { ti, .. } => {
+                    let t = &self.catalog.tables[*ti];
+                    let ks: Vec<Vec<String>> = t
+                        .indexes
+                        .iter()
+                        .filter(|ix| ix.unique && ix.columns.iter().all(|&c| t.columns[c].not_null))
+                        .map(|ix| ix.columns.iter().map(|&c| t.columns[c].name.clone()).collect())
+                        .collect();
+                    Some((x.alias.clone(), ks))
+                }
+                _ => None,
+            })
+            .collect();
+        let _keys_guard = GroupKeysGuard(GROUP_KEYS.with(|g| std::mem::replace(&mut *g.borrow_mut(), keys)));
 
         // 2. 外側の列を参照しないサブクエリを先に実行する
         for e in s.exprs_mut() {

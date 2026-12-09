@@ -705,6 +705,10 @@ impl Catalog {
                 }
             }
             let hist_root = if !v6 && !v7 && !v8 { r.u32()? } else { 0 };
+            // 前の版で保存した型名（bool・integer・int(11)）を MySQL の正式な形に
+            for c in &mut columns {
+                c.info.normalize_display(c.ty);
+            }
             tables.push(TableMeta {
                 name,
                 columns,

@@ -609,7 +609,11 @@ UNLOCK TABLES;
     // sql_mode に ONLY_FULL_GROUP_BY が無ければ、GROUP BY に無い列も使える（MySQL と同じ）
     assert_eq!(rows(&mut db, "SELECT 名前, COUNT(*) FROM 商品 GROUP BY id").len(), 2);
     db.execute("SET sql_mode = default").unwrap();
-    assert!(db.execute("SELECT 名前, COUNT(*) FROM 商品 GROUP BY id").is_err());
+    // 主キーで GROUP BY すれば、同じ表の列は 1 つに決まるので使える（MySQL と同じ）。ほかの列で GROUP BY すれば断る
+    assert_eq!(rows(&mut db, "SELECT 名前, COUNT(*) FROM 商品 GROUP BY id").len(), 2);
+    assert_eq!(rows(&mut db, "SELECT s.名前, COUNT(*) FROM 商品 s JOIN 商品 t ON t.id >= s.id GROUP BY s.id").len(), 2);
+    assert!(db.execute("SELECT id, COUNT(*) FROM 商品 GROUP BY 名前").is_err());
+    assert!(db.execute("SELECT t.名前, COUNT(*) FROM 商品 s JOIN 商品 t ON t.id >= s.id GROUP BY s.id").is_err());
     db.execute("SET autocommit = OFF").unwrap();
     assert_eq!(one(&mut db, "SELECT @@autocommit"), int(0));
     db.execute("SET autocommit = ON").unwrap();

@@ -84,7 +84,7 @@ pub(crate) fn mysql_type_name(display: &str) -> String {
 }
 
 /// 式の中の列名を `` で囲む（SHOW CREATE TABLE の CHECK・生成列）
-fn quote_columns(text: &str) -> String {
+pub(crate) fn quote_columns(text: &str) -> String {
     fn walk(e: &mut crate::ast::Expr) {
         if let crate::ast::Expr::Column { table, name } = e {
             *name = quote(name);
@@ -1307,6 +1307,7 @@ impl Database {
         match &c.default {
             None => Value::Null,
             Some(d) => match parse_expr(d) {
+                Ok(crate::ast::Expr::Literal(Value::Bool(b))) => Value::Text((b as i32).to_string()),
                 Ok(crate::ast::Expr::Literal(v)) if !v.is_null() => Value::Text(v.to_string()),
                 Ok(crate::ast::Expr::Literal(_)) => Value::Null,
                 _ => Value::Text(d.trim_end_matches("()").to_string()),
