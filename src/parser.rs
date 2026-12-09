@@ -1383,6 +1383,7 @@ impl Parser {
             like: None,
             as_select: None,
             no_history: false,
+            history_retention: None,
         };
         if self.eat_kw("LIKE") {
             ct.like = Some(self.table_name()?);
@@ -1416,6 +1417,8 @@ impl Parser {
             } else if self.eat_kw("COMMENT") {
                 self.eat(&Token::Eq);
                 ct.comment = Some(self.string()?);
+            } else if self.eat_kw("HISTORY_RETENTION") {
+                ct.history_retention = self.retention()?;
             } else if self.eat_kw("HISTORY") {
                 ct.no_history = !self.on_off()?;
             } else if self.eat_kw("DEFAULT") || self.is_kw("ENGINE") || self.is_kw("CHARSET") || self.is_kw("COLLATE")
@@ -1442,6 +1445,32 @@ impl Parser {
     }
 
     /// [=] ON / OFF / 1 / 0
+    /// HISTORY_RETENTION の値：= 数 [SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|YEAR] | DEFAULT（秒。単位が無ければ秒）
+    fn retention(&mut self) -> Result<Option<i64>> {
+        self.eat(&Token::Eq);
+        if self.eat_kw("DEFAULT") {
+            return Ok(None);
+        }
+        let n = self.uint()? as i64;
+        let unit = match self.peek() {
+            Token::Ident(s) => match s.to_ascii_uppercase().trim_end_matches('S') {
+                "SECOND" => Some(1),
+                "MINUTE" => Some(60),
+                "HOUR" => Some(3600),
+                "DAY" => Some(86_400),
+                "WEEK" => Some(7 * 86_400),
+                "MONTH" => Some(30 * 86_400),
+                "YEAR" => Some(365 * 86_400),
+                _ => None,
+            },
+            _ => None,
+        };
+        if unit.is_some() {
+            self.advance();
+        }
+        Ok(Some(n.saturating_mul(unit.unwrap_or(1))))
+    }
+
     fn on_off(&mut self) -> Result<bool> {
         self.eat(&Token::Eq);
         match self.advance() {
@@ -1773,6 +1802,8 @@ impl Parser {
             } else if self.eat_kw("COMMENT") {
                 self.eat(&Token::Eq);
                 AlterAction::Comment(self.string()?)
+            } else if self.eat_kw("HISTORY_RETENTION") {
+                AlterAction::HistoryRetention(self.retention()?)
             } else if self.eat_kw("HISTORY") {
                 AlterAction::History(self.on_off()?)
             } else if self.is_kw("ENGINE") || self.is_kw("CHARSET") || self.is_kw("COLLATE") || self.is_kw("ROW_FORMAT") || self.is_kw("DEFAULT") || self.is_kw("CONVERT") {

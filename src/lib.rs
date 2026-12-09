@@ -200,6 +200,10 @@ pub struct Database {
     share_locks: std::collections::HashMap<(String, heap::RowId), std::collections::HashSet<i64>>,
     /// 表ごとの最後の確定の時刻（REPEATABLE READ で古い時点を読むとき、インデックスを使えるか）
     table_commits: std::collections::HashMap<String, i64>,
+    /// 期間を過ぎた履歴を消す位置（表の番号, 次に見るページ）と、最後に消した時刻（マイクロ秒）
+    purge_at: (usize, pager::PageId, i64),
+    /// その位置の表の（名前, 最初のページ）。表が変わっていたら位置を初めに戻す
+    purge_table: (String, pager::PageId),
     /// 確定した変更の記録（変更の通知）
     changes: notify::ChangeLog,
     /// 実行中の WITH の表
@@ -243,6 +247,8 @@ impl Database {
             locks: std::collections::HashMap::new(),
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
+            purge_at: (0, 0, 0),
+            purge_table: (String::new(), 0),
             changes: notify::ChangeLog::default(),
             ctes: Vec::new(),
             notes: None,
@@ -294,6 +300,8 @@ impl Database {
             locks: std::collections::HashMap::new(),
             share_locks: std::collections::HashMap::new(),
             table_commits: std::collections::HashMap::new(),
+            purge_at: (0, 0, 0),
+            purge_table: (String::new(), 0),
             changes: notify::ChangeLog::default(),
             ctes: Vec::new(),
             notes: None,

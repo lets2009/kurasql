@@ -76,6 +76,37 @@ pub struct TxnState {
 }
 
 
+/// 終わった版を残す既定の期間（秒。0 は無期限）。表ごとの HISTORY_RETENTION が無い表に使う
+pub static HISTORY_RETENTION: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(30 * 86_400);
+
+/// 「30d」「12h」「90m」「3600」（秒）のような期間を秒にする。0 は無期限
+pub fn parse_retention(s: &str) -> Option<i64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, mul) = match s.chars().last()? {
+        'y' => (&s[..s.len() - 1], 365 * 86_400),
+        'w' => (&s[..s.len() - 1], 7 * 86_400),
+        'd' => (&s[..s.len() - 1], 86_400),
+        'h' => (&s[..s.len() - 1], 3600),
+        'm' => (&s[..s.len() - 1], 60),
+        's' => (&s[..s.len() - 1], 1),
+        _ => (s.as_str(), 1),
+    };
+    num.trim().parse::<i64>().ok().filter(|n| *n >= 0).map(|n| n.saturating_mul(mul))
+}
+
+/// 表の履歴を残す期間（秒。0 は無期限）
+pub(crate) fn retention_of(t: &crate::catalog::TableMeta) -> i64 {
+    t.retention.unwrap_or_else(|| HISTORY_RETENTION.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// これより前に終わった版は、期間を過ぎたので見せない（無期限なら i64::MIN）
+pub(crate) fn history_floor(t: &crate::catalog::TableMeta) -> i64 {
+    match retention_of(t) {
+        0 => i64::MIN,
+        r => time::now_micros() - r.saturating_mul(1_000_000),
+    }
+}
+
 thread_local! {
     /// 確定の途中で集める、差分にする終わった版（表の番号, 位置）
     static DELTA_CANDS: std::cell::RefCell<Vec<(usize, RowId)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -354,12 +385,89 @@ impl Database {
                     crate::executor::make_delta(&mut self.pager, &mut self.catalog.tables[ti], rid, ts)?;
                 }
             }
+            // 表の形を変えた確定の後は、消す位置を初めに戻す（ページが別の表に使い回されているかもしれない）
+            if !schema.is_empty() || self.session.txn.exclusive_at.is_some() {
+                self.purge_at = (0, 0, self.purge_at.2);
+                self.purge_table = (String::new(), 0);
+            }
             self.record_changes(col, ts, schema)?;
             self.purge_ended()?;
+            self.purge_expired(ts)?;
             self.catalog.save(&mut self.pager)?;
         }
         self.finish_txn();
         self.session.txn.in_txn = false;
+        Ok(())
+    }
+
+    /// 期間（HISTORY_RETENTION・hakodb_history_retention）を過ぎて終わった版を少しずつ消す。
+    /// 確定のついでに 1 秒に 1 回、表の本体のページを順に PURGE_PAGES ページずつ見る。
+    /// ほかの接続が見る時点（REPEATABLE READ）より後に終わった版は消さない
+    fn purge_expired(&mut self, now: i64) -> Result<()> {
+        const PURGE_PAGES: usize = 64;
+        if now - self.purge_at.2 < 1_000_000 || self.catalog.tables.is_empty() {
+            return Ok(());
+        }
+        self.purge_at.2 = now;
+        let me = self.session.txn.snap_key;
+        let oldest = self.txns.snapshots.iter().filter(|(k, _)| **k != me).map(|(_, s)| *s).min();
+        let mut budget = PURGE_PAGES;
+        let mut tried = 0;
+        while budget > 0 && tried <= self.catalog.tables.len() {
+            let (mut ti, mut pid, _) = self.purge_at;
+            if ti >= self.catalog.tables.len() {
+                ti = 0;
+                pid = 0;
+            }
+            let t = &self.catalog.tables[ti];
+            // 前に見ていた表と違う（消した・作り直した・並びが変わった）なら、その表の初めから
+            if pid != 0 && (self.purge_table.0 != t.name || self.purge_table.1 != t.first_page) {
+                pid = 0;
+            }
+            self.purge_table = (t.name.clone(), t.first_page);
+            let r = retention_of(t);
+            if t.no_history || r == 0 || t.first_page == 0 {
+                self.purge_at = (ti + 1, 0, now);
+                tried += 1;
+                continue;
+            }
+            let mut cutoff = now - r.saturating_mul(1_000_000);
+            if let Some(s) = oldest {
+                cutoff = cutoff.min(s);
+            }
+            if pid == 0 {
+                pid = t.first_page;
+            }
+            while pid != 0 && budget > 0 {
+                let (next, rows) = heap::page_rows(&mut self.pager, pid)?;
+                for rid in rows {
+                    let Some(b) = heap::get(&mut self.pager, rid)? else { continue };
+                    if b.len() < 16 {
+                        continue;
+                    }
+                    let since = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let until = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                    if since < 0 || until < 0 || until == CURRENT || until > cutoff {
+                        continue;
+                    }
+                    let t = &self.catalog.tables[ti];
+                    if t.hist_root != 0
+                        && let Some(k) = crate::executor::hist_key_of(t, rid, &b)?
+                    {
+                        crate::btree::remove(&mut self.pager, t.hist_root, &k)?;
+                    }
+                    heap::delete(&mut self.pager, rid)?;
+                    heap::note_space(&mut self.pager, &mut self.catalog.tables[ti], pid)?;
+                }
+                pid = next;
+                budget -= 1;
+            }
+            // 表の終わりまで見たら次の表へ
+            self.purge_at = if pid == 0 { (ti + 1, 0, now) } else { (ti, pid, now) };
+            if pid == 0 {
+                tried += 1;
+            }
+        }
         Ok(())
     }
 

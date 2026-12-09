@@ -176,6 +176,8 @@ pub struct TableMeta {
     pub no_history: bool,
     /// 空きのできた本体のページ（行を入れる候補。ファイルには残さない。表のページを捨てたら空にする）
     pub space: Vec<PageId>,
+    /// 終わった版を残す期間（秒。0 は無期限。None は既定の期間 hakodb_history_retention に従う）
+    pub retention: Option<i64>,
 }
 
 impl TableMeta {
@@ -586,6 +588,13 @@ impl Catalog {
         }
         // 履歴のインデックスのキーが「主キー + 時刻 + 位置」の形である印（後ろに足した）
         w.u32(HIST_KEYS_V2);
+        // 表ごとの履歴を残す期間（後ろに足した）
+        let rt: Vec<(&String, i64)> = self.tables.iter().filter_map(|t| t.retention.map(|r| (&t.name, r))).collect();
+        w.u32(rt.len() as u32);
+        for (n, r) in rt {
+            w.str(n);
+            w.i64(r);
+        }
         w.0
     }
 
@@ -732,6 +741,7 @@ impl Catalog {
                 hist_root,
                 no_history: false,
                 space: Vec::new(),
+                retention: None,
             });
         }
         let nv = r.u32()?;
@@ -851,6 +861,14 @@ impl Catalog {
             }
         }
         let hist_v2 = r.p + 4 <= r.b.len() && r.u32()? == HIST_KEYS_V2;
+        if hist_v2 && r.p < r.b.len() {
+            for _ in 0..r.u32()? {
+                let (n, v) = (r.str()?, r.i64()?);
+                if let Some(t) = tables.iter_mut().find(|t| t.name == n) {
+                    t.retention = Some(v);
+                }
+            }
+        }
         let old_hist_keys = !hist_v2 && tables.iter().any(|t| t.hist_root != 0);
         Ok(Catalog { tables, views, users, grants, needs_reindex: v != VERSION, old_hist_keys, changes, sequences, role_edges, default_roles, triggers, routines })
     }

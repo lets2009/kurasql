@@ -215,6 +215,8 @@ pub struct CreateTable {
     pub as_select: Option<Box<Select>>,
     /// HISTORY = OFF（hakodb 独自：終わった版を残さない）
     pub no_history: bool,
+    /// HISTORY_RETENTION = 秒（hakodb 独自：終わった版を残す期間。0 は無期限）
+    pub history_retention: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +280,8 @@ pub enum AlterAction {
     Comment(String),
     /// HISTORY = ON / OFF（hakodb 独自。true = 残す）
     History(bool),
+    /// HISTORY_RETENTION = 秒 | DEFAULT（None は既定の期間に従う）
+    HistoryRetention(Option<i64>),
 }
 
 #[derive(Debug, Clone)]

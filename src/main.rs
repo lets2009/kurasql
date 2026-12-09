@@ -25,6 +25,9 @@ const HELP: &str = "使い方:
                        大きいほど、メモリより大きい表への大量の読み込みが速い
     --flush-log-at-trx-commit 0|1|2
                        確定の同期（既定 1 = 毎回。2 = 1 秒ごとにまとめる。MySQL と同じ）
+    --history-retention 期間
+                       書き換え・削除で終わった版（履歴）を残す期間（既定 30d。例 7d・12h・0 = 無期限）。
+                       表ごとの HISTORY_RETENTION があればそちら
     --slow-log ファイル  遅い問い合わせを書き出す（MySQL の slow query log と同じ形）
     --long-query-time 秒 遅いとみなす時間（既定 10。0 なら全部）
   データファイルを省略すると hakodb.hdb（無ければ作ります）";
@@ -125,6 +128,13 @@ fn serve(args: Vec<String>) {
                 }
             },
             "--slow-log" => cfg.slow_log = Some(need(it.next(), "--slow-log").into()),
+            "--history-retention" => match hakodb::txn::parse_retention(&need(it.next(), "--history-retention")) {
+                Some(n) => hakodb::txn::HISTORY_RETENTION.store(n, std::sync::atomic::Ordering::Relaxed),
+                None => {
+                    eprintln!("--history-retention は期間で書いてください（例：30d・12h・3600・0 = 無期限）");
+                    std::process::exit(2);
+                }
+            },
             "--long-query-time" => {
                 let s: f64 = need(it.next(), "--long-query-time").parse().unwrap_or(-1.0);
                 if !(0.0..=31_536_000.0).contains(&s) {

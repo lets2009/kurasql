@@ -85,6 +85,7 @@ fn holder_table(st: &ChangeStore) -> crate::catalog::TableMeta {
         hist_root: 0,
         no_history: false,
         space: Vec::new(),
+        retention: None,
     }
 }
 

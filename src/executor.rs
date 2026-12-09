@@ -219,6 +219,29 @@ fn version_starting(pager: &mut Pager, t: &TableMeta, key: &[Value], since: i64)
     Err(DbError::Corrupt(format!("表 {} の履歴の差分の元になる版が見つかりません", t.name)))
 }
 
+/// 期間を過ぎた版を消すときの、履歴のインデックスのキー（差分なら差分の中の主キーで作る）
+pub(crate) fn hist_key_of(t: &TableMeta, rid: RowId, b: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(pk) = t.primary() else { return Ok(None) };
+    let (since, _) = times_of(b)?;
+    let vals = if is_delta(b) {
+        let mut v = vec![Value::Null; t.columns.len()];
+        for (i, x) in decode_delta(b)?.1 {
+            if let Some(s) = v.get_mut(i) {
+                *s = x;
+            }
+        }
+        v
+    } else {
+        decode_row(&b[16..], t.columns.len())?
+    };
+    Ok(Some(hist_key(&vals, &pk.columns, since, rid)))
+}
+
+/// 差分の元になる版が見つからないエラーか（元の版が期間を過ぎて消えたとき）
+fn is_missing_base(e: &DbError) -> bool {
+    matches!(e, DbError::Corrupt(m) if m.contains("差分の元になる版が見つかりません"))
+}
+
 /// 差分の版を元の行に戻す。差分のつながりを新しい方へたどり、丸ごとの版（か覚えた版）から順に当てる
 fn rebuild_delta(pager: &mut Pager, t: &TableMeta, rid: RowId, b: &[u8], memo: &mut DeltaMemo) -> Result<Vec<Value>> {
     if let Some(v) = memo.get(&rid) {
@@ -462,10 +485,12 @@ pub(crate) fn scan_select(
     // 置き場を使い回す（合わない行のためにメモリを取り直さない）
     let mut vals = Vec::with_capacity(ncols);
     let mut deltas = Vec::new();
+    // 履歴を見るときは、残す期間を過ぎて終わった版を見せない（消す前でも、消したのと同じにする）
+    let floor = if matches!(ver, Version::Current) { i64::MIN } else { crate::txn::history_floor(t) };
     heap::scan_each(pager, t.first_page, &mut |rid, bytes| {
         check_interrupt()?;
         let (since, until) = times_of(bytes)?;
-        if !ver.sees_times(since, until) {
+        if !ver.sees_times(since, until) || (until >= 0 && until != CURRENT && until < floor) {
             return Ok(());
         }
         if is_delta(bytes) {
@@ -481,7 +506,12 @@ pub(crate) fn scan_select(
     // 差分の版は読み終わってから元の行に戻す（読んでいる間はほかの版を引けないので）
     let mut memo = DeltaMemo::new();
     for (rid, b) in deltas {
-        let r = decode_version_memo(pager, t, rid, &b, &mut memo)?;
+        let r = match decode_version_memo(pager, t, rid, &b, &mut memo) {
+            Ok(r) => r,
+            // 元の版が期間を過ぎて消えた差分（この版も期間を過ぎている）：消したのと同じに扱う
+            Err(e) if !matches!(ver, Version::Current) && is_missing_base(&e) => continue,
+            Err(e) => return Err(e),
+        };
         if keep(&r.vals)? {
             out.push(r);
         }
@@ -1327,9 +1357,22 @@ pub(crate) fn fetch_versions(pager: &mut Pager, t: &TableMeta, p: &Plan, ver: &V
     rids.sort_by_key(|r| (r.page, r.slot));
     rids.dedup();
     let mut out = Vec::with_capacity(rids.len());
+    let floor = if matches!(ver, Version::Current) { i64::MIN } else { crate::txn::history_floor(t) };
+    let mut memo = DeltaMemo::new();
     for rid in rids {
         if let Some(bytes) = heap::get(pager, rid)? {
-            let r = decode_version_full(pager, t, rid, &bytes)?;
+            let (s0, u0) = times_of(&bytes)?;
+            if !ver.sees_times(s0, u0) && !(matches!(ver, Version::Current) && u0 < 0) {
+                continue;
+            }
+            if u0 >= 0 && u0 != CURRENT && u0 < floor {
+                continue;
+            }
+            let r = match decode_version_memo(pager, t, rid, &bytes, &mut memo) {
+                Ok(r) => r,
+                Err(e) if !matches!(ver, Version::Current) && is_missing_base(&e) => continue,
+                Err(e) => return Err(e),
+            };
             if ver.sees(&r) {
                 out.push(r);
             } else if matches!(ver, Version::Current)

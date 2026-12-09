@@ -587,6 +587,7 @@ impl Database {
             hist_root: 0,
             no_history: ct.no_history,
             space: Vec::new(),
+            retention: ct.history_retention,
         };
         constraints.sort_by_key(constraint_order);
         for c in constraints {
@@ -1134,6 +1135,7 @@ impl Database {
                 AlterAction::AutoIncrement(n) => set_ai = Some(n),
                 AlterAction::Comment(s) => t.comment = s,
                 AlterAction::History(on) => t.no_history = !on,
+                AlterAction::HistoryRetention(r) => t.retention = r,
             }
         }
         let mut check_data = false;
@@ -1611,6 +1613,9 @@ impl Database {
         // hakodb だけが読む印（MySQL は読み飛ばす）
         if t.no_history {
             sql.push_str(" /*!999999 HISTORY=OFF */");
+        }
+        if let Some(r) = t.retention {
+            sql.push_str(&format!(" /*!999999 HISTORY_RETENTION={r} */"));
         }
         Ok(Output::Rows {
             columns: vec!["Table".into(), "Create Table".into()],

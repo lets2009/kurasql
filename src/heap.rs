@@ -354,6 +354,15 @@ pub fn scan(pager: &mut Pager, first: PageId) -> Result<Vec<(RowId, Vec<u8>)>> {
     Ok(out)
 }
 
+/// ページの次のページと、使っている行の位置
+pub fn page_rows(pager: &mut Pager, pid: PageId) -> Result<(PageId, Vec<RowId>)> {
+    let b = pager.page(pid)?;
+    let next = get_u32(b, 0);
+    let n = get_u16(b, 4) as usize;
+    let rows = (0..n).filter(|&i| slot_raw(b, i).0 != 0).map(|i| RowId { page: pid, slot: i as u16 }).collect();
+    Ok((next, rows))
+}
+
 /// テーブルのページをすべて空きに戻す（あふれページも）
 pub fn free_chain(pager: &mut Pager, first: PageId) -> Result<()> {
     let mut pid = first;

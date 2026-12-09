@@ -130,7 +130,7 @@ pub(crate) fn sys_var(key: &str) -> Option<Value> {
 /// 接続ごとに変わるシステム変数の名前（SHOW VARIABLES 用）
 const DYN_KEYS: &[&str] = &[
     "autocommit", "foreign_key_checks", "hakodb_exact_compare", "last_insert_id", "identity", "database", "pseudo_thread_id",
-    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "innodb_redo_log_capacity", "hakodb_dirty_limit", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
+    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "innodb_redo_log_capacity", "hakodb_dirty_limit", "hakodb_history_retention", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
 ];
 
 /// 文ごとに控える、接続ごとのシステム変数の元
@@ -172,6 +172,7 @@ impl DynVars {
             "innodb_buffer_pool_size" => Value::Int(self.pool_bytes as i64),
             "innodb_redo_log_capacity" => Value::Int(self.redo_bytes as i64),
             "hakodb_dirty_limit" => Value::Int(self.dirty_bytes as i64),
+            "hakodb_history_retention" => Value::Int(crate::txn::HISTORY_RETENTION.load(std::sync::atomic::Ordering::Relaxed)),
             "current_user" => t(&self.login),
             "session_user" => t(&self.client),
             "in_transaction" => Value::Int(self.in_txn as i64),
@@ -337,6 +338,24 @@ impl Database {
                                 return exec_err("権限がありません：innodb_buffer_pool_size を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
                             }
                             self.pager.pool().set_bytes(bytes as usize);
+                        }
+                        "hakodb_history_retention" => {
+                            // 終わった版を残す既定の期間（秒。0 は無期限）。プロセス全体（MySQL の SET GLOBAL と同じく再起動で戻る）
+                            let secs = if is_default {
+                                30 * 86_400
+                            } else {
+                                match v.clone().coerce(DataType::Int) {
+                                    Some(Value::Int(i)) if i >= 0 => i,
+                                    _ => match crate::txn::parse_retention(&v.to_string()) {
+                                        Some(i) => i,
+                                        None => return exec_err("hakodb_history_retention には秒数（0 は無期限。'30d' のようにも書ける）を指定してください"),
+                                    },
+                                }
+                            };
+                            if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
+                                return exec_err("権限がありません：hakodb_history_retention を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                            }
+                            crate::txn::HISTORY_RETENTION.store(secs, std::sync::atomic::Ordering::Relaxed);
                         }
                         "hakodb_dirty_limit" => {
                             // 本体にまだ書いていないページを、ここまでためてから書く（バイト）
