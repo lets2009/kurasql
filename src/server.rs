@@ -591,7 +591,15 @@ fn col_info_from(o: &crate::resultmeta::ColumnOrigin) -> ColInfo {
                     _ => (T_LONGLONG, 20),
                 }
             };
-            ColInfo { ty, charset: CHARSET_BINARY, len: len - t.unsigned as u32, flags, decimals: 0 }
+            // 表の列でない定数・COUNT は、長さが決めた値で BINARY の印つき（MySQL と同じ）
+            let len = match t.len {
+                Some(l) if o.table.is_empty() => {
+                    flags |= BINARY;
+                    l
+                }
+                _ => len - t.unsigned as u32,
+            };
+            ColInfo { ty, charset: CHARSET_BINARY, len, flags, decimals: 0 }
         }
         D::Bool => ColInfo { ty: T_TINY, charset: CHARSET_BINARY, len: 1, flags: flags | NUM, decimals: 0 },
         D::Real if up.starts_with("FLOAT") => ColInfo { ty: T_FLOAT, charset: CHARSET_BINARY, len: 12, flags: flags | NUM, decimals: 31 },

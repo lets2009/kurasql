@@ -143,6 +143,21 @@ impl Database {
                         _ => None,
                     });
                 }
+                // 整数の定数（長さは符号の分＋桁数）と COUNT（長さ 21）：NULL にならない BIGINT（MySQL と同じ。
+                // 0 行でも型が決まり、mysql コマンドの表示の幅もそろう）
+                SelectItem::Expr { expr: e @ (Expr::Literal(Value::Int(_)) | Expr::Function { .. }), .. } if int_len(e).is_some() => out.push(Some(ColumnOrigin {
+                    table: String::new(),
+                    column: String::new(),
+                    ty: DataType::Int,
+                    info: TypeInfo { int_bits: 64, len: int_len(e), display: "BIGINT".into(), ..Default::default() },
+                    not_null: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    unique_key: false,
+                    multiple_key: false,
+                    part_key: false,
+                    sum: false,
+                })),
                 // 日時の式：型と秒の小数の桁数（MAX(列)・NOW(3)・CAST(... AS DATETIME(2))・列 + INTERVAL など）
                 SelectItem::Expr { expr, .. } if temporal_of(expr, from).is_some() => {
                     let (ty, fsp) = temporal_of(expr, from).unwrap();
@@ -178,6 +193,15 @@ impl Database {
             }
         }
         out
+    }
+}
+
+/// NULL にならない整数の定数・COUNT の長さ（MySQL と同じ）
+fn int_len(e: &Expr) -> Option<u32> {
+    match e {
+        Expr::Literal(Value::Int(n)) => Some(n.unsigned_abs().to_string().len() as u32 + 1),
+        Expr::Function { name, .. } if name == "COUNT" => Some(21),
+        _ => None,
     }
 }
 
