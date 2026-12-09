@@ -204,6 +204,8 @@ pub struct Database {
     purge_at: (usize, pager::PageId, i64),
     /// その位置の表の（名前, 最初のページ）。表が変わっていたら位置を初めに戻す
     purge_table: (String, pager::PageId),
+    /// 見ているのが履歴の置き場か（false は本体）
+    purge_in_hist: bool,
     /// 確定した変更の記録（変更の通知）
     changes: notify::ChangeLog,
     /// 実行中の WITH の表
@@ -249,6 +251,7 @@ impl Database {
             table_commits: std::collections::HashMap::new(),
             purge_at: (0, 0, 0),
             purge_table: (String::new(), 0),
+            purge_in_hist: false,
             changes: notify::ChangeLog::default(),
             ctes: Vec::new(),
             notes: None,
@@ -302,6 +305,7 @@ impl Database {
             table_commits: std::collections::HashMap::new(),
             purge_at: (0, 0, 0),
             purge_table: (String::new(), 0),
+            purge_in_hist: false,
             changes: notify::ChangeLog::default(),
             ctes: Vec::new(),
             notes: None,

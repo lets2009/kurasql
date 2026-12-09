@@ -203,3 +203,60 @@ fn long_delta_chains_are_fast() {
     let mut db = Database::open(&f.0).unwrap();
     assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM acc ALL VERSIONS WHERE id = 1"), ["3101"]);
 }
+
+#[test]
+fn main_heap_keeps_only_current_rows() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE acc (id INT PRIMARY KEY, bal INT, name VARCHAR(20))").unwrap();
+    let mut sql = String::from("INSERT INTO acc VALUES ");
+    for i in 1..=50 {
+        if i > 1 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("({i}, 1000, 'n{i}')"));
+    }
+    db.execute(&sql).unwrap();
+    let before = data_len(&mut db, "acc");
+    let mut other = Session::default();
+    std::mem::swap(&mut db.session, &mut other);
+    db.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION WITH CONSISTENT SNAPSHOT").unwrap();
+    assert_eq!(lines(&mut db, "SELECT SUM(bal) FROM acc"), ["50000"]);
+    std::mem::swap(&mut db.session, &mut other);
+    // 送金を 2000 回（合計は変わらない）と、行の削除・入れ直し
+    for k in 0..2000 {
+        let (a, b) = (k % 50 + 1, (k * 7) % 50 + 1);
+        if a != b {
+            db.execute(&format!("BEGIN; UPDATE acc SET bal = bal - 3 WHERE id = {a}; UPDATE acc SET bal = bal + 3 WHERE id = {b}; COMMIT")).unwrap();
+        }
+    }
+    db.execute("DELETE FROM acc WHERE id = 50; INSERT INTO acc VALUES (50, 1000, 'again')").unwrap();
+    // 本体は今の行だけ：大きさがほとんど変わらない（古い版は履歴の置き場）
+    let after = data_len(&mut db, "acc");
+    assert!(after <= before + 8192, "本体が大きくなった：{before} → {after}");
+    assert_eq!(lines(&mut db, "SELECT SUM(bal), COUNT(*) FROM acc"), ["50000|50"]);
+    // 見る時点の合計（履歴の置き場から）
+    std::mem::swap(&mut db.session, &mut other);
+    assert_eq!(lines(&mut db, "SELECT SUM(bal), COUNT(*) FROM acc"), ["50000|50"]);
+    assert_eq!(lines(&mut db, "SELECT bal, name FROM acc WHERE id = 50"), ["1000|n50"]);
+    db.execute("COMMIT").unwrap();
+    std::mem::swap(&mut db.session, &mut other);
+    // 全部の版：どの時点でも合計は 50000（同じ時刻に始まった版どうしで見る）
+    let n: i64 = lines(&mut db, "SELECT COUNT(*) FROM acc ALL VERSIONS")[0].parse().unwrap();
+    assert_eq!(n, 50 + 1920 * 2 + 1);
+    let s = lines(&mut db, "SELECT _since FROM acc ALL VERSIONS WHERE id = 7 ORDER BY _since")[10].clone();
+    assert_eq!(lines(&mut db, &format!("SELECT SUM(bal), COUNT(*) FROM acc AS OF '{s}'")), ["50000|50"]);
+    // 消して入れ直した行：最後が入れ直した版、その前は消す前の版
+    let names = lines(&mut db, "SELECT name FROM acc ALL VERSIONS WHERE id = 50 ORDER BY _since");
+    assert_eq!(names.last().map(String::as_str), Some("again"));
+    assert!(names.len() >= 2 && names[..names.len() - 1].iter().all(|n| n == "n50"), "{names:?}");
+    // 開き直し・TRUNCATE・DROP
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(lines(&mut db, &format!("SELECT SUM(bal) FROM acc AS OF '{s}'")), ["50000"]);
+    db.execute("OPTIMIZE TABLE acc").unwrap();
+    assert_eq!(lines(&mut db, &format!("SELECT SUM(bal) FROM acc AS OF '{s}'")), ["50000"]);
+    db.execute("TRUNCATE TABLE acc").unwrap();
+    assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM acc ALL VERSIONS"), ["0"]);
+    db.execute("DROP TABLE acc").unwrap();
+}

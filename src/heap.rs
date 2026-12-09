@@ -189,6 +189,28 @@ pub fn note_space(pager: &mut Pager, t: &mut TableMeta, page: PageId) -> Result<
     Ok(())
 }
 
+/// 表の履歴の置き場に 1 つの版を足す（本体と同じ入れ方を、履歴のページのつながりで）
+pub fn insert_hist(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId> {
+    std::mem::swap(&mut t.first_page, &mut t.hist_first);
+    std::mem::swap(&mut t.last_page, &mut t.hist_last);
+    std::mem::swap(&mut t.space, &mut t.hist_space);
+    let r = insert(pager, t, data);
+    std::mem::swap(&mut t.first_page, &mut t.hist_first);
+    std::mem::swap(&mut t.last_page, &mut t.hist_last);
+    std::mem::swap(&mut t.space, &mut t.hist_space);
+    r
+}
+
+/// 履歴の置き場の、行を消したページを候補に覚える
+pub fn note_hist_space(pager: &mut Pager, t: &mut TableMeta, page: PageId) -> Result<()> {
+    std::mem::swap(&mut t.last_page, &mut t.hist_last);
+    std::mem::swap(&mut t.space, &mut t.hist_space);
+    let r = note_space(pager, t, page);
+    std::mem::swap(&mut t.last_page, &mut t.hist_last);
+    std::mem::swap(&mut t.space, &mut t.hist_space);
+    r
+}
+
 /// あふれページのつながりにデータを書き、最初のページを返す
 fn write_overflow(pager: &mut Pager, data: &[u8], owner: Option<PageId>) -> Result<PageId> {
     let chunks: Vec<&[u8]> = data.chunks(OVF_DATA).collect();

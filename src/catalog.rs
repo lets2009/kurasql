@@ -178,6 +178,11 @@ pub struct TableMeta {
     pub space: Vec<PageId>,
     /// 終わった版を残す期間（秒。0 は無期限。None は既定の期間 hakodb_history_retention に従う）
     pub retention: Option<i64>,
+    /// 履歴の置き場（終わった版のページのつながり。本体とは別にして、今の行を読むときに読まない）
+    pub hist_first: PageId,
+    pub hist_last: PageId,
+    /// 履歴の置き場の、空きのできたページ（ファイルには残さない）
+    pub hist_space: Vec<PageId>,
 }
 
 impl TableMeta {
@@ -595,6 +600,14 @@ impl Catalog {
             w.str(n);
             w.i64(r);
         }
+        // 表ごとの履歴の置き場（後ろに足した）
+        let hs: Vec<&TableMeta> = self.tables.iter().filter(|t| t.hist_first != 0).collect();
+        w.u32(hs.len() as u32);
+        for t in hs {
+            w.str(&t.name);
+            w.u32(t.hist_first);
+            w.u32(t.hist_last);
+        }
         w.0
     }
 
@@ -742,6 +755,9 @@ impl Catalog {
                 no_history: false,
                 space: Vec::new(),
                 retention: None,
+                hist_first: 0,
+                hist_last: 0,
+                hist_space: Vec::new(),
             });
         }
         let nv = r.u32()?;
@@ -866,6 +882,15 @@ impl Catalog {
                 let (n, v) = (r.str()?, r.i64()?);
                 if let Some(t) = tables.iter_mut().find(|t| t.name == n) {
                     t.retention = Some(v);
+                }
+            }
+            if r.p < r.b.len() {
+                for _ in 0..r.u32()? {
+                    let (n, f, l) = (r.str()?, r.u32()?, r.u32()?);
+                    if let Some(t) = tables.iter_mut().find(|t| t.name == n) {
+                        t.hist_first = f;
+                        t.hist_last = l;
+                    }
                 }
             }
         }

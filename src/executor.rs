@@ -284,9 +284,9 @@ fn rebuild_delta(pager: &mut Pager, t: &TableMeta, rid: RowId, b: &[u8], memo: &
     Ok(vals)
 }
 
-/// 確定のとき：時刻 ts に終わった版 rid を、同じ主キーで ts に始まった今の版との差分にする。
-/// 小さくならない・次の版が無い（削除・主キーの変更）ときは何もしない
-pub(crate) fn make_delta(pager: &mut Pager, t: &mut TableMeta, rid: RowId, ts: i64) -> Result<()> {
+/// 確定のとき：時刻 ts に終わった版 rid を、同じ主キーで ts に始まった今の版との差分にし（小さくならない・
+/// 次の版が無いときは丸ごと）、本体から履歴の置き場へ移す（履歴のインデックスも付け替える）
+pub(crate) fn retire_version(pager: &mut Pager, t: &mut TableMeta, rid: RowId, ts: i64) -> Result<()> {
     if t.no_history || t.hist_root == 0 {
         return Ok(());
     }
@@ -311,26 +311,60 @@ pub(crate) fn make_delta(pager: &mut Pager, t: &mut TableMeta, rid: RowId, ts: i
             break;
         }
     }
-    let Some(newer) = newer else { return Ok(()) };
-    let Some(delta) = encode_delta(since, until, &old, &newer, &pk.0) else { return Ok(()) };
-    if heap::replace(pager, rid, &delta)? {
-        return heap::note_space(pager, t, rid.page);
-    }
-    // その場で書き換えられない（長い行を別のページに置いている）：消して入れ直し、履歴のインデックスも付け替える
-    heap::delete(pager, rid)?;
-    heap::note_space(pager, t, rid.page)?;
-    let nrid = heap::insert(pager, t, &delta)?;
+    let bytes = newer.and_then(|n| encode_delta(since, until, &old, &n, &pk.0)).unwrap_or(b);
+    move_to_history(pager, t, rid, &bytes, &old, &pk.0, since)
+}
+
+/// 終わった版を本体から履歴の置き場へ移す（vals は主キーの列が入っていればよい）
+fn move_to_history(pager: &mut Pager, t: &mut TableMeta, rid: RowId, bytes: &[u8], vals: &[Value], pk: &[usize], since: i64) -> Result<()> {
+    let h = heap::insert_hist(pager, t, bytes)?;
     let mut root = t.hist_root;
-    btree::remove(pager, root, &hist_key(&old, &pk.0, since, rid))?;
-    btree::insert(pager, &mut root, hist_key(&old, &pk.0, since, nrid))?;
+    btree::remove(pager, root, &hist_key(vals, pk, since, rid))?;
+    btree::insert(pager, &mut root, hist_key(vals, pk, since, h))?;
     t.hist_root = root;
+    heap::delete(pager, rid)?;
+    heap::note_space(pager, t, rid.page)
+}
+
+/// 前の形式で本体に残っている終わった版を、履歴の置き場へ移す（期間を過ぎた版を消す見回りのついで）
+pub(crate) fn migrate_to_history(pager: &mut Pager, t: &mut TableMeta, rid: RowId, b: &[u8]) -> Result<()> {
+    if t.no_history || t.hist_root == 0 {
+        return Ok(());
+    }
+    let Some(pk) = t.primary().map(|p| p.columns.clone()) else { return Ok(()) };
+    let (since, _) = times_of(b)?;
+    let vals = if is_delta(b) {
+        let mut v = vec![Value::Null; t.columns.len()];
+        for (i, x) in decode_delta(b)?.1 {
+            if let Some(s) = v.get_mut(i) {
+                *s = x;
+            }
+        }
+        v
+    } else {
+        decode_row(&b[16..], t.columns.len())?
+    };
+    move_to_history(pager, t, rid, b, &vals, &pk, since)
+}
+
+/// 表の本体を全部読む。hist なら履歴の置き場（終わった版）も読む
+fn scan_table(pager: &mut Pager, t: &TableMeta, hist: bool, f: &mut dyn FnMut(RowId, &[u8]) -> Result<()>) -> Result<()> {
+    heap::scan_each(pager, t.first_page, f)?;
+    if hist && t.hist_first != 0 {
+        heap::scan_each(pager, t.hist_first, f)?;
+    }
     Ok(())
+}
+
+/// REPEATABLE READ で見る時点を決めているか（終わった版も見えることがある）
+fn snapshot_on() -> bool {
+    SNAPSHOT.with(|v| v.get()) != 0
 }
 
 /// 表の差分の版をすべて元の行に戻す（履歴のインデックスを捨てる前：HISTORY = OFF・主キーの変更）
 pub(crate) fn expand_deltas(pager: &mut Pager, t: &mut TableMeta) -> Result<()> {
     let mut deltas = Vec::new();
-    heap::scan_each(pager, t.first_page, &mut |rid, b| {
+    scan_table(pager, t, true, &mut |rid, b| {
         if is_delta(b) {
             deltas.push((rid, b.to_vec()));
         }
@@ -424,7 +458,7 @@ pub(crate) fn scan_visit(pager: &mut Pager, t: &TableMeta, need: Option<&[bool]>
     let ncols = t.columns.len();
     // 差分の版は、読み終わってから元の行に戻して渡す（読んでいる間はほかの版を引けないので）
     let mut deltas = Vec::new();
-    heap::scan_each(pager, t.first_page, &mut |rid, bytes| {
+    scan_table(pager, t, snapshot_on(), &mut |rid, bytes| {
         check_interrupt()?;
         let (since, until) = times_of(bytes)?;
         if !visible_now(since, until) {
@@ -446,7 +480,7 @@ pub(crate) fn scan_visit(pager: &mut Pager, t: &TableMeta, need: Option<&[bool]>
 /// 見える今の版の数（行の中身は読まない。SELECT COUNT(*) FROM 表）
 pub(crate) fn count_visible(pager: &mut Pager, t: &TableMeta) -> Result<i64> {
     let mut n = 0;
-    heap::scan_each(pager, t.first_page, &mut |_, bytes| {
+    scan_table(pager, t, snapshot_on(), &mut |_, bytes| {
         check_interrupt()?;
         let (since, until) = times_of(bytes)?;
         if visible_now(since, until) {
@@ -487,7 +521,8 @@ pub(crate) fn scan_select(
     let mut deltas = Vec::new();
     // 履歴を見るときは、残す期間を過ぎて終わった版を見せない（消す前でも、消したのと同じにする）
     let floor = if matches!(ver, Version::Current) { i64::MIN } else { crate::txn::history_floor(t) };
-    heap::scan_each(pager, t.first_page, &mut |rid, bytes| {
+    let hist = !matches!(ver, Version::Current) || snapshot_on();
+    scan_table(pager, t, hist, &mut |rid, bytes| {
         check_interrupt()?;
         let (since, until) = times_of(bytes)?;
         if !ver.sees_times(since, until) || (until >= 0 && until != CURRENT && until < floor) {

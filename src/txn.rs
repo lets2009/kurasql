@@ -382,13 +382,14 @@ impl Database {
             let cands = DELTA_CANDS.with(|d| std::mem::take(&mut *d.borrow_mut()));
             for (ti, rid) in cands {
                 if ti < self.catalog.tables.len() {
-                    crate::executor::make_delta(&mut self.pager, &mut self.catalog.tables[ti], rid, ts)?;
+                    crate::executor::retire_version(&mut self.pager, &mut self.catalog.tables[ti], rid, ts)?;
                 }
             }
             // 表の形を変えた確定の後は、消す位置を初めに戻す（ページが別の表に使い回されているかもしれない）
             if !schema.is_empty() || self.session.txn.exclusive_at.is_some() {
                 self.purge_at = (0, 0, self.purge_at.2);
                 self.purge_table = (String::new(), 0);
+                self.purge_in_hist = false;
             }
             self.record_changes(col, ts, schema)?;
             self.purge_ended()?;
@@ -418,25 +419,30 @@ impl Database {
             if ti >= self.catalog.tables.len() {
                 ti = 0;
                 pid = 0;
+                self.purge_in_hist = false;
             }
             let t = &self.catalog.tables[ti];
             // 前に見ていた表と違う（消した・作り直した・並びが変わった）なら、その表の初めから
             if pid != 0 && (self.purge_table.0 != t.name || self.purge_table.1 != t.first_page) {
                 pid = 0;
+                self.purge_in_hist = false;
             }
             self.purge_table = (t.name.clone(), t.first_page);
             let r = retention_of(t);
-            if t.no_history || r == 0 || t.first_page == 0 {
+            if t.no_history || t.first_page == 0 {
                 self.purge_at = (ti + 1, 0, now);
+                self.purge_in_hist = false;
                 tried += 1;
                 continue;
             }
-            let mut cutoff = now - r.saturating_mul(1_000_000);
+            // 期間（無期限なら消さない）。見る時点（REPEATABLE READ）より後に終わった版は消さない
+            let mut cutoff = if r == 0 { i64::MIN } else { now - r.saturating_mul(1_000_000) };
             if let Some(s) = oldest {
                 cutoff = cutoff.min(s);
             }
+            let in_hist = self.purge_in_hist;
             if pid == 0 {
-                pid = t.first_page;
+                pid = if in_hist { t.hist_first } else { t.first_page };
             }
             while pid != 0 && budget > 0 {
                 let (next, rows) = heap::page_rows(&mut self.pager, pid)?;
@@ -447,24 +453,41 @@ impl Database {
                     }
                     let since = i64::from_le_bytes(b[0..8].try_into().unwrap());
                     let until = i64::from_le_bytes(b[8..16].try_into().unwrap());
-                    if since < 0 || until < 0 || until == CURRENT || until > cutoff {
+                    if since < 0 || until < 0 || until == CURRENT {
                         continue;
                     }
-                    let t = &self.catalog.tables[ti];
-                    if t.hist_root != 0
-                        && let Some(k) = crate::executor::hist_key_of(t, rid, &b)?
-                    {
-                        crate::btree::remove(&mut self.pager, t.hist_root, &k)?;
+                    if until <= cutoff {
+                        // 期間を過ぎた：消す
+                        let t = &self.catalog.tables[ti];
+                        if t.hist_root != 0
+                            && let Some(k) = crate::executor::hist_key_of(t, rid, &b)?
+                        {
+                            crate::btree::remove(&mut self.pager, t.hist_root, &k)?;
+                        }
+                        heap::delete(&mut self.pager, rid)?;
+                        let t = &mut self.catalog.tables[ti];
+                        if in_hist {
+                            heap::note_hist_space(&mut self.pager, t, pid)?;
+                        } else {
+                            heap::note_space(&mut self.pager, t, pid)?;
+                        }
+                    } else if !in_hist {
+                        // 前の形式で本体に残っている終わった版：履歴の置き場へ移す
+                        crate::executor::migrate_to_history(&mut self.pager, &mut self.catalog.tables[ti], rid, &b)?;
                     }
-                    heap::delete(&mut self.pager, rid)?;
-                    heap::note_space(&mut self.pager, &mut self.catalog.tables[ti], pid)?;
                 }
                 pid = next;
                 budget -= 1;
             }
-            // 表の終わりまで見たら次の表へ
-            self.purge_at = if pid == 0 { (ti + 1, 0, now) } else { (ti, pid, now) };
-            if pid == 0 {
+            if pid != 0 {
+                self.purge_at = (ti, pid, now);
+            } else if !in_hist && self.catalog.tables[ti].hist_first != 0 {
+                // 本体を見終わったら、同じ表の履歴の置き場
+                self.purge_in_hist = true;
+                self.purge_at = (ti, 0, now);
+            } else {
+                self.purge_in_hist = false;
+                self.purge_at = (ti + 1, 0, now);
                 tried += 1;
             }
         }

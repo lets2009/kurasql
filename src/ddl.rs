@@ -517,7 +517,10 @@ impl Database {
             let mut t = self.catalog.tables[self.table_index(src)?].clone();
             t.name = name.clone();
             t.first_page = 0;
-        t.space.clear();
+            t.space.clear();
+            t.hist_first = 0;
+            t.hist_last = 0;
+            t.hist_space.clear();
             t.last_page = 0;
             t.auto_inc = 0;
             t.fks.clear();
@@ -588,6 +591,9 @@ impl Database {
             no_history: ct.no_history,
             space: Vec::new(),
             retention: ct.history_retention,
+            hist_first: 0,
+            hist_last: 0,
+            hist_space: Vec::new(),
         };
         constraints.sort_by_key(constraint_order);
         for c in constraints {
@@ -609,6 +615,7 @@ impl Database {
 
     fn free_table_storage(&mut self, t: &TableMeta) -> Result<()> {
         heap::free_chain(&mut self.pager, t.first_page)?;
+        heap::free_chain(&mut self.pager, t.hist_first)?;
         // インデックスのページは、先に全部読めることを確かめてから空きに戻す。
         // 読めないページがある（壊れた）ときは、途中まで戻すとほかの表のページを戻しかねないので、
         // どれも戻さずに表だけ消す（ページは使われないまま残る。OPTIMIZE・BACKUP で詰まる）
@@ -768,7 +775,10 @@ impl Database {
         self.free_table_storage(&t)?;
         let t = &mut self.catalog.tables[ti];
         t.first_page = 0;
-            t.space.clear();
+        t.space.clear();
+        t.hist_first = 0;
+        t.hist_last = 0;
+        t.hist_space.clear();
         t.last_page = 0;
         t.auto_inc = 0;
         for ix in &mut t.indexes {
@@ -1264,6 +1274,9 @@ impl Database {
             let t = &mut self.catalog.tables[ti];
             t.first_page = 0;
             t.space.clear();
+            t.hist_first = 0;
+            t.hist_last = 0;
+            t.hist_space.clear();
             t.last_page = 0;
         }
         for i in 0..self.catalog.tables[ti].indexes.len() {
@@ -1312,7 +1325,15 @@ impl Database {
             {
                 return Err(e);
             }
-            let rid = heap::insert(&mut self.pager, &mut self.catalog.tables[ti], &encode_version(v.since, v.until, &vals))?;
+            // 終わった版は履歴の置き場へ（主キーがあり、履歴を残す表）
+            let tm = &self.catalog.tables[ti];
+            let to_hist = !current && v.since >= 0 && !tm.no_history && tm.primary().is_some();
+            let bytes = encode_version(v.since, v.until, &vals);
+            let rid = if to_hist {
+                heap::insert_hist(&mut self.pager, &mut self.catalog.tables[ti], &bytes)?
+            } else {
+                heap::insert(&mut self.pager, &mut self.catalog.tables[ti], &bytes)?
+            };
             if current {
                 for i in 0..self.catalog.tables[ti].indexes.len() {
                     index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &vals, rid)?;

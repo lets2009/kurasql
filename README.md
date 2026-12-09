@@ -208,6 +208,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - `PURGE HISTORY t [BEFORE '2026-11-01']` … 古い履歴を消す
 - 同じトランザクションの中での途中の値は残さない。値が変わらない UPDATE は版を作らない
 - 履歴は残す期間を過ぎたら消す：既定は 30 日（起動オプション `--history-retention 7d`・`SET GLOBAL hakodb_history_retention = 604800`。0 は無期限。SET GLOBAL は再起動で起動オプションの値に戻る）。表ごとに `CREATE TABLE ... HISTORY_RETENTION = 90 DAY`・`ALTER TABLE t HISTORY_RETENTION = 0 | DEFAULT`（単位は SECOND・MINUTE・HOUR・DAY・WEEK・MONTH・YEAR、省略は秒）。期間を過ぎて終わった版は `ALL VERSIONS`・`AS OF` からすぐに見えなくなり、確定のついでに少しずつ（1 秒に 1 回、64 ページずつ）消す。REPEATABLE READ で見ている時点の版は消さない
+- 終わった版は表の本体とは別の「履歴の置き場」に置く（今の行を全件読むときは本体だけを読む。REPEATABLE READ の古い時点・`ALL VERSIONS`・`AS OF` は両方を読む）。前の形式のファイルで本体に残っている古い版は、期間を過ぎた版を消す見回りのついでに少しずつ移す
 - 履歴は差分で残す：主キーのある表で、更新で終わった版は「主キーと、次の版と違う列の値」だけを残し、読むときに今の版から戻す（閲覧数 +1 のような更新なら、1 行が数十バイト）。削除した行の最後の版と、主キーの無い表の版は丸ごと残す
 - 履歴の要らない表は `CREATE TABLE ... HISTORY = OFF`・`ALTER TABLE t HISTORY = OFF`（`ON` で戻す）。書き換え・削除で終わった版は、ほかのトランザクション（REPEATABLE READ で見る時点を決めているもの）が読まなくなった確定のときに消し、履歴のインデックスも持たない。`AS OF`・`ALL VERSIONS` はエラーになる。1000 行の UPDATE が 9.5 → 5.9 ミリ秒、WAL が半分以下（Linux）。MySQL と同じ使い方をする表（セッション・キャッシュ・キューなど）向け。`SHOW CREATE TABLE` には `/*!999999 HISTORY=OFF */` と出す（MySQL は読み飛ばし、hakodb は読む）
 
