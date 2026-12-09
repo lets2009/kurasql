@@ -923,6 +923,79 @@ pub(crate) fn fetch_need(pager: &mut Pager, t: &TableMeta, p: &Plan, need: Optio
     Ok(out)
 }
 
+/// インデックスの順（desc なら大きい順）に今の版を 1 行ずつ f に渡す（ORDER BY ... LIMIT・MIN・MAX 用）。
+/// seek があれば、その値から読み始める（小さい順ならその値以上、大きい順ならその値以下）。
+/// f が false を返したら止めて Ok(true)。visit_max 個のキーを読んでも終わらなければ Ok(false)（呼び出し側は別の読み方にする）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_index_ordered(
+    pager: &mut Pager,
+    t: &TableMeta,
+    ix: usize,
+    desc: bool,
+    seek: Option<&Value>,
+    need: Option<&[bool]>,
+    visit_max: usize,
+    f: &mut dyn FnMut(VRow) -> Result<bool>,
+) -> Result<bool> {
+    let root = t.indexes[ix].root;
+    let mut cursor: Option<Vec<u8>> = seek.map(|v| {
+        let mut b = Vec::new();
+        btree::encode_value(v, &mut b);
+        b
+    });
+    // 続きから読むとき、前に読んだ最後のキーは飛ばす（seek の値そのものは飛ばさない）
+    let mut skip_first = false;
+    let mut visited = 0usize;
+    loop {
+        check_interrupt()?;
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+        let take = |k: &[u8], batch: &mut Vec<Vec<u8>>, skip: &mut bool| {
+            if *skip {
+                *skip = false;
+                return true;
+            }
+            batch.push(k.to_vec());
+            batch.len() < 64
+        };
+        let mut skip = skip_first;
+        if desc {
+            btree::scan_back(pager, root, cursor.as_deref(), |k| take(k, &mut batch, &mut skip))?;
+        } else {
+            btree::scan_from(pager, root, cursor.as_deref().unwrap_or(&[]), |k| take(k, &mut batch, &mut skip))?;
+        }
+        let Some(last) = batch.last().cloned() else { return Ok(true) };
+        for k in &batch {
+            visited += 1;
+            let rid = btree::rid_of(k);
+            let Some(bytes) = heap::get(pager, rid)? else { continue };
+            let (since, until) = times_of(&bytes)?;
+            let row = if visible_now(since, until) {
+                Some(VRow { rid, since, until, vals: crate::value::decode_row_some(&bytes[16..], t.columns.len(), need)? })
+            } else if until < 0
+                && let Some((y, b)) = redirect(pager, t, rid, until)?
+            {
+                let (since, until) = times_of(&b)?;
+                Some(VRow { rid: y, since, until, vals: crate::value::decode_row_some(&b[16..], t.columns.len(), need)? })
+            } else {
+                None
+            };
+            if let Some(r) = row
+                && !f(r)?
+            {
+                return Ok(true);
+            }
+        }
+        if visited >= visit_max {
+            return Ok(false);
+        }
+        if batch.len() < 64 {
+            return Ok(true);
+        }
+        cursor = Some(last);
+        skip_first = true;
+    }
+}
+
 /// index_only_rows と同じ行を、溜めずに 1 行ずつ f に渡す（索引の中身だけで答える集計）
 pub(crate) fn visit_index_only(pager: &mut Pager, t: &TableMeta, p: &Plan, fill: &[usize], f: &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()> {
     let mut each = |pager: &mut Pager, ix: usize, eq: &[Value], lo: &Bound, hi: &Bound| -> Result<()> {

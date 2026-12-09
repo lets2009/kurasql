@@ -552,6 +552,37 @@ pub fn scan_from(pager: &mut Pager, root: PageId, start: &[u8], mut f: impl FnMu
     }
 }
 
+/// upper 以下のキー（upper で始まるキーも含む）を大きい順に f に渡す。f が false を返したら止める。
+/// upper が None なら最後のキーから。
+pub fn scan_back(pager: &mut Pager, root: PageId, upper: Option<&[u8]>, mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
+    // upper より後ろのキーか（upper で始まるキーは含める）
+    let beyond = |k: &[u8]| upper.is_some_and(|u| k > u && !k.starts_with(u));
+    fn walk(pager: &mut Pager, pid: PageId, beyond: &dyn Fn(&[u8]) -> bool, f: &mut dyn FnMut(&[u8]) -> bool) -> Result<bool> {
+        let node = read(pager, pid)?;
+        if node.leaf {
+            for k in node.keys.iter().rev() {
+                if beyond(k) {
+                    continue;
+                }
+                if !f(k) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        // 子 i のキーは keys[i-1] 以上 keys[i] 未満。keys[i] が upper より後ろなら、子 i+1 から先は読まない
+        let last = node.keys.iter().position(|k| beyond(k)).unwrap_or(node.keys.len());
+        for i in (0..=last.min(node.children.len() - 1)).rev() {
+            if !walk(pager, node.children[i], beyond, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    walk(pager, root, &beyond, &mut f)?;
+    Ok(())
+}
+
 /// キーの数。枝から葉のページ番号を全部集め、番号の順に読んで葉ごとの数を足す
 /// （数えるだけなので並び順は要らない。葉はファイルの中で散らばるので、番号順の方が読むのが速い）
 pub fn count_keys(pager: &mut Pager, root: PageId) -> Result<i64> {
@@ -663,6 +694,42 @@ mod tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         *seed
+    }
+
+    /// 大きい順に読む：全部・上限つき・途中で止める
+    #[test]
+    fn scan_back_matches_reverse_order() {
+        let path = std::env::temp_dir().join(format!("hakodb-btree-back-{}.hdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut pager = Pager::open(&path).unwrap();
+        let mut root = create(&mut pager).unwrap();
+        let mut keys: Vec<Vec<u8>> = (0..5000u32).map(|i| (i * 7 % 5000).to_be_bytes().to_vec()).collect();
+        for k in &keys {
+            insert(&mut pager, &mut root, k.clone()).unwrap();
+        }
+        keys.sort();
+        let mut got = Vec::new();
+        scan_back(&mut pager, root, None, |k| {
+            got.push(k.to_vec());
+            true
+        })
+        .unwrap();
+        let mut rev = keys.clone();
+        rev.reverse();
+        assert_eq!(got, rev);
+        let up = 1234u32.to_be_bytes();
+        let mut got = Vec::new();
+        scan_back(&mut pager, root, Some(&up), |k| {
+            got.push(k.to_vec());
+            got.len() < 10
+        })
+        .unwrap();
+        let want: Vec<Vec<u8>> = (1225..=1234u32).rev().map(|i| i.to_be_bytes().to_vec()).collect();
+        assert_eq!(got, want);
+        drop(pager);
+        for s in ["", "-wal", "-wal2", "-dblwr"] {
+            let _ = std::fs::remove_file(format!("{}{s}", path.display()));
+        }
     }
 
     /// 足す・外すを繰り返しても、集合と同じ中身・順番になる（分かれる・詰め直すも含む）

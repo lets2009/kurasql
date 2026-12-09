@@ -1093,3 +1093,35 @@ fn auto_increment_is_not_given_back() {
     // 失敗した文・取り消したトランザクションで使った番号は飛ぶ（MySQL と同じ）
     assert_eq!(col(&mut db, "SELECT id FROM ai ORDER BY id"), ["1", "4"]);
 }
+
+#[test]
+fn order_limit_and_min_max_use_index_order() {
+    let (_f, mut db) = setup();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, g INT, v INT, KEY ix_g (g, id))").unwrap();
+    let mut sql = String::from("INSERT INTO big VALUES ");
+    for i in 1..=3000 {
+        if i > 1 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("({i}, {}, {})", i % 7, if i % 10 == 0 { "NULL".to_string() } else { i.to_string() }));
+    }
+    db.execute(&sql).unwrap();
+    db.execute("DELETE FROM big WHERE id IN (3000, 2999, 5); UPDATE big SET g = 100 WHERE id = 2998").unwrap();
+    assert_eq!(col(&mut db, "SELECT id FROM big ORDER BY id DESC LIMIT 3"), ["2998", "2997", "2996"]);
+    assert_eq!(col(&mut db, "SELECT id FROM big ORDER BY id LIMIT 2 OFFSET 3"), ["4", "6"]);
+    assert_eq!(col(&mut db, "SELECT id FROM big WHERE v > 2000 ORDER BY id DESC LIMIT 2"), ["2998", "2997"]);
+    assert_eq!(col(&mut db, "SELECT id FROM big WHERE id >= 1500 LIMIT 3"), ["1500", "1501", "1502"]);
+    assert_eq!(col(&mut db, "SELECT id FROM big WHERE id <= 10 ORDER BY id DESC LIMIT 2"), ["10", "9"]);
+    assert_eq!(col(&mut db, "SELECT g FROM big ORDER BY g DESC, id DESC LIMIT 1"), ["100"]);
+    let r = rows(&mut db, "SELECT MAX(id), MIN(id), MAX(g) FROM big");
+    assert_eq!(r[0].iter().map(|v| v.to_string()).collect::<Vec<_>>(), ["2998", "1", "100"]);
+    assert_eq!(one(&mut db, "SELECT MAX(v) FROM big").to_string(), "2998");
+    let plan: Vec<String> = col(&mut db, "EXPLAIN SELECT id FROM big ORDER BY id DESC LIMIT 5");
+    assert!(plan.iter().any(|l| l.contains("順に読み")), "{plan:?}");
+    // トランザクションの中で消した行・足した行も正しく見える
+    db.execute("BEGIN; DELETE FROM big WHERE id = 2998; INSERT INTO big VALUES (5000, 1, 1)").unwrap();
+    assert_eq!(col(&mut db, "SELECT id FROM big ORDER BY id DESC LIMIT 2"), ["5000", "2997"]);
+    assert_eq!(one(&mut db, "SELECT MAX(id) FROM big").to_string(), "5000");
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(one(&mut db, "SELECT MAX(id) FROM big").to_string(), "2998");
+}

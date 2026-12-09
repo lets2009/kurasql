@@ -276,6 +276,25 @@ fn sort_by_keys<T>(items: Vec<T>, keys: Vec<Vec<Value>>, desc: &[bool], keep: Op
     idx.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
+/// ORDER BY が、あるインデックスの左の列そのままで、向きもそろっているなら（インデックス, 大きい順か）。
+/// 文字の列は並べ方（照合順序）がインデックスと違うことがあるので使わない
+fn order_index(t: &crate::catalog::TableMeta, order: &[(Expr, bool)]) -> Option<(usize, bool)> {
+    let desc = order.first()?.1;
+    let mut cols = Vec::new();
+    for (e, d) in order {
+        if *d != desc {
+            return None;
+        }
+        let Expr::Column { name, .. } = e else { return None };
+        let c = t.col_index(name)?;
+        if matches!(t.columns[c].ty, DataType::Text | DataType::Json | DataType::Blob | DataType::Real) {
+            return None;
+        }
+        cols.push(c);
+    }
+    t.indexes.iter().position(|ix| ix.columns.len() >= cols.len() && ix.columns[..cols.len()] == cols[..]).map(|ix| (ix, desc))
+}
+
 /// ORDER BY 3・GROUP BY 3 の番号が列の数を超えていればエラー（MySQL と同じ 1054）
 fn check_positions(s: &Select, n: usize) -> Result<()> {
     for (e, clause) in s.order_by.iter().map(|(e, _)| (e, "order clause")).chain(s.group_by.iter().map(|g| (g, "group statement"))) {
@@ -1717,8 +1736,78 @@ impl Database {
         Ok(Some((vec![alias.clone().unwrap_or_else(|| header_of(expr))], vec![vec![Value::Int(n)]])))
     }
 
+    /// SELECT MIN(列), MAX(列) FROM 表（条件なし）：インデックスの端から読む（MySQL の「表を読まずに答える」と同じ）
+    fn min_max_fast(&mut self, s: &Select) -> Result<Option<(Vec<String>, Rows)>> {
+        let [f] = s.from.as_slice() else { return Ok(None) };
+        let Source::Table { name, version: VersionSpec::Current } = &f.source else { return Ok(None) };
+        if s.items.is_empty()
+            || f.on.is_some()
+            || !f.using.is_empty()
+            || f.natural
+            || s.where_.is_some()
+            || !s.group_by.is_empty()
+            || s.having.is_some()
+            || !s.windows.is_empty()
+            || !s.compound.is_empty()
+            || s.distinct
+            || s.locking
+            || s.offset > 0
+            || s.limit == Some(0)
+            || self.rowid_mode
+            || name.contains('.')
+            || crate::executor::SNAPSHOT.with(|v| v.get()) != 0
+            || self.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+            || self.catalog.find_view(name).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(ti) = self.catalog.find(name) else { return Ok(None) };
+        let t = self.catalog.tables[ti].clone();
+        // (見出し, インデックス, 大きい方か, 列)
+        let mut plan = Vec::new();
+        for it in &s.items {
+            let SelectItem::Expr { expr, alias } = it else { return Ok(None) };
+            let Expr::Function { name: fname, args, star: false, distinct: _ } = expr else { return Ok(None) };
+            if fname != "MIN" && fname != "MAX" {
+                return Ok(None);
+            }
+            let [Expr::Column { name: col, .. }] = args.as_slice() else { return Ok(None) };
+            let Some(c) = t.col_index(col) else { return Ok(None) };
+            if matches!(t.columns[c].ty, DataType::Text | DataType::Json | DataType::Blob | DataType::Real) {
+                return Ok(None);
+            }
+            let Some(ix) = t.indexes.iter().position(|x| x.columns.first() == Some(&c)) else { return Ok(None) };
+            plan.push((alias.clone().unwrap_or_else(|| header_of(expr)), ix, fname == "MAX", c));
+        }
+        let mut heads = Vec::new();
+        let mut row = Vec::new();
+        for (h, ix, max, c) in plan {
+            let mut found = Value::Null;
+            // NULL は MIN・MAX に数えない。小さい順なら NULL のキーが先頭に並ぶので読み飛ばす
+            let done = crate::executor::walk_index_ordered(&mut self.pager, &t, ix, max, None, None, usize::MAX, &mut |r| {
+                if r.vals[c].is_null() {
+                    return Ok(true);
+                }
+                found = r.vals[c].clone();
+                Ok(false)
+            })?;
+            if !done {
+                return Ok(None);
+            }
+            if let Some(n) = self.notes.as_mut() {
+                n.push(format!("インデックス {} の端を読む（表は読まない）", t.indexes[ix].name));
+            }
+            heads.push(h);
+            row.push(found);
+        }
+        Ok(Some((heads, vec![row])))
+    }
+
     fn select_core(&mut self, mut s: Select) -> Result<(Vec<String>, Rows)> {
         if let Some(r) = self.count_star_fast(&s)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.min_max_fast(&s)? {
             return Ok(r);
         }
         let history = s.exprs().iter().any(|e| mentions_history(e))
@@ -1920,6 +2009,23 @@ impl Database {
             } else {
                 None
             };
+            // ORDER BY の無い LIMIT（範囲の条件だけ）：インデックスの範囲を順に読んで k 件で止める
+            let limit_only = if n == 1
+                && fast
+                && rest.is_empty()
+                && (crate::executor::SNAPSHOT.with(|v| v.get()) == 0 || self.session.txn.rows.is_empty())
+                && s.group_by.is_empty()
+                && s.having.is_none()
+                && s.windows.is_empty()
+                && !s.distinct
+                && s.compound.is_empty()
+                && s.order_by.is_empty()
+                && !s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr.has_aggregate() || expr.has_window()))
+            {
+                s.limit.map(|l| l.saturating_add(s.offset)).filter(|&k| k <= 10_000)
+            } else {
+                None
+            };
             let mut cond_applied = false;
             let rows: Rows = match &mut src.data {
                 SrcData::Table { ti, ver } => {
@@ -1989,12 +2095,66 @@ impl Database {
                                 }
                                 _ => None,
                             };
+                            // ORDER BY がインデックスの左の列と同じ向きなら、インデックスの順に読んで先頭 k 件で止める
+                            let mut ordered: Option<Vec<crate::executor::VRow>> = None;
+                            let by_limit = match (&p, limit_only) {
+                                (Plan::Index { ix, eq, lo: Some(_), .. }, Some(k))
+                                    if eq.is_empty()
+                                        && !src.hint.force
+                                        && !matches!(t.columns[t.indexes[*ix].columns[0]].ty, DataType::Text | DataType::Json | DataType::Blob | DataType::Real) =>
+                                {
+                                    Some((k, (*ix, false)))
+                                }
+                                _ => None,
+                            };
+                            let want = match (topk, order_index(t, &s.order_by)) {
+                                (Some(k), Some(o)) => Some((k, o)),
+                                _ => by_limit,
+                            };
+                            if let Some((k, (oix, odesc))) = want {
+                                let k = k as usize;
+                                let seek = match &p {
+                                    Plan::Index { ix, eq, lo, hi } if *ix == oix && eq.is_empty() => {
+                                        if odesc { hi.as_ref().map(|(v, _)| v.clone()) } else { lo.as_ref().map(|(v, _)| v.clone()) }
+                                    }
+                                    _ => None,
+                                };
+                                let scope = &src.scope;
+                                let c = cond.as_ref().map(|c| crate::eval::bind(c, scope));
+                                let mut got = Vec::new();
+                                if k > 0 {
+                                    // 条件で行がなかなか見つからないときは、いつもの読み方に戻す
+                                    let done = crate::executor::walk_index_ordered(&mut self.pager, t, oix, odesc, seek.as_ref(), None, 2000 + 50 * k, &mut |r| {
+                                        if let Some(c) = &c
+                                            && !is_true(&eval(c, &Ctx::row(scope, &r.vals, None))?)
+                                        {
+                                            return Ok(true);
+                                        }
+                                        got.push(r);
+                                        Ok(got.len() < k)
+                                    })?;
+                                    if done {
+                                        ordered = Some(got);
+                                    }
+                                } else {
+                                    ordered = Some(got);
+                                }
+                                if ordered.is_some() {
+                                    notes.push(format!("インデックス {} の順に読み、先頭 {k} 件で止める", t.indexes[oix].name));
+                                }
+                            }
                             let covered = fill.is_some() && cond.as_ref().is_some_and(|c| crate::executor::plan_covers(t, &p, c));
                             if !covered && !src.hint.force {
                                 p = crate::executor::prefer_scan(&mut self.pager, t, p);
                             }
-                            notes.push(describe_plan(t, &p));
+                            if ordered.is_none() {
+                                notes.push(describe_plan(t, &p));
+                            }
                             match (&p, &cond) {
+                                _ if ordered.is_some() => {
+                                    cond_applied = true;
+                                    ordered.take().unwrap_or_default()
+                                }
                                 (Plan::Index { .. } | Plan::In { .. }, Some(c)) if fill.is_some() && crate::executor::plan_covers(t, &p, c) => {
                                     cond_applied = true;
                                     notes.push("（索引の中身だけで答える）".into());
