@@ -96,15 +96,18 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
 /// SQL を解析し、? の数も返す（プリペアド文用）
 pub fn parse_with_params(sql: &str) -> Result<(Vec<Statement>, usize)> {
     let (toks, spans) = crate::lexer::tokenize_spans(sql)?;
-    parse_tokens(toks, sql.chars().collect(), spans)
+    parse_tokens(toks, sql.chars().collect(), spans, Vec::new())
 }
 
 /// ? に値を入れてから解析する（プリペアド文の実行用）
 pub fn parse_bound(sql: &str, vals: &[Value]) -> Result<Vec<Statement>> {
     let mut i = 0;
     let mut toks = Vec::new();
+    // トークンごとに、? に入れた値か（LIMIT ? に文字の '10' が来ても読めるように）
+    let mut bound = Vec::new();
     let (raw, spans) = crate::lexer::tokenize_spans(sql)?;
     for t in raw {
+        bound.push(t == Token::Param);
         if t != Token::Param {
             toks.push(t);
             continue;
@@ -126,11 +129,11 @@ pub fn parse_bound(sql: &str, vals: &[Value]) -> Result<Vec<Statement>> {
     if i != vals.len() {
         return syntax_err(format!("? は {i} 個ですが、値が {} 個あります", vals.len()));
     }
-    Ok(parse_tokens(toks, sql.chars().collect(), spans)?.0)
+    Ok(parse_tokens(toks, sql.chars().collect(), spans, bound)?.0)
 }
 
-fn parse_tokens(toks: Vec<Token>, text: Vec<char>, spans: Vec<(usize, usize)>) -> Result<(Vec<Statement>, usize)> {
-    let mut p = Parser { toks, pos: 0, params: 0, text, spans, ..Default::default() };
+fn parse_tokens(toks: Vec<Token>, text: Vec<char>, spans: Vec<(usize, usize)>, bound: Vec<bool>) -> Result<(Vec<Statement>, usize)> {
+    let mut p = Parser { toks, pos: 0, params: 0, text, spans, bound, ..Default::default() };
     let mut out = Vec::new();
     loop {
         while p.eat(&Token::Semi) {}
@@ -160,6 +163,8 @@ struct Parser {
     into: Option<Vec<String>>,
     /// 複合文（BEGIN ... END）の中を読んでいる深さ（INTO 局所変数 を受け付ける）
     routine_depth: usize,
+    /// トークンごとに、プリペアド文の ? に入れた値か（無ければ全部 false）
+    bound: Vec<bool>,
 }
 
 impl Parser {
@@ -2730,13 +2735,28 @@ impl Parser {
         Some(self.text[a..b].iter().collect::<String>().trim().to_string())
     }
 
+    /// LIMIT・OFFSET などの 0 以上の整数。プリペアド文では ? も書ける（MySQL と同じ）
     fn uint(&mut self) -> Result<u64> {
-        match self.peek().clone() {
-            Token::Int(n) if n >= 0 => {
-                self.advance();
-                Ok(n as u64)
+        let bound = self.bound.get(self.pos).copied().unwrap_or(false);
+        let n = match self.peek().clone() {
+            Token::Int(n) if n >= 0 => Some(n as u64),
+            // 準備の時点：値は実行のときに入る
+            Token::Param => {
+                self.params += 1;
+                Some(0)
             }
-            _ => self.err("0 以上の整数"),
+            // ? に入れた値は、文字の '10'・小数の 10.0 でも整数として読めればよい（PDO は文字で送る）
+            Token::Str(s) if bound => s.trim().parse::<u64>().ok(),
+            Token::Dec(d) if bound => d.parse::<f64>().ok().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64),
+            Token::Real(r) if bound && r >= 0.0 && r.fract() == 0.0 => Some(r as u64),
+            _ => None,
+        };
+        match n {
+            Some(n) => {
+                self.advance();
+                Ok(n)
+            }
+            None => self.err("0 以上の整数"),
         }
     }
 

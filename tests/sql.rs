@@ -1030,3 +1030,37 @@ fn select_into_user_variables() {
     assert_eq!(one(&mut db, "SELECT CONCAT(@c, @s)"), text("3x"));
     assert!(err(&mut db, "SELECT n FROM t INTO OUTFILE '/tmp/x'").contains("OUTFILE"));
 }
+
+/// プリペアド文の LIMIT ?・OFFSET ?（MySQL と同じく書ける。値は文字の '2' でもよい：PDO は文字で送る）
+#[test]
+fn prepared_limit_placeholders() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2), (3), (4), (5)").unwrap();
+    // 準備の時点で読め、? の数も数える
+    for (sql, n) in [
+        ("SELECT id FROM t ORDER BY id LIMIT ?", 1),
+        ("SELECT id FROM t WHERE id > ? ORDER BY id LIMIT ?, ?", 3),
+        ("SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?", 2),
+        ("DELETE FROM t WHERE id > ? ORDER BY id LIMIT ?", 2),
+    ] {
+        assert_eq!(hakodb::parse_with_params(sql).unwrap().1, n, "{sql}");
+    }
+    let run = |db: &mut Database, sql: &str, vals: &[Value]| -> Vec<String> {
+        let st = hakodb::parse_bound(sql, vals).unwrap().remove(0);
+        match db.execute_statement(st).unwrap() {
+            Output::Rows { rows, .. } => rows.into_iter().map(|r| r[0].to_string()).collect(),
+            o => panic!("{o:?}"),
+        }
+    };
+    assert_eq!(run(&mut db, "SELECT id FROM t ORDER BY id LIMIT ?", &[int(2)]), vec!["1", "2"]);
+    assert_eq!(run(&mut db, "SELECT id FROM t ORDER BY id LIMIT ?", &[text("2")]), vec!["1", "2"]);
+    assert_eq!(run(&mut db, "SELECT id FROM t ORDER BY id LIMIT ?, ?", &[text("1"), int(2)]), vec!["2", "3"]);
+    assert_eq!(run(&mut db, "SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?", &[Value::Real(2.0), text("3")]), vec!["4", "5"]);
+    // 整数にならない値はエラー
+    assert!(hakodb::parse_bound("SELECT id FROM t LIMIT ?", &[text("x")]).is_err());
+    assert!(hakodb::parse_bound("SELECT id FROM t LIMIT ?", &[int(-1)]).is_err());
+    // ? でない LIMIT '2' は今までどおり構文エラー（MySQL と同じ）
+    assert!(db.execute("SELECT id FROM t LIMIT '2'").is_err());
+}
