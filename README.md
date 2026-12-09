@@ -190,6 +190,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - ストレージエンジンは、MySQL の道具のために `InnoDB` として見せる（`information_schema.TABLES`・`SHOW ENGINES`・`@@default_storage_engine`。中身は hakodb の保存方式）
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
 - インデックスの前の部分の長さ（`KEY (name(10))`）と `DESC` は覚えて `SHOW CREATE TABLE` などに出すが、キーは値の全部で作る（`UNIQUE (name(10))` は値の全部で一意かを確かめる）
+- 整数の計算が 64 ビットの符号つきを超えても、0〜18446744073709551615 に入れば符号なしの値として返す（`BIGINT UNSIGNED` の上の半分の計算のため。MySQL は符号つき同士のあふれならエラー 1690）
 - 整数どうしの `/` は小数を返す（MySQL と同じ）。0 で割ると NULL と警告 1365、INSERT・UPDATE の値なら厳格モードでエラー（MySQL と同じ）
 - `SHOW CREATE TABLE` は MySQL と同じ形（型は小文字、`ENGINE=InnoDB`・`COLLATE=utf8mb4_0900_ai_ci`、CHECK は名前の順）。mysqldump の出力をそのまま MySQL に戻せる
 - `GROUP BY` に無い列を集計の外で使うとエラー（MySQL の `ONLY_FULL_GROUP_BY` と同じ。`SET sql_mode = ''` など `ONLY_FULL_GROUP_BY` を外すと、MySQL と同じく確かめない）

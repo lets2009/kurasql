@@ -288,6 +288,46 @@ fn check_positions(s: &Select, n: usize) -> Result<()> {
     Ok(())
 }
 
+/// SELECT DISTINCT では、ORDER BY の列は選んだ列の中に無ければならない（MySQL と同じ 3065）
+fn check_distinct_order(s: &Select, order: &[Expr], outs: &[(String, Expr)]) -> Result<()> {
+    if !s.distinct {
+        return Ok(());
+    }
+    let shown: Vec<String> = outs.iter().map(|(_, e)| e.to_string()).collect();
+    fn cols(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Column { .. } | Expr::ColumnAt { .. } => out.push(e.to_string()),
+            Expr::Function { name, .. } if AGGREGATES.contains(&name.as_str()) => {}
+            Expr::Subquery(_) | Expr::Exists(_) => {}
+            _ => e.children().into_iter().for_each(|c| cols(c, out)),
+        }
+    }
+    let plain: Vec<String> = outs
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Expr::Column { name, .. } | Expr::ColumnAt { name, .. } => Some(name.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    for (k, e) in order.iter().enumerate() {
+        if shown.contains(&e.to_string()) {
+            continue;
+        }
+        let mut cs = Vec::new();
+        cols(e, &mut cs);
+        for c in cs {
+            let bare = c.rsplit('.').next().unwrap_or(&c).trim_matches('`').to_lowercase();
+            if !shown.contains(&c) && !plain.contains(&bare) {
+                return exec_err(format!(
+                    "Expression #{} of ORDER BY clause is not in SELECT list, references column '{c}' which is not in SELECT list; this is incompatible with DISTINCT",
+                    k + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ORDER BY 2・ORDER BY 別名・GROUP BY 別名 を元の式に直す
 fn resolve_ref(e: &Expr, outs: &[(String, Expr)], scope: &Scope) -> Expr {
     match e {
@@ -984,6 +1024,7 @@ fn prelude(s: &Select, scope: &Scope) -> Result<Prelude> {
     let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
     check_positions(s, outs.len())?;
     let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| resolve_ref(e, &outs, scope)).collect();
+    check_distinct_order(s, &order, &outs)?;
     let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
     let having = s.having.clone().map(|mut h| {
         subst_alias(&mut h, &outs, scope);
@@ -1094,6 +1135,7 @@ fn finish_rows(s: &Select, scope: &Scope, mut rows: Rows, rest: Option<Expr>, su
     let headers: Vec<String> = outs.iter().map(|(h, _)| h.clone()).collect();
     check_positions(s, outs.len())?;
     let order: Vec<Expr> = s.order_by.iter().map(|(e, _)| resolve_ref(e, &outs, scope)).collect();
+    check_distinct_order(s, &order, &outs)?;
     let desc: Vec<bool> = s.order_by.iter().map(|(_, d)| *d).collect();
     let having = s.having.clone().map(|mut h| {
         subst_alias(&mut h, &outs, scope);

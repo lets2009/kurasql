@@ -569,7 +569,7 @@ pub fn eval(e: &Expr, ctx: &Ctx) -> Result<Value> {
 }
 
 fn overflow() -> DbError {
-    DbError::Exec("数の範囲を超えました".into())
+    DbError::Exec("BIGINT value is out of range（数の範囲を超えました）".into())
 }
 
 /// 計算に使う数にする（数字の文字列も数とみなす）
@@ -776,7 +776,23 @@ fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
                         .ok_or_else(overflow);
                 }
             };
-            r.map(Value::Int).ok_or_else(overflow)
+            // 64 ビットの符号つきを超えても、0〜18446744073709551615 に入るなら符号なしの値にする
+            // （BIGINT UNSIGNED の上の半分。hakodb は値に符号なしの印を持たないので、MySQL のように 1690 にはしない）
+            match r {
+                Some(v) => Ok(Value::Int(v)),
+                None => {
+                    let wide = match op {
+                        BinaryOp::Add => (x as i128).checked_add(y as i128),
+                        BinaryOp::Sub => (x as i128).checked_sub(y as i128),
+                        BinaryOp::Mul => (x as i128).checked_mul(y as i128),
+                        _ => None,
+                    };
+                    match wide {
+                        Some(w) if (0..=u64::MAX as i128).contains(&w) => Ok(unsigned_value(w as u64)),
+                        _ => Err(overflow()),
+                    }
+                }
+            }
         }
         (Value::Real(_), _) | (_, Value::Real(_)) => {
             let f = |v: &Value| match v {

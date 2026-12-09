@@ -259,6 +259,10 @@ fn temporal_of(e: &Expr, from: &[(String, Option<&TableMeta>)]) -> Option<(DataT
             }
             "MAX" | "MIN" | "ANY_VALUE" | "IFNULL" | "COALESCE" => combine(&args.iter().collect::<Vec<_>>()),
             "NULLIF" => args.first().and_then(|a| temporal_of(a, from)),
+            // TIME(日時)・TIMESTAMP(日時) は元の秒の小数の桁を引き継ぐ（MySQL と同じ）
+            "TIME" if args.len() == 1 => args.first().and_then(|a| temporal_of(a, from)).map(|(_, f)| (DataType::Time, f)),
+            "TIMESTAMP" if args.len() == 1 => args.first().and_then(|a| temporal_of(a, from)).map(|(_, f)| (DataType::DateTime, f)),
+            "ADDTIME" | "SUBTIME" => args.first().and_then(|a| temporal_of(a, from)),
             "IF" if args.len() == 3 => combine(&[&args[1], &args[2]]),
             "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" => args.first().and_then(|a| temporal_of(a, from)).filter(|(t, _)| *t == DataType::DateTime),
             _ => None,

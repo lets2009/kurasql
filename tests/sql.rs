@@ -1068,3 +1068,16 @@ fn prepared_limit_placeholders() {
     // ? でない LIMIT '2' は今までどおり構文エラー（MySQL と同じ）
     assert!(db.execute("SELECT id FROM t LIMIT '2'").is_err());
 }
+
+#[test]
+fn unsigned_range_and_distinct_order() {
+    let (_f, mut db) = setup();
+    assert_eq!(one(&mut db, "SELECT CAST(9223372036854775807 AS UNSIGNED) + 1").to_string(), "9223372036854775808");
+    assert_eq!(one(&mut db, "SELECT 4294967296 * 4294967295").to_string(), "18446744069414584320");
+    assert!(err(&mut db, "SELECT -9223372036854775807 - 2").contains("out of range"));
+    db.execute("CREATE TABLE dd (a INT, b INT); INSERT INTO dd VALUES (1, 2), (1, 3), (2, 1)").unwrap();
+    assert!(err(&mut db, "SELECT DISTINCT a FROM dd ORDER BY b").contains("incompatible with DISTINCT"));
+    assert_eq!(col(&mut db, "SELECT DISTINCT a FROM dd ORDER BY a DESC"), ["2", "1"]);
+    assert_eq!(col(&mut db, "SELECT DISTINCT dd.* FROM dd ORDER BY b").len(), 3);
+    assert_eq!(col(&mut db, "SELECT DISTINCT a AS x FROM dd ORDER BY x"), ["1", "2"]);
+}
