@@ -231,7 +231,21 @@ fn serve(args: Vec<String>) {
     }
 }
 
+/// メモリの割り当ての領域（glibc の arena）を 2 つに絞る。スレッドごとに領域が増えると、
+/// 手放したメモリが OS に戻りにくく、使う量が実際の何倍にもなる（アプリの試験で 1.4GB → 455MB）。
+/// MALLOC_ARENA_MAX を指定して起動したときはそちらに従う
+fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: スレッドを作る前に一度だけ呼ぶ。glibc の設定を変えるだけ
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
 fn main() {
+    tune_allocator();
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.first().is_some_and(|a| a == "serve") {
         serve(all[1..].to_vec());

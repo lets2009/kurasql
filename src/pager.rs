@@ -684,6 +684,12 @@ impl Pager {
         (s.written > s.synced).then(|| (g.clone(), s.written))
     }
 
+    /// メモリの内訳（SHOW STATUS 用）：(手元のページ, 本体にまだ書いていないページ, 読み手のために残す古い版のページ)
+    pub fn memory_pages(&self) -> (usize, usize, usize) {
+        let unflushed = self.unflushed.read().unwrap_or_else(|e| e.into_inner()).len();
+        (self.cache.len(), unflushed, self.versions.old_pages())
+    }
+
     pub fn set_unflushed_max(&mut self, n: usize) {
         self.unflushed_max = n;
     }

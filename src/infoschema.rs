@@ -245,6 +245,10 @@ impl Database {
         v.push(("Innodb_buffer_pool_read_requests".into(), req.to_string()));
         v.push(("Innodb_buffer_pool_reads".into(), miss.to_string()));
         v.push(("Innodb_page_size".into(), crate::pager::PAGE_SIZE.to_string()));
+        let (cache, unflushed, old) = self.pager.memory_pages();
+        v.push(("Hakodb_cache_pages".into(), cache.to_string()));
+        v.push(("Hakodb_unflushed_pages".into(), unflushed.to_string()));
+        v.push(("Hakodb_old_version_pages".into(), old.to_string()));
         v.push(("Innodb_buffer_pool_pages_flushed".into(), crate::pager::PAGES_FLUSHED.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.push(("Innodb_os_log_written".into(), crate::pager::LOG_WRITTEN.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.sort();
