@@ -42,6 +42,8 @@ pub enum Token {
     Pipe,
     Caret,
     Tilde,
+    /// !（NOT。MySQL と同じく単項で、優先順位が高い）
+    Bang,
     Shl,
     Shr,
     NullSafeEq,
@@ -92,6 +94,7 @@ impl fmt::Display for Token {
             Token::Pipe => f.write_str("|"),
             Token::Caret => f.write_str("^"),
             Token::Tilde => f.write_str("~"),
+            Token::Bang => f.write_str("!"),
             Token::Shl => f.write_str("<<"),
             Token::Shr => f.write_str(">>"),
             Token::NullSafeEq => f.write_str("<=>"),
@@ -283,6 +286,28 @@ pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
             i += 1;
             continue;
         }
+        // 2 進：B'0101' / 0b0101（バイト列。上の桁から 8 ビットずつ）
+        if ((c == 'b' || c == 'B') && at(i + 1) == '\'') || (c == '0' && at(i + 1) == 'b' && matches!(at(i + 2), '0' | '1')) {
+            let quoted = c != '0';
+            let st = i + 2;
+            let mut j = st;
+            while j < n && (if quoted { cs[j] != '\'' } else { matches!(cs[j], '0' | '1') }) {
+                j += 1;
+            }
+            if quoted && j >= n {
+                return syntax_err("B'...' が閉じられていません");
+            }
+            let bits: String = cs[st..j].iter().collect();
+            if !bits.chars().all(|x| x == '0' || x == '1') {
+                return syntax_err(format!("B'{bits}' は 0 と 1 で書いてください"));
+            }
+            let pad = (8 - bits.len() % 8) % 8;
+            let full = format!("{}{bits}", "0".repeat(pad));
+            let bytes: Vec<u8> = full.as_bytes().chunks(8).map(|ch| ch.iter().fold(0u8, |a, b| (a << 1) | (b - b'0'))).collect();
+            out.push(Token::Hex(bytes));
+            i = if quoted { j + 1 } else { j };
+            continue;
+        }
         // 16 進：X'0A0B' / 0x0A0B
         if (c == 'x' || c == 'X') && at(i + 1) == '\'' {
             let st = i + 2;
@@ -461,6 +486,7 @@ pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
                 '|' => (Token::Pipe, 1),
                 '^' => (Token::Caret, 1),
                 '~' => (Token::Tilde, 1),
+                '!' => (Token::Bang, 1),
                 _ => return syntax_err(format!("使えない文字 '{c}' があります")),
             },
         };

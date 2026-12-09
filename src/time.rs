@@ -16,7 +16,7 @@ pub fn now_micros() -> i64 {
 }
 
 /// その時刻（UTC 秒）での現地時間のずれ（秒）
-fn local_offset(utc_secs: i64) -> i64 {
+pub(crate) fn local_offset(utc_secs: i64) -> i64 {
     // SAFETY: localtime_r は渡した tm に書くだけ
     unsafe {
         let t = utc_secs as libc::time_t;

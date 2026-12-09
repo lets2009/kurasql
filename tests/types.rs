@@ -110,6 +110,33 @@ fn expressions() {
         ("CAST(FROM_BASE64('aGFrb2Ri') AS CHAR)", "hakodb"),
         ("INSERT('abcdef', 2, 3, 'XY')", "aXYef"),
         ("LENGTH(UUID())", "36"),
+        // MySQL にあって足したもの
+        ("MAKE_SET(5, 'a', 'b', 'c')", "a,c"),
+        ("EXPORT_SET(5, 'Y', 'N', ',', 4)", "Y,N,Y,N"),
+        ("SOUNDEX('Robert')", "R163"),
+        ("'Robert' SOUNDS LIKE 'Rupert'", "TRUE"),
+        ("INTERVAL(5, 1, 3, 7)", "2"),
+        ("!0", "TRUE"),
+        ("'a' 'b' 'c'", "abc"),
+        ("HEX(b'1000001')", "41"),
+        ("CHAR(65, 66)", "AB"),
+        ("CHAR(0xE38182 USING utf8mb4)", "あ"),
+        ("INET_NTOA(INET_ATON('10.0.0.1'))", "10.0.0.1"),
+        ("INET6_NTOA(INET6_ATON('::1'))", "::1"),
+        ("IS_UUID('123e4567-e89b-12d3-a456-426614174000')", "1"),
+        ("YEARWEEK('2026-01-01')", "202552"),
+        ("DATE_FORMAT('2021-01-01', '%V %v %X %x')", "52 53 2020 2020"),
+        ("CONVERT_TZ('2026-01-01 00:00:00', '+00:00', '+09:00')", "2026-01-01 09:00:00"),
+        ("TIMESTAMP('2026-01-01', '01:00:00')", "2026-01-01 01:00:00"),
+        ("GET_FORMAT(DATE, 'ISO')", "%Y-%m-%d"),
+        ("TIME_FORMAT('25:30:00', '%H %k %h')", "25 25 01"),
+        ("PERIOD_ADD(202601, 3)", "202604"),
+        ("PERIOD_DIFF(202603, 202512)", "3"),
+        ("JSON_SEARCH('[\"a\",\"b\"]', 'one', 'b')", "\"$[1]\""),
+        ("JSON_MERGE_PRESERVE('{\"a\":1}', '{\"a\":2}')", "{\"a\": [1, 2]}"),
+        ("JSON_OVERLAPS('[1,2]', '[2,3]')", "1"),
+        ("CAST('3.7' AS SIGNED)", "3"),
+        ("'a' + 1", "1"),
         // CAST
         ("CAST('2026-12-07' AS DATE)", "2026-12-07"),
         ("CAST('12.345' AS DECIMAL(5,2))", "12.35"),
@@ -135,6 +162,8 @@ fn expressions() {
         ("DATE_FORMAT('2026-12-07 15:04:05', '%Y/%m/%d %H:%i')", "2026/12/07 15:04"),
         ("DATE_FORMAT('2026-12-07', '%W %D %M')", "Monday 7th December"),
         ("STR_TO_DATE('07/12/2026', '%d/%m/%Y')", "2026-12-07"),
+        ("STR_TO_DATE('10:20', '%H:%i')", "10:20:00"),
+        ("STR_TO_DATE('2026', '%Y') IS NULL", "TRUE"),
         ("STR_TO_DATE('2026年12月7日 9時5分', '%Y年%m月%d日 %H時%i分')", "2026-12-07 09:05:00"),
         ("TIME('2026-12-07 15:04:05')", "15:04:05"),
         ("TIME_TO_SEC('01:00:30')", "3630"),
@@ -538,4 +567,23 @@ fn temporal_expression_fsp() {
     assert_eq!(hakodb::value::temporal_text(&v[1], 2).as_deref(), Some("03:04:05.99"));
     // NULL を許す TIMESTAMP は NULL と書く（MySQL と同じ）
     assert!(rows(&mut db, "SHOW CREATE TABLE f")[0][1].to_string().contains("`d` timestamp(6) NULL DEFAULT NULL"));
+}
+
+#[test]
+fn year_column_two_digits_and_decimal_unsigned() {
+    let (_f, mut db) = open();
+    db.execute("CREATE TABLE y (a YEAR, d DECIMAL(5,2) UNSIGNED)").unwrap();
+    db.execute("INSERT INTO y (a) VALUES (99), (5), ('0'), (0), (2155)").unwrap();
+    let r = rows(&mut db, "SELECT a FROM y ORDER BY a");
+    let got: Vec<String> = r.iter().map(|x| x[0].to_string()).collect();
+    assert_eq!(got, ["0", "1999", "2000", "2005", "2155"]);
+    assert!(db.execute("INSERT INTO y (a) VALUES (1900)").is_err());
+    assert!(db.execute("INSERT INTO y (d) VALUES (-1)").is_err());
+    db.execute("INSERT INTO y (d) VALUES (1.5)").unwrap();
+    // 書き込みの値で数でない文字を計算に使うと、厳格モードではエラー（SELECT では警告）
+    assert!(db.execute("INSERT INTO y (d) VALUES ('x' + 1)").is_err());
+    match db.execute("SHOW CREATE TABLE y").unwrap().pop().unwrap() {
+        Output::Rows { rows, .. } => assert!(rows[0][1].to_string().contains("decimal(5,2) unsigned"), "{}", rows[0][1]),
+        _ => panic!(),
+    }
 }

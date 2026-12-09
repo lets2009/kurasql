@@ -1222,7 +1222,7 @@ impl Database {
                     if s.is_none() {
                         x = implicit_zero(c)?;
                     } else if current {
-                        return exec_err(format!("列 {} に NULL の行があるので NOT NULL にできません", c.name));
+                        return exec_err(format!("Invalid use of NULL value（列 {} に NULL の行があるので NOT NULL にできません）", c.name));
                     }
                 }
                 vals.push(x);

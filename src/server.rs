@@ -561,6 +561,8 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1049, "42000")
             } else if has("列") && has("がありません") {
                 (1054, "42S22")
+            } else if has("Invalid use of NULL value") {
+                (1138, "22004")
             } else if has("NULL にできません") {
                 (1048, "23000")
             } else if has("既定値がありません") {
@@ -573,7 +575,7 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
                 (1366, "HY000")
             } else if (has("Incorrect ") && has(" value:")) || has("Truncated incorrect") {
                 (1292, "22007")
-            } else if has("Data truncated") {
+            } else if has("Data truncated") || has("の選択肢にありません") {
                 (1265, "01000")
             } else if has("文字まで") || has("バイトまで") {
                 (1406, "22001")
@@ -844,6 +846,13 @@ struct Prepared {
     types: Vec<(u8, bool)>,
     /// COM_STMT_SEND_LONG_DATA で送られた値
     long_data: HashMap<usize, Vec<u8>>,
+}
+
+/// 接続が切れたら、その接続の名前付きロック（GET_LOCK）を外す（MySQL と同じ）
+impl Drop for Conn {
+    fn drop(&mut self) {
+        crate::morefn::release_all_locks(self.id);
+    }
 }
 
 struct Conn {
@@ -1728,6 +1737,7 @@ impl Conn {
                 0x1f => {
                     // COM_RESET_CONNECTION
                     self.cleanup();
+                    crate::morefn::release_all_locks(self.id);
                     self.session = Session { conn_id: self.id, interrupt: self.session.interrupt.clone(), ..Session::default() };
                     self.stmts.clear();
                     self.send_ok(0, 0, false)?;

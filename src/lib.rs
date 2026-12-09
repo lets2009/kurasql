@@ -40,6 +40,7 @@ mod fulltext;
 mod loaddata;
 mod window;
 mod routine;
+pub(crate) mod morefn;
 pub mod resultmeta;
 pub mod sequence;
 

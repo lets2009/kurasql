@@ -234,7 +234,10 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "SUBSTRING_INDEX", "SUBTIME", "SYSDATE", "SYSTEM_USER", "TAN", "TIME", "TIMEDIFF", "TIMESTAMP", "TIMESTAMPADD", "TIMESTAMPDIFF",
     "TIME_FORMAT", "TIME_TO_SEC", "TO_BASE64", "TO_DAYS", "TRIM", "TRIM_MODE", "TRUE", "TRUNCATE", "UCASE", "UNHEX", "UNIX_TIMESTAMP",
     "UPPER", "USER", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP", "UUID", "UUID_TO_BIN", "VERSION", "WEEK", "WEEKDAY", "WEEKOFYEAR", "YEAR",
-    "YEAR_MONTH",
+    "YEAR_MONTH", "YEARWEEK", "ATAN2", "MAKE_SET", "EXPORT_SET", "SOUNDEX", "INTERVAL_FN", "INET_ATON", "INET_NTOA", "INET6_ATON",
+    "INET6_NTOA", "IS_IPV4", "IS_IPV6", "IS_IPV4_COMPAT", "IS_IPV4_MAPPED", "IS_UUID", "CHARSET", "COLLATION", "COERCIBILITY",
+    "BENCHMARK", "WEIGHT_STRING", "CONVERT_TZ", "GET_FORMAT", "GET_LOCK", "RELEASE_LOCK", "IS_FREE_LOCK", "IS_USED_LOCK",
+    "RELEASE_ALL_LOCKS", "PERIOD_ADD", "PERIOD_DIFF",
 ];
 
 /// 組み込みの関数か（同じ名前のストアド関数より先に使う）
@@ -566,7 +569,16 @@ fn to_num(v: Value) -> Result<Value> {
         Value::Bool(b) => Value::Int(b as i64),
         Value::Text(ref t) => match parse_number(t) {
             Some(n) => n,
-            None => return exec_err(format!("{} は数ではありません", v.to_sql())),
+            // MySQL と同じく、読める先頭の数（無ければ 0）にして警告 1292。書き込みの値を作るときに厳格モードならエラー
+            None => {
+                let strict = crate::infoschema::sys_var("sql_mode").is_none_or(|v| v.to_string().to_ascii_uppercase().contains("STRICT_"));
+                let msg = format!("Truncated incorrect DOUBLE value: '{t}'");
+                if WRITING.with(|w| w.get()) && strict {
+                    return exec_err(msg);
+                }
+                WARNINGS.with(|w| w.borrow_mut().push(msg));
+                Value::Real(crate::value::text_prefix_f64(t))
+            }
         },
         Value::Json(ref j) => match json_scalar(j) {
             Some(n @ (Value::Int(_) | Value::Real(_) | Value::Null)) => n,
@@ -1095,7 +1107,10 @@ fn cast(v: Value, ty: &str) -> Result<Value> {
     let shown = v.to_sql();
     // 数への変換で、文字列の先頭だけが数のとき（'12abc'）は、その部分にして警告（MySQL と同じ）
     let v = match (&v, dt) {
-        (Value::Text(t), DataType::Int | DataType::Decimal | DataType::Real) if v.clone().coerce(dt).is_none() => {
+        // 整数にするときは、'3.7'・'1e3' も先頭の整数だけ（MySQL と同じく 3・1 と警告。数の 3.7 は丸めて 4）
+        (Value::Text(t), DataType::Int | DataType::Decimal | DataType::Real)
+            if v.clone().coerce(dt).is_none() || (dt == DataType::Int && t.trim().contains(['.', 'e', 'E'])) =>
+        {
             let t = t.trim_start();
             let b = t.as_bytes();
             let mut end = 0;
@@ -1570,6 +1585,116 @@ fn json_fn(name: &str, vals: &[Value]) -> Option<Result<Value>> {
                 }
                 Value::Json(acc.text())
             }
+            // JSON_MERGE_PRESERVE（JSON_MERGE は古い名前）：配列はつなぎ、同じキーの値は配列にまとめる
+            "JSON_MERGE_PRESERVE" | "JSON_MERGE" => {
+                arg_count(name, vals, 2, 64)?;
+                fn merge(a: Json, b: Json) -> Json {
+                    match (a, b) {
+                        (Json::Obj(mut o), Json::Obj(p)) => {
+                            for (k, v) in p {
+                                if let Some(pos) = o.iter().position(|(x, _)| *x == k) {
+                                    let old = o.remove(pos).1;
+                                    o.push((k, merge(old, v)));
+                                } else {
+                                    o.push((k, v));
+                                }
+                            }
+                            Json::obj(o)
+                        }
+                        (a, b) => {
+                            let mut out = match a {
+                                Json::Arr(x) => x,
+                                x => vec![x],
+                            };
+                            match b {
+                                Json::Arr(y) => out.extend(y),
+                                y => out.push(y),
+                            }
+                            Json::Arr(out)
+                        }
+                    }
+                }
+                let mut acc: Option<Json> = None;
+                for v in vals {
+                    let Some(j) = json_arg(name, v)? else { return Ok(Value::Null) };
+                    acc = Some(match acc {
+                        None => j,
+                        Some(a) => merge(a, j),
+                    });
+                }
+                Value::Json(acc.unwrap_or(Json::Null).text())
+            }
+            // JSON_SEARCH(doc, 'one'|'all', 探す文字 [, エスケープ [, パス...]])：LIKE で合う文字の値のパス
+            "JSON_SEARCH" => {
+                arg_count(name, vals, 3, 64)?;
+                if vals[0].is_null() || vals[1].is_null() || vals[2].is_null() {
+                    return Ok(Value::Null);
+                }
+                let Some(doc) = json_arg(name, &vals[0])? else { return Ok(Value::Null) };
+                let all = match vals[1].to_string().to_ascii_lowercase().as_str() {
+                    "one" => false,
+                    "all" => true,
+                    _ => return exec_err("JSON_SEARCH の 2 つ目は 'one' か 'all' です"),
+                };
+                let pat = vals[2].to_string();
+                let esc = match vals.get(3) {
+                    Some(Value::Null) | None => Some('\\'),
+                    Some(v) => v.to_string().chars().next().or(Some('\\')),
+                };
+                fn key_path(k: &str) -> String {
+                    if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') && !k.starts_with(|c: char| c.is_ascii_digit()) {
+                        format!(".{k}")
+                    } else {
+                        format!(".\"{}\"", k.replace('"', "\\\""))
+                    }
+                }
+                fn walk(j: &Json, path: &str, pat: &str, esc: Option<char>, all: bool, out: &mut Vec<String>) {
+                    if !all && !out.is_empty() {
+                        return;
+                    }
+                    match j {
+                        Json::Str(t) => {
+                            if like(t, pat, esc) {
+                                out.push(path.to_string());
+                            }
+                        }
+                        Json::Arr(a) => {
+                            for (i, x) in a.iter().enumerate() {
+                                walk(x, &format!("{path}[{i}]"), pat, esc, all, out);
+                            }
+                        }
+                        Json::Obj(o) => {
+                            for (k, x) in o {
+                                walk(x, &format!("{path}{}", key_path(k)), pat, esc, all, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut out = Vec::new();
+                if vals.len() > 4 {
+                    for p in &vals[4..] {
+                        if p.is_null() {
+                            return Ok(Value::Null);
+                        }
+                        let ptxt = p.to_string();
+                        let path = json_path(p)?;
+                        let mut found = Vec::new();
+                        json::extract(&doc, &path, &mut found);
+                        for f in found {
+                            walk(f, ptxt.trim(), &pat, esc, all, &mut out);
+                        }
+                    }
+                } else {
+                    walk(&doc, "$", &pat, esc, all, &mut out);
+                }
+                out.dedup();
+                match out.len() {
+                    0 => Value::Null,
+                    1 => Value::Json(Json::Str(out.remove(0)).text()),
+                    _ => Value::Json(Json::Arr(out.into_iter().map(Json::Str).collect()).text()),
+                }
+            }
             _ => return Err(DbError::Exec(String::new())),
         })
     })();
@@ -1699,6 +1824,9 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
         _ => {}
     }
     let vals: Vec<Value> = args.iter().map(|a| eval(a, ctx)).collect::<Result<_>>()?;
+    if let Some(r) = crate::morefn::call(name, &vals, args) {
+        return r;
+    }
     if let Some(r) = crate::datefn::call(name, &vals) {
         return r;
     }
@@ -1778,7 +1906,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             Ok(Value::Bool(hit != matches!(vals[2], Value::Bool(true))))
         }
         "UPPER" | "UCASE" | "LOWER" | "LCASE" | "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH"
-        | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE" | "ASCII" | "ORD" | "HEX" | "UNHEX" | "SOUNDEX" | "BIT_LENGTH"
+        | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE" | "ASCII" | "ORD" | "HEX" | "UNHEX" | "BIT_LENGTH"
         | "TO_BASE64" | "FROM_BASE64" | "QUOTE" | "SPACE" => {
             arg_count(name, &vals, 1, 1)?;
             let v = &vals[0];
@@ -2053,14 +2181,27 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 Ordering::Greater => 1,
             }))
         }
+        // CHAR(n, ...)：数をバイトにして並べる（MySQL と同じ：CHAR(65, 66) は 'AB'、CHAR(0xE38182) は 'あ'）。
+        // UTF-8 として読めなければバイト列のまま
         "CHAR" => {
-            let mut s = String::new();
+            let mut b: Vec<u8> = Vec::new();
             for v in &vals {
-                if let Some(c) = bits(v)?.and_then(|x| char::from_u32(x as u32)) {
-                    s.push(c);
-                }
+                let x = match v {
+                    Value::Null => continue,
+                    Value::Blob(bs) => bs.iter().fold(0u64, |a, x| (a << 8) | *x as u64),
+                    v => match bits(v)? {
+                        Some(x) => x as u64,
+                        None => continue,
+                    },
+                } as u32;
+                let bytes = x.to_be_bytes();
+                let skip = bytes.iter().take(3).take_while(|y| **y == 0).count();
+                b.extend_from_slice(&bytes[skip..]);
             }
-            Ok(Value::Text(s))
+            Ok(match String::from_utf8(b) {
+                Ok(s) => Value::Text(s),
+                Err(e) => Value::Blob(e.into_bytes()),
+            })
         }
         "FORMAT" => {
             arg_count(name, &vals, 2, 3)?;
@@ -2253,7 +2394,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 _ => unreachable!(),
             })
         }
-        "SQRT" | "EXP" | "LN" | "LOG10" | "LOG2" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
+        "SQRT" | "EXP" | "LN" | "LOG10" | "LOG2" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "COT"
         | "DEGREES" | "RADIANS" | "LOG" => {
             arg_count(name, &vals, 1, 2)?;
             if any_null {
@@ -2281,7 +2422,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
                 "TAN" => x.tan(),
                 "ASIN" => x.asin(),
                 "ACOS" => x.acos(),
-                "ATAN" => match vals.get(1) {
+                "ATAN" | "ATAN2" => match vals.get(1) {
                     Some(b) => x.atan2(f(b)?),
                     None => x.atan(),
                 },

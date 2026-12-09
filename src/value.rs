@@ -172,11 +172,16 @@ impl TypeInfo {
         } else if ty == DataType::Decimal {
             disp.push_str(&format!("({},{})", info.prec, info.scale));
         }
-        if info.unsigned && ty == DataType::Int && up != "UNSIGNED" {
+        if info.unsigned && matches!(ty, DataType::Int | DataType::Decimal | DataType::Real) && up != "UNSIGNED" {
             disp.push_str(" UNSIGNED");
         }
         info.display = disp;
         Ok((ty, info))
+    }
+
+    /// YEAR の列
+    pub fn is_year(&self) -> bool {
+        self.display.get(..4).is_some_and(|d| d.eq_ignore_ascii_case("YEAR"))
     }
 
     /// TINYBLOB・BLOB・MEDIUMBLOB（TEXT も）のバイト数の上限（型名から決める）
@@ -653,6 +658,7 @@ impl Value {
             (Value::Text(t), DataType::Int | DataType::Decimal | DataType::Real | DataType::Date | DataType::DateTime) => Some(t.clone()),
             _ => None,
         };
+        let from_text = text.is_some();
         let v = match self.coerce(ty) {
             Some(v) => v,
             // 厳格モードでなければ、MySQL と同じく読める形にして警告（数は先頭の数の部分・無ければ 0、日付はゼロの日付）
@@ -676,6 +682,19 @@ impl Value {
             return Err(format!("Incorrect {} value: {shown}（ゼロの日付です。sql_mode から NO_ZERO_DATE を外すと入れられます）", info.display));
         }
         Ok(match v {
+            // YEAR：2 桁の年は 1970〜2069 に読み替える（MySQL と同じ。数の 0 は 0000、文字の '0'・'00' は 2000）
+            Value::Int(i) if ty == DataType::Int && info.is_year() => {
+                let y = match i {
+                    0 if from_text => 2000,
+                    1..=69 => 2000 + i,
+                    70..=99 => 1900 + i,
+                    _ => i,
+                };
+                if y != 0 && !(1901..=2155).contains(&y) {
+                    return Err(format!("YEAR の範囲（1901〜2155）を超えています（{i}）"));
+                }
+                Value::Int(y)
+            }
             Value::Int(i) if ty == DataType::Int => {
                 let (lo, hi) = info.int_range();
                 if (i as i128) < lo || (i as i128) > hi {
@@ -684,6 +703,9 @@ impl Value {
                 v
             }
             Value::Decimal(d) => {
+                if info.unsigned && d.m < 0 {
+                    return Err(format!("{shown} は {} の範囲を超えています", info.display));
+                }
                 let r = d.rescale(info.scale).ok_or_else(|| format!("{shown} は {} に入りません", info.display))?;
                 if r.int_digits() > info.prec.saturating_sub(info.scale) as u32 {
                     return Err(format!("{shown} は {} の範囲を超えています", info.display));

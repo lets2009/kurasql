@@ -3150,6 +3150,18 @@ impl Parser {
                 l = row_compare(op, l, r)?;
                 continue;
             }
+            // a SOUNDS LIKE b は SOUNDEX(a) = SOUNDEX(b)
+            if self.is_kw("SOUNDS") && self.is_kw_at(1, "LIKE") {
+                self.advance();
+                self.advance();
+                let r = self.bitor_expr()?;
+                l = Expr::Binary {
+                    op: BinaryOp::Eq,
+                    left: Box::new(Self::func("SOUNDEX", vec![l])),
+                    right: Box::new(Self::func("SOUNDEX", vec![r])),
+                };
+                continue;
+            }
             if self.eat_kw("IS") {
                 let negated = self.eat_kw("NOT");
                 if let Some(kw) = ["TRUE", "FALSE", "UNKNOWN"].into_iter().find(|k| self.is_kw(k)) {
@@ -3340,6 +3352,27 @@ impl Parser {
         Ok(l)
     }
 
+    /// INTERVAL の後の ( が関数の形か（かっこの中の一番外側に , があるか）
+    fn interval_is_function(&self) -> bool {
+        let mut depth = 0i32;
+        let mut k = 0;
+        loop {
+            match self.peek_at(k) {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                Token::Comma if depth == 1 => return true,
+                Token::Eof => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
     fn unary(&mut self) -> Result<Expr> {
         if self.eat(&Token::Minus) {
             return Ok(match self.unary()? {
@@ -3353,6 +3386,12 @@ impl Parser {
         }
         if self.eat(&Token::Plus) {
             return self.unary();
+        }
+        if self.eat(&Token::Bang) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(self.unary()?),
+            });
         }
         if self.eat(&Token::Tilde) {
             return Ok(Expr::Unary {
@@ -3435,6 +3474,12 @@ impl Parser {
             }
             Token::Str(s) => {
                 self.advance();
+                // 並べた文字列はつなぐ（'a' 'b' は 'ab'。MySQL と同じ）
+                let mut s = s;
+                while let Token::Str(t) = self.peek() {
+                    s.push_str(t);
+                    self.advance();
+                }
                 Ok(Expr::Literal(Value::Text(s)))
             }
             Token::LParen => {
@@ -3461,7 +3506,7 @@ impl Parser {
                 self.advance();
                 let up = s.to_ascii_uppercase();
                 // 文字コードの指定 _binary '...'・_utf8mb4 '...'（mysqldump の出力にある）
-                if up.starts_with('_') && matches!(self.peek(), Token::Str(_) | Token::Hex(_)) {
+                if (up.starts_with('_') || up == "N") && matches!(self.peek(), Token::Str(_) | Token::Hex(_)) {
                     return Ok(Expr::Literal(match (self.advance(), up == "_BINARY") {
                         (Token::Str(v), true) => Value::Blob(crate::lexer::raw_bytes(&v)),
                         (Token::Str(v), false) => Value::Text(v),
@@ -3542,6 +3587,16 @@ impl Parser {
                         self.expect(&Token::RParen)?;
                         args[0] = Expr::Literal(Value::Text(mode.into()));
                         return Ok(Self::func("MATCH", args));
+                    }
+                    // INTERVAL(n, a, b, ...)：n より小さくない区切りの数（関数の形）
+                    "INTERVAL" if self.peek() == &Token::LParen && self.interval_is_function() => {
+                        self.advance();
+                        let mut args = vec![self.expr()?];
+                        while self.eat(&Token::Comma) {
+                            args.push(self.expr()?);
+                        }
+                        self.expect(&Token::RParen)?;
+                        return Ok(Self::func("INTERVAL_FN", args));
                     }
                     "INTERVAL" => {
                         let n = self.bitor_expr()?;
@@ -3711,6 +3766,26 @@ impl Parser {
             let ty = self.cast_type()?;
             self.expect(&Token::RParen)?;
             return Ok(Self::func("CAST", vec![e, Expr::Literal(Value::Text(ty))]));
+        }
+        if name == "CHAR" {
+            // CHAR(n, ... [USING 文字コード])：文字コードは受け取って捨てる
+            let mut args = vec![self.expr()?];
+            while self.eat(&Token::Comma) {
+                args.push(self.expr()?);
+            }
+            if self.eat_kw("USING") {
+                self.ident()?;
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(f(args, false, false));
+        }
+        if name == "GET_FORMAT" {
+            // GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, 'ISO')
+            let kind = self.ident()?.to_ascii_uppercase();
+            self.expect(&Token::Comma)?;
+            let e = self.expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(f(vec![Expr::Literal(Value::Text(kind)), e], false, false));
         }
         if name == "EXTRACT" {
             // EXTRACT(単位 FROM 式)

@@ -233,14 +233,59 @@ fn weekday(days: i64) -> i64 {
     (days + 3).rem_euclid(7)
 }
 
-/// WEEK(日付, モード)。モード 0（既定）：週は日曜始まり、その年の最初の日曜より前は 0 週
+/// 週の数え方の印（MySQL と同じ）：月曜始まり・年をまたいで数える・最初の週は週の始めの曜日を含む週
+const WEEK_MONDAY_FIRST: i64 = 1;
+const WEEK_YEAR: i64 = 2;
+const WEEK_FIRST_WEEKDAY: i64 = 4;
+
+/// WEEK のモード（0〜7）を週の数え方の印にする
+fn week_mode(mode: i64) -> i64 {
+    let mut f = mode & 7;
+    if f & WEEK_MONDAY_FIRST == 0 {
+        f ^= WEEK_FIRST_WEEKDAY;
+    }
+    f
+}
+
+/// 週の番号と、その週の属する年（MySQL の calc_week と同じ）
+fn calc_week(days: i64, behaviour: i64) -> (i64, i64) {
+    let (y, m, d) = civil_from_days(days);
+    let mut first = days_from_civil(y, 1, 1);
+    let monday_first = behaviour & WEEK_MONDAY_FIRST != 0;
+    let mut week_year = behaviour & WEEK_YEAR != 0;
+    let first_weekday = behaviour & WEEK_FIRST_WEEKDAY != 0;
+    let mut wd = if monday_first { weekday(first) } else { (weekday(first) + 1) % 7 };
+    let mut year = y;
+    let year_days = |y: i64| days_from_civil(y + 1, 1, 1) - days_from_civil(y, 1, 1);
+    if m == 1 && d <= 7 - wd {
+        if !week_year && ((first_weekday && wd != 0) || (!first_weekday && wd >= 4)) {
+            return (0, year);
+        }
+        week_year = true;
+        year -= 1;
+        let n = year_days(year);
+        first -= n;
+        wd = (wd + 53 * 7 - n) % 7;
+    }
+    let n = if (first_weekday && wd != 0) || (!first_weekday && wd >= 4) { days - (first + (7 - wd)) } else { days - (first - wd) };
+    if week_year && n >= 52 * 7 {
+        let w = (wd + year_days(year)) % 7;
+        if (!first_weekday && w < 4) || (first_weekday && w == 0) {
+            return (1, year + 1);
+        }
+    }
+    (n / 7 + 1, year)
+}
+
+/// WEEK(日付, モード)
 fn week(days: i64, mode: i64) -> i64 {
-    let (y, _, _) = civil_from_days(days);
-    let jan1 = days_from_civil(y, 1, 1);
-    let monday_first = mode & 1 == 1;
-    let wd = if monday_first { weekday(jan1) } else { (weekday(jan1) + 1) % 7 };
-    let first = jan1 + (7 - wd) % 7;
-    if days < first { 0 } else { (days - first) / 7 + 1 }
+    calc_week(days, week_mode(mode)).0
+}
+
+/// YEARWEEK(日付, モード)：年 × 100 + 週
+fn year_week(days: i64, mode: i64) -> i64 {
+    let (w, y) = calc_week(days, week_mode(mode) | WEEK_YEAR);
+    y * 100 + w
 }
 
 fn ordinal(d: i64) -> String {
@@ -294,8 +339,12 @@ pub fn date_format(dt: i64, fmt: &str) -> String {
             'a' => DAYS[wd as usize][..3].to_string(),
             'w' => ((wd + 1) % 7).to_string(),
             'j' => format!("{:03}", days - days_from_civil(y, 1, 1) + 1),
-            'U' => format!("{:02}", week(days, 0)),
-            'u' => format!("{:02}", week(days, 1)),
+            'U' => format!("{:02}", calc_week(days, WEEK_FIRST_WEEKDAY).0),
+            'u' => format!("{:02}", calc_week(days, WEEK_MONDAY_FIRST).0),
+            'V' => format!("{:02}", calc_week(days, WEEK_YEAR | WEEK_FIRST_WEEKDAY).0),
+            'v' => format!("{:02}", calc_week(days, WEEK_YEAR | WEEK_MONDAY_FIRST).0),
+            'X' => format!("{:04}", calc_week(days, WEEK_YEAR | WEEK_FIRST_WEEKDAY).1),
+            'x' => format!("{:04}", calc_week(days, WEEK_YEAR | WEEK_MONDAY_FIRST).1),
             c => c.to_string(),
         };
         out.push_str(&piece);
@@ -307,7 +356,7 @@ pub fn date_format(dt: i64, fmt: &str) -> String {
 pub fn str_to_date(s: &str, fmt: &str) -> Option<Value> {
     let sc: Vec<char> = s.chars().collect();
     let mut i = 0;
-    let (mut y, mut m, mut d, mut h, mut mi, mut sec, mut us) = (1970i64, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut y, mut m, mut d, mut h, mut mi, mut sec, mut us) = (-1i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
     let mut pm: Option<bool> = None;
     let mut has_time = false;
     let num = |i: &mut usize, max: usize| -> Option<i64> {
@@ -403,6 +452,17 @@ pub fn str_to_date(s: &str, fmt: &str) -> Option<Value> {
     }
     if let Some(p) = pm {
         h = h % 12 + if p { 12 } else { 0 };
+    }
+    // 日付の部分が無く時刻だけなら TIME（MySQL と同じ）
+    if y < 0 && m == 0 && d == 0 {
+        if !has_time || h > 838 || mi > 59 || sec > 59 {
+            return None;
+        }
+        return Some(Value::Time((h * 3600 + mi * 60 + sec) * SEC_US + us));
+    }
+    // 月・日が足りない日付（'2026' を '%Y'）は、MySQL の既定（NO_ZERO_IN_DATE）と同じく NULL
+    if y < 0 {
+        y = 0;
     }
     if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) || h > 23 || mi > 59 || sec > 59 {
         return None;
@@ -505,16 +565,15 @@ pub fn call(name: &str, vals: &[Value]) -> Option<Result<Value>> {
             "WEEK" | "WEEKOFYEAR" => {
                 let Some(dt) = to_dt(&arg(0))? else { return Ok(Value::Null) };
                 let mode = if name == "WEEKOFYEAR" { 3 } else { match arg(1) { Value::Int(m) => m, _ => 0 } };
-                let days = dt.div_euclid(DAY_US);
-                if mode == 3 {
-                    // ISO 週番号
-                    let wd = weekday(days);
-                    let thursday = days - wd + 3;
-                    let (ty, _, _) = civil_from_days(thursday);
-                    Value::Int((thursday - days_from_civil(ty, 1, 1)) / 7 + 1)
-                } else {
-                    Value::Int(week(days, mode))
-                }
+                Value::Int(week(dt.div_euclid(DAY_US), mode))
+            }
+            "YEARWEEK" => {
+                let Some(dt) = to_dt(&arg(0))? else { return Ok(Value::Null) };
+                let mode = match arg(1) {
+                    Value::Int(m) => m,
+                    _ => 0,
+                };
+                Value::Int(year_week(dt.div_euclid(DAY_US), mode))
             }
             "EXTRACT" => {
                 need(2)?;
@@ -566,6 +625,31 @@ pub fn call(name: &str, vals: &[Value]) -> Option<Result<Value>> {
                 need(2)?;
                 let dt = if name == "TIME_FORMAT" { to_time(&arg(0))? } else { to_dt(&arg(0))? };
                 match dt {
+                    // TIME_FORMAT：%H・%k は 24 時を超えても全部の時間（MySQL と同じ：'25:30:00' は 25）
+                    Some(n) if !arg(1).is_null() && name == "TIME_FORMAT" => {
+                        let a = n.abs();
+                        let hours = a / (3600 * SEC_US);
+                        let sign = if n < 0 { "-" } else { "" };
+                        let fmt = arg(1).to_string();
+                        let mut f2 = String::new();
+                        let mut it = fmt.chars();
+                        while let Some(c) = it.next() {
+                            if c != '%' {
+                                f2.push(c);
+                                continue;
+                            }
+                            match it.next() {
+                                Some('H') => f2.push_str(&format!("{sign}{hours:02}")),
+                                Some('k') => f2.push_str(&format!("{sign}{hours}")),
+                                Some(x) => {
+                                    f2.push('%');
+                                    f2.push(x);
+                                }
+                                None => {}
+                            }
+                        }
+                        Value::Text(date_format(a % DAY_US, &f2))
+                    }
                     Some(n) if !arg(1).is_null() => Value::Text(date_format(n, &arg(1).to_string())),
                     _ => Value::Null,
                 }
