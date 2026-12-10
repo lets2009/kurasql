@@ -1,0 +1,67 @@
+# v で始まる印（v0.1.0 など）を付けると、Mac・Windows・Linux のバイナリを Releases に、
+# Docker イメージを ghcr.io/lets2009/kurasql に出す
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  packages: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-13, target: x86_64-apple-darwin, name: macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin kurasql
+      - name: まとめる（Mac・Linux）
+        if: runner.os != 'Windows'
+        run: |
+          d=kurasql-${{ github.ref_name }}-${{ matrix.name }}
+          mkdir $d && cp target/${{ matrix.target }}/release/kurasql README.md LICENSE-MIT LICENSE-APACHE $d/
+          tar -czf $d.tar.gz $d
+      - name: まとめる（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $d = "kurasql-${{ github.ref_name }}-${{ matrix.name }}"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/kurasql.exe, README.md, LICENSE-MIT, LICENSE-APACHE $d/
+          Compress-Archive -Path $d -DestinationPath "$d.zip"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            kurasql-*.tar.gz
+            kurasql-*.zip
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/lets2009/kurasql
+            org.opencontainers.image.description=KuraSQL — MySQL 互換のリレーショナルデータベース
+            org.opencontainers.image.licenses=MIT OR Apache-2.0
+          tags: |
+            ghcr.io/lets2009/kurasql:latest
+            ghcr.io/lets2009/kurasql:${{ github.ref_name }}

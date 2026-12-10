@@ -49,8 +49,7 @@ type HashMap<K, V> = std::collections::HashMap<K, V, IdBuild>;
 type HashSet<K> = std::collections::HashSet<K, IdBuild>;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
-use std::os::unix::io::AsRawFd;
+use crate::sys::PosIo;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -404,8 +403,7 @@ impl Pager {
             .truncate(false)
             .open(path)?;
         // 同じファイルを 2 つのプログラムで同時に開かないようにする
-        // SAFETY: 開いているファイルの番号を渡すだけ
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if file.try_lock().is_err() {
             return Err(DbError::Exec(format!(
                 "{} はほかのプログラムが使っています",
                 path.display()

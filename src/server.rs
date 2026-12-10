@@ -83,8 +83,7 @@ pub fn ensure_self_signed(cert: &std::path::Path, key: &std::path::Path) -> io::
     let ck = rcgen::generate_simple_self_signed(names).map_err(|e| io::Error::other(e.to_string()))?;
     std::fs::write(cert, ck.cert.pem())?;
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(key)?;
+        let mut f = crate::sys::create_private(key)?;
         f.write_all(ck.key_pair.serialize_pem().as_bytes())?;
     }
     Ok(true)
@@ -295,6 +294,7 @@ pub fn serve(listener: TcpListener, mut db: Database, cfg: ServerConfig) -> io::
     Ok(())
 }
 
+#[cfg(unix)]
 fn stop_signals() -> libc::sigset_t {
     // SAFETY: sigset_t は 0 で埋めてから sigemptyset で初期化する
     unsafe {
@@ -307,6 +307,7 @@ fn stop_signals() -> libc::sigset_t {
 }
 
 /// このスレッド（とこれから作るスレッド）では SIGTERM・SIGINT を受けない（wait_stop_signal で受ける）
+#[cfg(unix)]
 pub fn block_stop_signals() {
     let set = stop_signals();
     // SAFETY: 初期化した集合を渡すだけ
@@ -315,7 +316,20 @@ pub fn block_stop_signals() {
     }
 }
 
+/// Windows：シグナルは無い。Ctrl+C で止めると、確定済みの内容は WAL から開き直すときに戻る
+#[cfg(windows)]
+pub fn block_stop_signals() {}
+
+/// Windows：止める合図を待たない（ずっと待つ）
+#[cfg(windows)]
+fn wait_stop_signal() -> &'static str {
+    loop {
+        std::thread::park();
+    }
+}
+
 /// SIGTERM・SIGINT が来るまで待つ
+#[cfg(unix)]
 fn wait_stop_signal() -> &'static str {
     let set = stop_signals();
     let mut sig: libc::c_int = 0;

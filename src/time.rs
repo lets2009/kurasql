@@ -16,6 +16,22 @@ pub fn now_micros() -> i64 {
 }
 
 /// その時刻（UTC 秒）での現地時間のずれ（秒）
+#[cfg(windows)]
+pub(crate) fn local_offset(utc_secs: i64) -> i64 {
+    // Windows には tm_gmtoff が無いので、現地の日時を秒に直して UTC との差を取る
+    // SAFETY: localtime_s は渡した tm に書くだけ
+    unsafe {
+        let t = utc_secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_s(&mut tm, &t) != 0 {
+            return 0;
+        }
+        let days = days_from_civil(tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64);
+        days * 86_400 + tm.tm_hour as i64 * 3600 + tm.tm_min as i64 * 60 + tm.tm_sec as i64 - utc_secs
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn local_offset(utc_secs: i64) -> i64 {
     // SAFETY: localtime_r は渡した tm に書くだけ
     unsafe {
