@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KuraSQL — MySQL 互換のリレーショナルデータベース</title>
+<meta name="description" content="KuraSQL は Rust で一から作った、MySQL と同じように使えるリレーショナルデータベース。行の履歴を残し、AS OF で過去の時点を読めます。">
+<meta property="og:title" content="KuraSQL — MySQL 互換のリレーショナルデータベース">
+<meta property="og:description" content="MySQL のクライアント・ORM からそのまま使え、行の履歴を残して過去の時点を読める、Rust 製のデータベース。">
+<meta property="og:type" content="website">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #fbf8f3;
+  --bg-soft: #f3ede3;
+  --card: #ffffff;
+  --text: #2a241d;
+  --muted: #6d6458;
+  --line: #e4dbcd;
+  --accent: #8a4b2a;
+  --accent-soft: #f4e6dc;
+  --code-bg: #2a241d;
+  --code-text: #f3ede3;
+  --ok: #3f7d4f;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17140f;
+    --bg-soft: #201c16;
+    --card: #221e18;
+    --text: #ede6da;
+    --muted: #a89d8c;
+    --line: #3a3329;
+    --accent: #e0a07a;
+    --accent-soft: #3a2a20;
+    --code-bg: #0f0d0a;
+    --code-text: #ede6da;
+    --ok: #7fbf8d;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #17140f; --bg-soft: #201c16; --card: #221e18; --text: #ede6da; --muted: #a89d8c;
+  --line: #3a3329; --accent: #e0a07a; --accent-soft: #3a2a20; --code-bg: #0f0d0a; --code-text: #ede6da; --ok: #7fbf8d;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font-family: "Noto Sans JP", system-ui, sans-serif; line-height: 1.8; font-size: 16px;
+}
+a { color: var(--accent); }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+header.top {
+  position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 92%, transparent);
+  backdrop-filter: blur(6px); border-bottom: 1px solid var(--line);
+}
+header.top .wrap { display: flex; align-items: center; gap: 16px; height: 60px; }
+.logo { font-weight: 700; font-size: 20px; text-decoration: none; color: var(--text); display: flex; align-items: center; gap: 8px; }
+.logo .mark {
+  width: 30px; height: 30px; border-radius: 7px; background: var(--accent); color: var(--bg);
+  display: grid; place-items: center; font-size: 17px;
+}
+nav.links { margin-left: auto; display: flex; gap: 18px; font-size: 14px; }
+nav.links a { color: var(--muted); text-decoration: none; }
+nav.links a:hover { color: var(--accent); }
+@media (max-width: 720px) { nav.links .opt { display: none; } }
+
+.hero { padding: 72px 0 56px; }
+.hero h1 { font-size: clamp(30px, 5vw, 48px); line-height: 1.3; margin: 0 0 16px; letter-spacing: .01em; }
+.hero h1 span { color: var(--accent); }
+.hero p.lead { font-size: 18px; color: var(--muted); max-width: 720px; margin: 0 0 28px; }
+.btns { display: flex; flex-wrap: wrap; gap: 12px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px; padding: 11px 20px; border-radius: 10px;
+  text-decoration: none; font-weight: 700; font-size: 15px; border: 1px solid var(--line);
+}
+.btn.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+.btn.ghost { color: var(--text); background: var(--card); }
+.hero .note { margin-top: 18px; font-size: 13px; color: var(--muted); }
+
+section { padding: 56px 0; border-top: 1px solid var(--line); }
+section h2 { font-size: 26px; margin: 0 0 8px; }
+section p.sub { color: var(--muted); margin: 0 0 28px; }
+
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px; }
+.card h3 { margin: 0 0 8px; font-size: 17px; }
+.card p { margin: 0; color: var(--muted); font-size: 15px; }
+.card .tag { display: inline-block; font-size: 12px; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 1px 8px; margin-bottom: 10px; font-weight: 700; }
+
+pre {
+  background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 16px 18px; overflow-x: auto;
+  font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 13.5px; line-height: 1.65; margin: 12px 0 0;
+}
+code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: .92em; }
+p code, li code, td code { background: var(--bg-soft); padding: 1px 6px; border-radius: 5px; }
+pre .c { color: #a89d8c; }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.tabs button {
+  font: inherit; font-size: 14px; font-weight: 700; padding: 8px 16px; border-radius: 9px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--card); color: var(--muted);
+}
+.tabs button[aria-selected="true"] { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+.panel { display: none; }
+.panel.on { display: block; }
+.panel h4 { margin: 20px 0 0; font-size: 15px; }
+.panel p { margin: 8px 0 0; color: var(--muted); font-size: 15px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 15px; background: var(--card); border-radius: 12px; overflow: hidden; }
+th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { background: var(--bg-soft); font-size: 13px; color: var(--muted); font-weight: 700; }
+tr:last-child td { border-bottom: none; }
+.ok { color: var(--ok); font-weight: 700; }
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+
+.steps { counter-reset: s; list-style: none; padding: 0; margin: 0; }
+.steps li { counter-increment: s; position: relative; padding-left: 42px; margin-bottom: 22px; }
+.steps li::before {
+  content: counter(s); position: absolute; left: 0; top: 2px; width: 28px; height: 28px; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font-weight: 700; font-size: 14px;
+}
+footer { border-top: 1px solid var(--line); padding: 36px 0 48px; color: var(--muted); font-size: 14px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; }
+footer .co { margin-left: auto; }
+@media (max-width: 720px) { footer .co { margin-left: 0; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="logo" href="#"><span class="mark">蔵</span>KuraSQL</a>
+    <nav class="links">
+      <a href="#features">特徴</a>
+      <a href="#install">インストール</a>
+      <a class="opt" href="#frameworks">フレームワーク</a>
+      <a href="https://github.com/lets2009/kurasql">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="wrap hero">
+  <h1>MySQL と同じように使えて、<br><span>過去もさかのぼれる</span>データベース。</h1>
+  <p class="lead">KuraSQL（くらエスキューエル）は、Rust で一から作ったリレーショナルデータベースです。MySQL の通信方式と SQL で話すので、今お使いの MySQL のクライアント・ドライバ・フレームワークからそのままつなげます。書き換え前の行を「履歴」として蔵にしまい、<code>AS OF</code> でいつでも過去の時点を読めます。</p>
+  <div class="btns">
+    <a class="btn primary" href="#install">インストール</a>
+    <a class="btn ghost" href="https://github.com/lets2009/kurasql">GitHub で見る</a>
+  </div>
+  <p class="note">オープンソース（MIT または Apache-2.0）・Mac／Windows／Linux／Docker 対応・1 ファイルで動く</p>
+</div>
+
+<section id="features">
+  <div class="wrap">
+    <h2>特徴</h2>
+    <p class="sub">MySQL の使い勝手はそのままに、MySQL に無い便利さを足しました。</p>
+    <div class="grid">
+      <div class="card"><span class="tag">互換</span><h3>MySQL のまま使える</h3><p>MySQL 8 の通信方式と SQL に対応。JOIN・集計・窓関数・WITH（再帰も）・JSON・トリガー・ストアドプロシージャ・プリペアド文まで。Django・Rails・Laravel・WordPress で MySQL と同じ結果になることを確かめています。</p></div>
+      <div class="card"><span class="tag">履歴</span><h3>過去の時点を読める</h3><p>書き換え・削除した行は消えずに「版」として残り、<code>SELECT … AS OF '2026-12-01 10:00'</code> でその時点の内容を、<code>ALL VERSIONS</code> ですべての版を読めます。消した行もすぐ戻せます。履歴は変わった列だけを残し、既定 30 日で自動的に消えます。</p></div>
+      <div class="card"><span class="tag">日本語</span><h3>日本語に強い</h3><p>文字の比較で、ひらがな・カタカナ・全角半角・半角カナを区別しません（「ｶﾞ」＝「ガ」＝「が」）。全文検索（FULLTEXT）は日本語を 2 文字ずつに区切って探します。エラーも日本語で返ります。</p></div>
+      <div class="card"><span class="tag">速さ</span><h3>MySQL と比べても速い</h3><p>同じ Django アプリを 8 並列で流した当社の試験で、処理数は MySQL 8.0 より約 2 割多く、更新・作成の待ち時間は半分ほどでした。強制終了しても、確定した内容は壊れずに戻ります。</p></div>
+      <div class="card"><span class="tag">手軽</span><h3>1 ファイル・1 バイナリ</h3><p>データベースは 1 つのファイル。サーバーはバイナリ 1 つで動き、設定ファイルは要りません。暗号化（TLS）の証明書も最初に自動で作ります。ブラウザで使える管理画面つき。</p></div>
+      <div class="card"><span class="tag">独自</span><h3>変更の通知</h3><p><code>LISTEN 表</code> と <code>WAIT FOR CHANGES</code> で、表が変わったことを待ち受けられます。画面の自動更新などを、ほかの仕組みを足さずに作れます。</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <h2>インストール</h2>
+    <p class="sub">お使いの環境を選んでください。最新の版は <a href="https://github.com/lets2009/kurasql/releases">GitHub の Releases</a> にあります。</p>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-p="mac">Mac</button>
+      <button role="tab" aria-selected="false" data-p="win">Windows</button>
+      <button role="tab" aria-selected="false" data-p="linux">Linux</button>
+      <button role="tab" aria-selected="false" data-p="docker">Docker</button>
+      <button role="tab" aria-selected="false" data-p="src">ソースから</button>
+    </div>
+
+    <div class="panel on" id="p-mac">
+      <h4>Apple シリコン（M1〜）の Mac</h4>
+<pre>curl -LO https://github.com/lets2009/kurasql/releases/latest/download/kurasql-v0.1.0-macos-arm64.tar.gz
+tar -xzf kurasql-v0.1.0-macos-arm64.tar.gz
+sudo mv kurasql-v0.1.0-macos-arm64/kurasql /usr/local/bin/
+kurasql serve ~/kurasql/app.hdb --password 秘密の言葉</pre>
+      <p>Intel の Mac は <code>macos-x86_64</code> の方を使ってください。ブラウザで落とした場合は、最初に一度 <code>xattr -d com.apple.quarantine /usr/local/bin/kurasql</code> を実行すると開けるようになります。</p>
+    </div>
+
+    <div class="panel" id="p-win">
+      <h4>Windows（PowerShell）</h4>
+<pre>Invoke-WebRequest https://github.com/lets2009/kurasql/releases/latest/download/kurasql-v0.1.0-windows-x86_64.zip -OutFile kurasql.zip
+Expand-Archive kurasql.zip -DestinationPath C:\kurasql
+cd C:\kurasql\kurasql-v0.1.0-windows-x86_64
+.\kurasql.exe serve C:\kurasql\app.hdb --password 秘密の言葉</pre>
+      <p>初めて動かすときに、Windows の画面に「発行元を確認できません」と出ることがあります。「詳細情報」→「実行」で動かせます。ほかのパソコンからつなぐときは、ファイアウォールでポート 3306 を開けてください。</p>
+    </div>
+
+    <div class="panel" id="p-linux">
+      <h4>Linux（x86_64・arm64）</h4>
+<pre>curl -LO https://github.com/lets2009/kurasql/releases/latest/download/kurasql-v0.1.0-linux-x86_64.tar.gz
+tar -xzf kurasql-v0.1.0-linux-x86_64.tar.gz
+sudo mv kurasql-v0.1.0-linux-x86_64/kurasql /usr/local/bin/
+KURASQL_PASSWORD=秘密の言葉 kurasql serve /var/lib/kurasql/app.hdb</pre>
+      <p>arm64（Raspberry Pi・AWS Graviton など）は <code>linux-arm64</code> の方を使ってください。</p>
+    </div>
+
+    <div class="panel" id="p-docker">
+      <h4>Docker</h4>
+<pre>docker run -d --name kurasql -p 3306:3306 \
+  -e KURASQL_PASSWORD=秘密の言葉 -e KURASQL_DATABASE=app \
+  -v kurasql-data:/data ghcr.io/lets2009/kurasql</pre>
+      <h4>Docker Compose</h4>
+<pre>services:
+  db:
+    image: ghcr.io/lets2009/kurasql
+    environment:
+      KURASQL_PASSWORD: 秘密の言葉
+      KURASQL_DATABASE: app        <span class="c"># データベース名（ファイル /data/app.hdb）</span>
+    volumes:
+      - kurasql-data:/data
+    ports:
+      - "3306:3306"
+volumes:
+  kurasql-data:</pre>
+      <p>MySQL のイメージを置き換えるだけで、アプリ側の接続の設定（ホスト <code>db</code>・ポート 3306・ユーザー <code>root</code>）はそのまま使えます。</p>
+    </div>
+
+    <div class="panel" id="p-src">
+      <h4>Rust（cargo）から</h4>
+<pre>cargo install --git https://github.com/lets2009/kurasql kurasql
+kurasql serve app.hdb --password 秘密の言葉</pre>
+      <p>Rust 1.89 以降が要ります。</p>
+    </div>
+
+    <h3 style="margin-top:40px">使い始める</h3>
+    <ol class="steps">
+      <li><b>サーバーを起動する</b>　上のどれかで <code>kurasql serve ファイル名.hdb</code>。データベース名はファイル名（<code>app.hdb</code> なら <code>app</code>）。ユーザーは <code>root</code>、パスワードは <code>--password</code> か環境変数 <code>KURASQL_PASSWORD</code>。</li>
+      <li><b>MySQL のクライアントからつなぐ</b>
+<pre>mysql -h 127.0.0.1 -P 3306 -u root -p app</pre></li>
+      <li><b>SQL を書く</b>
+<pre>CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50), price INT);
+INSERT INTO items (name, price) VALUES ('りんご', 120), ('みかん', 80);
+UPDATE items SET price = 150 WHERE name = 'リンゴ';      <span class="c">-- かな・カタカナは同じとみなす</span>
+SELECT * FROM items AS OF '2026-12-10 09:00';             <span class="c">-- 9 時の時点の内容</span>
+SELECT name, price, _since, _until FROM items ALL VERSIONS; <span class="c">-- すべての版</span></pre></li>
+      <li><b>ブラウザの管理画面（任意）</b>　<code>kurasql serve app.hdb --http 8080</code> で <code>http://127.0.0.1:8080/</code> から表の中身を見たり直したりできます。</li>
+    </ol>
+  </div>
+</section>
+
+<section id="frameworks">
+  <div class="wrap">
+    <h2>各フレームワークから使う</h2>
+    <p class="sub">KuraSQL は MySQL の通信方式で話すので、設定は「MySQL を使う」ときとまったく同じです。下は、当社で実際に確かめた組み合わせです。</p>
+
+    <div class="tablewrap"><table>
+      <tr><th>フレームワーク・言語</th><th>使うドライバ</th><th>確かめたこと</th></tr>
+      <tr><td>Django 5.2（Python）</td><td>PyMySQL・mysqlclient</td><td><span class="ok">MySQL と同じ結果</span>　migrate・ORM・JSON・集計・トランザクション・inspectdb</td></tr>
+      <tr><td>Ruby on Rails 7.2</td><td>trilogy・mysql2</td><td><span class="ok">MySQL と同じ結果</span>　migration・関連・upsert・ロック・schema.rb の出力</td></tr>
+      <tr><td>Laravel 11（PHP）</td><td>PDO（pdo_mysql）</td><td><span class="ok">MySQL と同じ結果</span>　Schema・Eloquent・JSON・全文検索・ソフトデリート・ページ分け</td></tr>
+      <tr><td>WordPress</td><td>mysqli（wp-cli・mariadb-dump も）</td><td><span class="ok">MySQL と同じ結果</span>　導入・投稿・WP_Query・置換・書き出しと移行</td></tr>
+      <tr><td>Go</td><td>go-sql-driver/mysql</td><td><span class="ok">本番で稼働中</span>　短文 SNS「ろばみみ」の土台</td></tr>
+      <tr><td>PHP（素の）</td><td>PDO・mysqli</td><td><span class="ok">動作確認済み</span></td></tr>
+    </table></div>
+
+    <div class="tabs" role="tablist" style="margin-top:28px">
+      <button role="tab" aria-selected="true" data-p="django">Django</button>
+      <button role="tab" aria-selected="false" data-p="rails">Rails</button>
+      <button role="tab" aria-selected="false" data-p="laravel">Laravel</button>
+      <button role="tab" aria-selected="false" data-p="wp">WordPress</button>
+      <button role="tab" aria-selected="false" data-p="node">Node.js</button>
+      <button role="tab" aria-selected="false" data-p="go">Go</button>
+    </div>
+
+    <div class="panel on" id="p-django">
+<pre><span class="c"># settings.py（pip install "django&lt;6" pymysql）</span>
+import pymysql
+pymysql.install_as_MySQLdb()
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": "app", "USER": "root", "PASSWORD": "秘密の言葉",
+        "HOST": "127.0.0.1", "PORT": 3306,
+        "OPTIONS": {"charset": "utf8mb4"},
+    }
+}</pre>
+      <p>Django 6 は MySQL 8.4 以上を求めるので、今は Django 5.2 をお使いください（KuraSQL は MySQL 8.0 として名乗ります）。</p>
+    </div>
+    <div class="panel" id="p-rails">
+<pre><span class="c"># config/database.yml</span>
+default: &amp;default
+  adapter: trilogy          <span class="c"># または mysql2</span>
+  host: 127.0.0.1
+  port: 3306
+  username: root
+  password: 秘密の言葉
+  database: app
+  encoding: utf8mb4</pre>
+    </div>
+    <div class="panel" id="p-laravel">
+<pre><span class="c"># .env</span>
+DB_CONNECTION=mysql
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=app
+DB_USERNAME=root
+DB_PASSWORD=秘密の言葉</pre>
+    </div>
+    <div class="panel" id="p-wp">
+<pre>// wp-config.php
+define( 'DB_NAME', 'app' );
+define( 'DB_USER', 'root' );
+define( 'DB_PASSWORD', '秘密の言葉' );
+define( 'DB_HOST', '127.0.0.1:3306' );
+define( 'DB_CHARSET', 'utf8mb4' );</pre>
+      <p>MySQL の WordPress を移すときは、<code>mysqldump</code>（または <code>mariadb-dump</code>）で書き出したものを、そのまま KuraSQL に読み込めます。</p>
+    </div>
+    <div class="panel" id="p-node">
+<pre>// npm install mysql2
+import mysql from "mysql2/promise";
+const db = await mysql.createConnection({
+  host: "127.0.0.1", port: 3306, user: "root", password: "秘密の言葉", database: "app",
+});
+const [rows] = await db.execute("SELECT * FROM items WHERE price &gt; ?", [100]);</pre>
+    </div>
+    <div class="panel" id="p-go">
+<pre>// go get github.com/go-sql-driver/mysql
+db, err := sql.Open("mysql", "root:秘密の言葉@tcp(127.0.0.1:3306)/app?parseTime=true&amp;charset=utf8mb4")</pre>
+    </div>
+
+    <p style="margin-top:24px;color:var(--muted);font-size:15px">MySQL とわざと違うところ（文字の比較の仕方、<code>LENGTH</code> が文字数を返すことなど）は、<a href="https://github.com/lets2009/kurasql#mysql-と違うところわざと">README の一覧</a>にまとめています。</p>
+  </div>
+</section>
+
+<section id="about">
+  <div class="wrap">
+    <h2>作っているところ</h2>
+    <p class="sub">KuraSQL は、大阪の株式会社マイレージテクノが作っているオープンソースのデータベースです。自社の短文 SNS「ろばみみ」で実際に使いながら鍛えています。不具合や要望は GitHub の Issues へどうぞ。</p>
+    <div class="btns">
+      <a class="btn ghost" href="https://github.com/lets2009/kurasql/issues">Issues（不具合・要望）</a>
+      <a class="btn ghost" href="https://www.mileage-techno.com/">株式会社マイレージテクノ</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>KuraSQL</span>
+    <a href="https://github.com/lets2009/kurasql">GitHub</a>
+    <a href="https://github.com/lets2009/kurasql/releases">ダウンロード</a>
+    <span>ライセンス：MIT または Apache-2.0</span>
+    <span class="co">© 2026 <a href="https://www.mileage-techno.com/">株式会社マイレージテクノ</a></span>
+  </div>
+</footer>
+
+<script>
+document.querySelectorAll(".tabs").forEach(function (tabs) {
+  var buttons = tabs.querySelectorAll("button");
+  buttons.forEach(function (b) {
+    b.addEventListener("click", function () {
+      buttons.forEach(function (x) {
+        x.setAttribute("aria-selected", x === b ? "true" : "false");
+        var p = document.getElementById("p-" + x.dataset.p);
+        if (p) p.classList.toggle("on", x === b);
+      });
+    });
+  });
+});
+</script>
+</body>
+</html>

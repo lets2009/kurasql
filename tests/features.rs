@@ -303,11 +303,13 @@ fn file_is_locked_while_open() {
 fn load_data_from_file() {
     let f = TempFile::new();
     let csv = format!("{}.csv", f.0.display());
+    // SQL の文字列の中では \ を 2 つ重ねる（Windows のパス。MySQL と同じ）
+    let csv_sql = csv.replace('\\', "\\\\");
     std::fs::write(&csv, "id,name,price,day\n1,\"りんご, 青森\",120,2026-12-01\n2,\"say \"\"hi\"\"\",,2026-12-02\n3,\\N,300,\n2,dup,1,2026-01-01\n").unwrap();
     let mut db = Database::open(&f.0).unwrap();
     db.execute("CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(30), price INT, day DATE, note VARCHAR(10) DEFAULT 'なし')").unwrap();
     let sql = format!(
-        "LOAD DATA INFILE '{csv}' IGNORE INTO TABLE p FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' LINES TERMINATED BY '\\n' IGNORE 1 LINES (id, name, @p, day) SET price = NULLIF(@p, '') * 2"
+        "LOAD DATA INFILE '{csv_sql}' IGNORE INTO TABLE p FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' LINES TERMINATED BY '\\n' IGNORE 1 LINES (id, name, @p, day) SET price = NULLIF(@p, '') * 2"
     );
     match db.execute(&sql).unwrap().pop().unwrap() {
         Output::Affected(n) => assert_eq!(n, 3),
@@ -542,7 +544,7 @@ fn backup_to_file() {
     db.execute("UPDATE t SET name = 'c' WHERE id = 2").unwrap();
     // 確定していないトランザクションの行は、写しには入らない
     db.execute("BEGIN; INSERT INTO t VALUES (3, 'pending', 'z'); UPDATE t SET name = 'zz' WHERE id = 1").unwrap();
-    let out = db.execute(&format!("BACKUP TO '{}'", b.0.display())).unwrap().pop().unwrap();
+    let out = db.execute(&format!("BACKUP TO '{}'", b.0.display().to_string().replace('\\', "\\\\"))).unwrap().pop().unwrap();
     match out {
         Output::Rows { columns, rows } => {
             assert_eq!(columns, vec!["file", "bytes", "seconds"]);
@@ -551,7 +553,7 @@ fn backup_to_file() {
         o => panic!("{o:?}"),
     }
     // 同じ名前には上書きしない
-    assert!(db.execute(&format!("BACKUP TO '{}'", b.0.display())).is_err());
+    assert!(db.execute(&format!("BACKUP TO '{}'", b.0.display().to_string().replace('\\', "\\\\"))).is_err());
     db.execute("COMMIT").unwrap();
     assert_eq!(one(&mut db, "SELECT COUNT(*) FROM t"), int(3));
     // 写しを開くと、写した時点の確定済みの内容（履歴も）

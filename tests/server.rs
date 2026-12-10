@@ -751,7 +751,7 @@ fn backup_while_writing() {
     for k in 0..5 {
         std::thread::sleep(Duration::from_millis(100));
         let p = dir.join(format!("copy{k}.hdb"));
-        let r = root.one(&format!("BACKUP TO '{}'", p.display()));
+        let r = root.one(&format!("BACKUP TO '{}'", p.display().to_string().replace('\\', "\\\\")));
         assert!(matches!(r, Reply::Rows { .. }), "{r:?}");
         files.push(p);
     }
@@ -775,7 +775,7 @@ fn backup_while_writing() {
     root.one("GRANT SELECT ON *.* TO 'ro'@'%'");
     let mut ro = Client::connect(port, "ro", "ro-pw", "app").unwrap();
     let p = dir.join("ro.hdb");
-    assert!(matches!(ro.one(&format!("BACKUP TO '{}'", p.display())), Reply::Err { .. }));
+    assert!(matches!(ro.one(&format!("BACKUP TO '{}'", p.display().to_string().replace('\\', "\\\\"))), Reply::Err { .. }));
     assert!(!p.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1041,7 +1041,7 @@ fn deferred_page_writes_are_seen_by_readers_and_backups() {
         assert_eq!(r.value("SELECT COUNT(*) FROM d").as_deref(), Some("3000"));
         if k % 10 == 9 {
             let p = dir.join(format!("b{k}.hdb"));
-            assert!(matches!(r.one(&format!("BACKUP TO '{}'", p.display())), Reply::Rows { .. }));
+            assert!(matches!(r.one(&format!("BACKUP TO '{}'", p.display().to_string().replace('\\', "\\\\"))), Reply::Rows { .. }));
             let mut b = Database::open(&p).unwrap();
             match b.execute("SELECT COUNT(*), SUM(LENGTH(v)) FROM d").unwrap().pop().unwrap() {
                 kurasql::Output::Rows { rows, .. } => {

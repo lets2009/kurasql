@@ -316,6 +316,8 @@ pub struct Savepoint {
 pub struct Pager {
     /// データファイル（読み取り専用の窓口と共有する）
     file: Arc<File>,
+    /// ほかのプログラムが同じファイルを開かないためのロック（開いている間持つ。読み取り専用の窓口は None）
+    _lock: Option<File>,
     /// 読み取り専用（ほかの接続の SELECT 用）
     readonly: bool,
     /// 確定の反映中は読み取りを止める（反映は書き込み、読み取りは読み取りで取る）
@@ -402,8 +404,18 @@ impl Pager {
             .create(true)
             .truncate(false)
             .open(path)?;
-        // 同じファイルを 2 つのプログラムで同時に開かないようにする
-        if file.try_lock().is_err() {
+        // 同じファイルを 2 つのプログラムで同時に開かないようにする。
+        // Windows のロックは強制で、ロックした範囲はほかから読めなくなる（動かしたままファイルを写せない）ので、
+        // 横に置いた印のファイル（<データファイル>-lock）をロックする
+        #[cfg(windows)]
+        let lock_file = {
+            let mut lp = path.as_os_str().to_owned();
+            lp.push("-lock");
+            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lp)?
+        };
+        #[cfg(not(windows))]
+        let lock_file = file.try_clone()?;
+        if lock_file.try_lock().is_err() {
             return Err(DbError::Exec(format!(
                 "{} はほかのプログラムが使っています",
                 path.display()
@@ -413,6 +425,7 @@ impl Pager {
         wal.push("-wal");
         let mut p = Pager {
             file: Arc::new(file),
+            _lock: Some(lock_file),
             readonly: false,
             io_lock: None,
             wal_path: PathBuf::from(wal),
@@ -1018,6 +1031,7 @@ impl Pager {
         let snap = versions.register(&generation);
         let mut p = Pager {
             file,
+            _lock: None,
             readonly: true,
             io_lock: None,
             wal_path: PathBuf::new(),

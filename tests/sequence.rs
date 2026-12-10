@@ -192,7 +192,7 @@ fn backup_keeps_sequence_position() {
     for _ in 0..3 {
         int(&mut db, "SELECT NEXTVAL(s)");
     }
-    db.execute(&format!("BACKUP TO '{}'", dest.0.display())).unwrap();
+    db.execute(&format!("BACKUP TO '{}'", dest.0.display().to_string().replace('\\', "\\\\"))).unwrap();
     drop(db);
     let mut b = Database::open(&dest.0).unwrap();
     // 写しは確保済みの先から（元で出した 1〜3 と重ならない）
