@@ -260,3 +260,37 @@ fn main_heap_keeps_only_current_rows() {
     assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM acc ALL VERSIONS"), ["0"]);
     db.execute("DROP TABLE acc").unwrap();
 }
+
+#[test]
+fn emptied_pages_leave_the_chain() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, body VARCHAR(500))").unwrap();
+    db.execute("CREATE TABLE tick (id INT PRIMARY KEY, n INT); INSERT INTO tick VALUES (1, 0)").unwrap();
+    let body = "x".repeat(400);
+    for chunk in 0..10 {
+        let mut sql = String::from("INSERT INTO big VALUES ");
+        for i in 1..=300 {
+            if i > 1 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("({}, '{body}')", chunk * 300 + i));
+        }
+        db.execute(&sql).unwrap();
+    }
+    let full = data_len(&mut db, "big");
+    db.execute("DELETE FROM big WHERE id < 2990").unwrap();
+    // 見回り（確定のついでに 1 秒に 1 回、64 ページずつ）
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        db.execute("UPDATE tick SET n = n + 1").unwrap();
+    }
+    let after = data_len(&mut db, "big");
+    assert!(after * 5 < full, "空のページが残っている：{full} → {after}");
+    assert_eq!(lines(&mut db, "SELECT COUNT(*), MIN(id) FROM big"), ["11|2990"]);
+    assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM big ALL VERSIONS"), ["3000"]);
+    db.execute("INSERT INTO big VALUES (5000, 'new')").unwrap();
+    drop(db);
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(lines(&mut db, "SELECT COUNT(*) FROM big"), ["12"]);
+}

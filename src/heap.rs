@@ -189,6 +189,18 @@ pub fn note_space(pager: &mut Pager, t: &mut TableMeta, page: PageId) -> Result<
     Ok(())
 }
 
+/// 空になったページ pid を、前のページ prev の次から外して空きページに戻す（行が残っていれば何もしない）。
+/// 外したら true
+pub fn unlink_if_empty(pager: &mut Pager, prev: PageId, pid: PageId) -> Result<bool> {
+    let (next, rows) = page_rows(pager, pid)?;
+    if !rows.is_empty() {
+        return Ok(false);
+    }
+    put_u32(pager.page_mut(prev)?, 0, next);
+    pager.free(pid)?;
+    Ok(true)
+}
+
 /// 表の履歴の置き場に 1 つの版を足す（本体と同じ入れ方を、履歴のページのつながりで）
 pub fn insert_hist(pager: &mut Pager, t: &mut TableMeta, data: &[u8]) -> Result<RowId> {
     std::mem::swap(&mut t.first_page, &mut t.hist_first);

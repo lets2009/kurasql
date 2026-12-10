@@ -444,6 +444,8 @@ impl Database {
             if pid == 0 {
                 pid = if in_hist { t.hist_first } else { t.first_page };
             }
+            // 前のページ（空になったページをつながりから外すため。途中から始めたときは分からないので外さない）
+            let mut prev: Option<crate::pager::PageId> = None;
             while pid != 0 && budget > 0 {
                 let (next, rows) = heap::page_rows(&mut self.pager, pid)?;
                 for rid in rows {
@@ -475,6 +477,19 @@ impl Database {
                         // 前の形式で本体に残っている終わった版：履歴の置き場へ移す
                         crate::executor::migrate_to_history(&mut self.pager, &mut self.catalog.tables[ti], rid, &b)?;
                     }
+                }
+                // 空になったページは、つながりの最初と最後でなければ外して空きページに戻す（全件読みで読まない）
+                let t = &mut self.catalog.tables[ti];
+                let (first, last) = if in_hist { (t.hist_first, t.hist_last) } else { (t.first_page, t.last_page) };
+                let unlinked = match prev {
+                    Some(p) if pid != first && pid != last => heap::unlink_if_empty(&mut self.pager, p, pid)?,
+                    _ => false,
+                };
+                if unlinked {
+                    t.space.retain(|&x| x != pid);
+                    t.hist_space.retain(|&x| x != pid);
+                } else {
+                    prev = Some(pid);
                 }
                 pid = next;
                 budget -= 1;
