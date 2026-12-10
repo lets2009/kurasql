@@ -1,6 +1,10 @@
-# kurasql
+# KuraSQL
 
-Rust で一から作る、自分好みのリレーショナルデータベース。外部ライブラリは TLS（rustls）だけ。
+Rust で一から作る、MySQL と同じように使えるリレーショナルデータベース。MySQL の通信方式で話すので、MySQL のクライアント・ドライバ・ORM（Django・Rails・Laravel・WordPress）からそのままつなげる。書き換え前の行を「履歴」として残し、`AS OF` で過去の時点を読める。名前は「蔵（くら）」から。
+
+*A relational database written from scratch in Rust. It speaks the MySQL protocol and SQL, so MySQL clients, drivers and ORMs (Django, Rails, Laravel, WordPress) work as-is. It keeps row history and lets you query the past with `AS OF`. Documentation is in Japanese.*
+
+外部のライブラリは、TLS（rustls・rcgen）、メモリの割り当て（mimalloc）、OS の呼び出し（libc）だけ。
 
 ## 使い方
 
@@ -302,3 +306,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 ## 独自機能の候補（履歴の次）
 
 - **JSON 列**：`data->'$.name'` のように中身で検索
+
+## ライセンス
+
+Apache License 2.0（[LICENSE](LICENSE)）。Copyright 2026 株式会社マイレージテクノ
