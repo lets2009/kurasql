@@ -347,13 +347,10 @@ pub(crate) fn random_hex(n: usize) -> String {
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
+    // OS の安全な乱数（Linux・Mac・Windows とも。ログインの照合・管理画面のクッキーに使うので、時刻などから作らない）
+    use ring::rand::SecureRandom;
     let mut b = vec![0u8; n];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
-        let t = crate::time::now_micros() as u64;
-        for (i, x) in b.iter_mut().enumerate() {
-            *x = (t >> (i % 8 * 8)) as u8 ^ (i as u8).wrapping_mul(37);
-        }
-    }
+    ring::rand::SystemRandom::new().fill(&mut b).expect("OS の乱数を取れません");
     // 0 と記号を避けた、印字できる文字にする（MySQL と同じ）
     b.iter().map(|x| 0x21 + x % 0x5e).collect()
 }
@@ -905,6 +902,9 @@ struct Conn {
 impl Conn {
     fn new(stream: TcpStream, shared: Arc<Shared>, id: u32) -> io::Result<Conn> {
         stream.set_nodelay(true)?;
+        // 読み取りに区切りを付け、区切りのたびに KILL されていないか見る（Windows では、ほかから
+        // 接続を閉じても、読み取りを待っている処理が起きないことがあるため）
+        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         Ok(Conn {
             sock: stream.try_clone().ok(),
             peer_addr: stream.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
@@ -940,16 +940,35 @@ impl Conn {
         self.io.flush()
     }
 
+    /// buf を全部読む。読み取りの区切り（0.5 秒）が来たら、KILL CONNECTION されていないかを見て読み直す
+    /// （途中まで読んだ分は捨てない）
+    fn read_full(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            match self.io.read(&mut buf[off..]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "接続が閉じられました")),
+                Ok(n) => off += n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                    if self.session.interrupt.load(Ordering::SeqCst) == 2 {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "KILL で切られました"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             let mut h = [0u8; 4];
-            self.io.read_exact(&mut h)?;
+            self.read_full(&mut h)?;
             let len = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
             self.seq = h[3].wrapping_add(1);
             let start = out.len();
             out.resize(start + len, 0);
-            self.io.read_exact(&mut out[start..])?;
+            self.read_full(&mut out[start..])?;
             if len < 0xFFFFFF {
                 return Ok(out);
             }

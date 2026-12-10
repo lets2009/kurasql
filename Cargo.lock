@@ -54,6 +54,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pki-types",
 ]
