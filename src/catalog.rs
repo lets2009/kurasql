@@ -176,7 +176,7 @@ pub struct TableMeta {
     pub no_history: bool,
     /// 空きのできた本体のページ（行を入れる候補。ファイルには残さない。表のページを捨てたら空にする）
     pub space: Vec<PageId>,
-    /// 終わった版を残す期間（秒。0 は無期限。None は既定の期間 hakodb_history_retention に従う）
+    /// 終わった版を残す期間（秒。0 は無期限。None は既定の期間 kurasql_history_retention に従う）
     pub retention: Option<i64>,
     /// 履歴の置き場（終わった版のページのつながり。本体とは別にして、今の行を読むときに読まない）
     pub hist_first: PageId,
@@ -528,13 +528,13 @@ impl Catalog {
             }
             w.u8(q.cycle as u8);
         }
-        // 履歴を残さない表（後ろに足した。前の版の hakodb は読み飛ばす）
+        // 履歴を残さない表（後ろに足した。前の版の KuraSQL は読み飛ばす）
         let nh: Vec<&TableMeta> = self.tables.iter().filter(|t| t.no_history).collect();
         w.u32(nh.len() as u32);
         for t in nh {
             w.str(&t.name);
         }
-        // ロール・ロールを与えた記録・既定のロール（後ろに足した。前の版の hakodb は読み飛ばす）
+        // ロール・ロールを与えた記録・既定のロール（後ろに足した。前の版の KuraSQL は読み飛ばす）
         let roles: Vec<&UserMeta> = self.users.iter().filter(|u| u.role).collect();
         w.u32(roles.len() as u32);
         for u in roles {
@@ -554,7 +554,7 @@ impl Catalog {
                 w.str(s);
             }
         }
-        // トリガー（後ろに足した。前の版の hakodb は読み飛ばす）
+        // トリガー（後ろに足した。前の版の KuraSQL は読み飛ばす）
         w.u32(self.triggers.len() as u32);
         for t in &self.triggers {
             for s in [&t.name, &t.table, &t.timing, &t.event, &t.body] {
@@ -574,7 +574,7 @@ impl Catalog {
             w.i64(r.created);
             w.str(&r.definer);
         }
-        // インデックスの前の部分の長さと DESC（後ろに足した。前の版の hakodb は読み飛ばす）
+        // インデックスの前の部分の長さと DESC（後ろに足した。前の版の KuraSQL は読み飛ばす）
         let marked: Vec<(&TableMeta, &IndexMeta)> = self
             .tables
             .iter()
@@ -622,7 +622,7 @@ impl Catalog {
         let v11 = v == VERSION_V11;
         let v12 = v == VERSION_V12;
         if v != VERSION && !v12 && !v11 && !v6 && !v7 && !v8 && !v9 && !v10 {
-            return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
+            return Err(DbError::Corrupt("古い形式の KuraSQL ファイルです（作り直してください）".into()));
         }
         let nt = r.u32()?;
         let mut tables = Vec::new();
@@ -809,7 +809,7 @@ impl Catalog {
                 sequences.push(SeqMeta { name, id, start: n[0], origin: n[1], increment: n[2], min: n[3], max: n[4], cache: n[5], cycle });
             }
         }
-        // 履歴を残さない表（無ければ読まない：前の版の hakodb が書いたファイル）
+        // 履歴を残さない表（無ければ読まない：前の版の KuraSQL が書いたファイル）
         if (v == VERSION || v12) && r.p < r.b.len() {
             for _ in 0..r.u32()? {
                 let name = r.str()?;

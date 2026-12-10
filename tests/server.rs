@@ -1,6 +1,6 @@
 //! MySQL の通信方式のテスト（小さなクライアントを自前で書いて確かめる）
-use hakodb::server::{serve, ServerConfig};
-use hakodb::Database;
+use kurasql::server::{serve, ServerConfig};
+use kurasql::Database;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ fn start(password: &str, lock_wait: Duration) -> (u16, PathBuf) {
 }
 
 fn start_with(cfg: ServerConfig) -> (u16, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("hakodb-srv-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("kurasql-srv-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = Database::open(dir.join("app.hdb")).unwrap();
@@ -265,7 +265,7 @@ fn login_query_and_errors() {
     assert_eq!(Client::connect(port, "admin", "himitsu", "app").err().unwrap().0, 1045);
     assert_eq!(Client::connect(port, "root", "himitsu", "other").err().unwrap().0, 1049);
     let mut c = Client::connect(port, "root", "himitsu", "app").unwrap();
-    assert!(c.value("SELECT VERSION()").unwrap().contains("hakodb"));
+    assert!(c.value("SELECT VERSION()").unwrap().contains("kurasql"));
     assert!(matches!(c.one("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) UNIQUE, n INT)"), Reply::Ok { .. }));
     match c.one("INSERT INTO t (name, n) VALUES ('a', 1), ('b', NULL)") {
         Reply::Ok { affected, insert_id, .. } => assert_eq!((affected, insert_id), (2, 1)),
@@ -460,12 +460,12 @@ fn users_and_privileges() {
 
 #[test]
 fn require_tls_rejects_plain_connections() {
-    let dir = std::env::temp_dir().join(format!("hakodb-tls-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kurasql-tls-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let (cert, key) = (dir.join("c.pem"), dir.join("k.pem"));
-    assert!(hakodb::server::ensure_self_signed(&cert, &key).unwrap());
-    assert!(!hakodb::server::ensure_self_signed(&cert, &key).unwrap());
-    let tls = hakodb::server::tls_config(&cert, &key).unwrap();
+    assert!(kurasql::server::ensure_self_signed(&cert, &key).unwrap());
+    assert!(!kurasql::server::ensure_self_signed(&cert, &key).unwrap());
+    let tls = kurasql::server::tls_config(&cert, &key).unwrap();
     let (port, d2) = start_with(ServerConfig { quiet: true, tls: Some(tls), require_tls: true, ..Default::default() });
     assert_eq!(Client::connect(port, "root", "", "app").err().unwrap().0, 3159);
     let _ = std::fs::remove_dir_all(dir);
@@ -670,7 +670,7 @@ fn admin_web_ui() {
         let mut s = TcpStream::connect(("127.0.0.1", http)).unwrap();
         let mut r = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n", body.len());
         if mark {
-            r.push_str("X-Hakodb: 1\r\n");
+            r.push_str("X-KuraSQL: 1\r\n");
         }
         if !cookie.is_empty() {
             r.push_str(&format!("Cookie: {cookie}\r\n"));
@@ -682,7 +682,7 @@ fn admin_web_ui() {
         s.read_to_string(&mut out).unwrap();
         out
     };
-    assert!(req("GET", "/", "", "", false).contains("hakodb 管理画面"));
+    assert!(req("GET", "/", "", "", false).contains("KuraSQL 管理画面"));
     assert!(req("GET", "/api/me", "", "", false).contains("\"login\": false"));
     assert!(req("POST", "/api/login", r#"{"user":"root","password":"x"}"#, "", true).starts_with("HTTP/1.1 401"));
     let login = req("POST", "/api/login", r#"{"user":"root","password":"pw"}"#, "", true);
@@ -763,7 +763,7 @@ fn backup_while_writing() {
         let mut db = Database::open(p).unwrap();
         let out = db.execute("SELECT SUM(bal), COUNT(*) FROM acc").unwrap().pop().unwrap();
         match out {
-            hakodb::Output::Rows { rows, .. } => {
+            kurasql::Output::Rows { rows, .. } => {
                 assert_eq!(rows[0][0].to_string(), "20000", "{}", p.display());
                 assert_eq!(rows[0][1].to_string(), "200");
             }
@@ -910,7 +910,7 @@ fn processlist_and_kill() {
 
 #[test]
 fn slow_query_log() {
-    let dir0 = std::env::temp_dir().join(format!("hakodb-slow-{}", std::process::id()));
+    let dir0 = std::env::temp_dir().join(format!("kurasql-slow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir0);
     std::fs::create_dir_all(&dir0).unwrap();
     let log = dir0.join("slow.log");
@@ -1021,7 +1021,7 @@ fn index_only_respects_other_transactions() {
 #[test]
 fn deferred_page_writes_are_seen_by_readers_and_backups() {
     // 本体への書き込みを後回しにしている間・書いている間も、読み手とバックアップは確定した内容を見る
-    let dir = std::env::temp_dir().join(format!("hakodb-defer-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kurasql-defer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Database::open(dir.join("app.hdb")).unwrap();
@@ -1044,7 +1044,7 @@ fn deferred_page_writes_are_seen_by_readers_and_backups() {
             assert!(matches!(r.one(&format!("BACKUP TO '{}'", p.display())), Reply::Rows { .. }));
             let mut b = Database::open(&p).unwrap();
             match b.execute("SELECT COUNT(*), SUM(LENGTH(v)) FROM d").unwrap().pop().unwrap() {
-                hakodb::Output::Rows { rows, .. } => {
+                kurasql::Output::Rows { rows, .. } => {
                     assert_eq!(rows[0][0].to_string(), "3000");
                     // r0〜r(k) は 2 文字、ほかは 40 文字（k が 2 桁なら 3 文字）
                     let short: i64 = (0..=k).map(|j| if j < 10 { 2 } else { 3 }).sum::<i64>() * 100;
@@ -1059,7 +1059,7 @@ fn deferred_page_writes_are_seen_by_readers_and_backups() {
 
 #[test]
 fn tiny_buffer_pool_with_concurrent_readers_and_writers() {
-    let dir = std::env::temp_dir().join(format!("hakodb-pool-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kurasql-pool-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Database::open(dir.join("app.hdb")).unwrap();

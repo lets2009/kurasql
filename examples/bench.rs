@@ -1,11 +1,11 @@
 //! 速さを測る：cargo run --release --example bench [行数]
 //! よく使う操作を順に流し、それぞれの時間を表示する
-use hakodb::{Database, Output};
+use kurasql::{Database, Output};
 use std::time::Instant;
 
 fn main() {
     let n: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
-    let dir = std::env::temp_dir().join(format!("hakodb-bench-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kurasql-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("b.hdb");
     let mut db = Database::open(&path).unwrap();

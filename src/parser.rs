@@ -1598,7 +1598,7 @@ impl Parser {
             }
             let index = if self.peek() != &Token::LParen { Some(self.ident()?) } else { None };
             let columns = self.index_columns()?;
-            // WITH PARSER ngram は受け付ける（hakodb はいつも かな・漢字を 2 文字ずつに切る）
+            // WITH PARSER ngram は受け付ける（KuraSQL はいつも かな・漢字を 2 文字ずつに切る）
             if self.eat_kw("WITH") {
                 self.expect_kw("PARSER")?;
                 self.ident()?;

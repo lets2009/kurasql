@@ -1,6 +1,6 @@
 //! 書き込みどうしの同時実行（行ごとのロック）。接続を session の入れ替えで再現する
-use hakodb::error::DbError;
-use hakodb::{Database, Output, Session, Value};
+use kurasql::error::DbError;
+use kurasql::{Database, Output, Session, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ static N: AtomicUsize = AtomicUsize::new(0);
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-cc-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!("kurasql-cc-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let t = TempFile(p);
         t.clean();
         t
@@ -361,7 +361,7 @@ fn history_off_tables_drop_old_versions_once_nobody_reads_them() {
         Output::Affected(n) => assert_eq!(n, 0),
         o => panic!("{o:?}"),
     }
-    // SHOW CREATE TABLE は MySQL が読み飛ばす印で出し、hakodb は読み直せる
+    // SHOW CREATE TABLE は MySQL が読み飛ばす印で出し、KuraSQL は読み直せる
     let ct = match t.db.execute("SHOW CREATE TABLE t").unwrap().pop().unwrap() {
         Output::Rows { rows, .. } => rows[0][1].to_string(),
         o => panic!("{o:?}"),

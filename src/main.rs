@@ -1,15 +1,15 @@
-//! hakodb の対話画面
-use hakodb::{format::render_table, parse, Database, Output};
+//! KuraSQL の対話画面
+use kurasql::{format::render_table, parse, Database, Output};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Instant;
 
 const HELP: &str = "使い方:
-  hakodb [データファイル] [-e \"SQL\"]       対話画面（-e なら SQL を実行して終わる）
-  hakodb serve [データファイル] [オプション]  MySQL の通信方式で待ち受ける
+  kurasql [データファイル] [-e \"SQL\"]       対話画面（-e なら SQL を実行して終わる）
+  kurasql serve [データファイル] [オプション]  MySQL の通信方式で待ち受ける
     --port 番号        待ち受けるポート（既定 3306）
     --bind アドレス    待ち受けるアドレス（既定 127.0.0.1 = このマシンからだけ）
     --user 名前        ログインするユーザー名（既定 root）
-    --password 文字列  パスワード（既定は環境変数 HAKODB_PASSWORD、無ければ空）
+    --password 文字列  パスワード（既定は環境変数 KURASQL_PASSWORD（前の名前の HAKODB_PASSWORD も可）、無ければ空）
     --database 名前    データベース名（既定はデータファイルの名前）
     --tls-cert ファイル --tls-key ファイル
                        TLS の証明書と秘密鍵（PEM）。省略すると自己署名の証明書を
@@ -30,7 +30,7 @@ const HELP: &str = "使い方:
                        表ごとの HISTORY_RETENTION があればそちら
     --slow-log ファイル  遅い問い合わせを書き出す（MySQL の slow query log と同じ形）
     --long-query-time 秒 遅いとみなす時間（既定 10。0 なら全部）
-  データファイルを省略すると hakodb.hdb（無ければ作ります）";
+  データファイルを省略すると KuraSQL.hdb（無ければ作ります）";
 
 /// 「512M」「2G」のような大きさ（バイト）
 fn parse_size(v: &str) -> Option<usize> {
@@ -45,14 +45,15 @@ fn parse_size(v: &str) -> Option<usize> {
 
 fn serve(args: Vec<String>) {
     // 止める合図（SIGTERM・SIGINT）は専用のスレッドで受ける。これより後に作るスレッドにも効くよう、最初に止めておく
-    hakodb::server::block_stop_signals();
-    let mut path = String::from("hakodb.hdb");
+    kurasql::server::block_stop_signals();
+    let mut path = default_path();
     let mut port: u16 = 3306;
     let mut bind = String::from("127.0.0.1");
     let mut http_port: Option<u16> = None;
     let mut http_bind = "127.0.0.1".to_string();
-    let mut cfg = hakodb::server::ServerConfig {
-        password: std::env::var("HAKODB_PASSWORD").unwrap_or_default(),
+    let mut cfg = kurasql::server::ServerConfig {
+        // 前の名前の HAKODB_PASSWORD も読む（KuraSQL の前は hakodb という名前だった）
+        password: std::env::var("KURASQL_PASSWORD").or_else(|_| std::env::var("HAKODB_PASSWORD")).unwrap_or_default(),
         ..Default::default()
     };
     let mut db_name = None;
@@ -128,8 +129,8 @@ fn serve(args: Vec<String>) {
                 }
             },
             "--slow-log" => cfg.slow_log = Some(need(it.next(), "--slow-log").into()),
-            "--history-retention" => match hakodb::txn::parse_retention(&need(it.next(), "--history-retention")) {
-                Some(n) => hakodb::txn::HISTORY_RETENTION.store(n, std::sync::atomic::Ordering::Relaxed),
+            "--history-retention" => match kurasql::txn::parse_retention(&need(it.next(), "--history-retention")) {
+                Some(n) => kurasql::txn::HISTORY_RETENTION.store(n, std::sync::atomic::Ordering::Relaxed),
                 None => {
                     eprintln!("--history-retention は期間で書いてください（例：30d・12h・3600・0 = 無期限）");
                     std::process::exit(2);
@@ -163,7 +164,7 @@ fn serve(args: Vec<String>) {
         db.set_checkpoint_bytes(b as u64 / 2);
     }
     if let Some(b) = dirty_bytes {
-        db.set_unflushed_max(b / hakodb::pager::PAGE_SIZE);
+        db.set_unflushed_max(b / kurasql::pager::PAGE_SIZE);
     }
     if let Err(e) = db.set_flush_log_at_trx_commit(flush_mode) {
         eprintln!("{e}");
@@ -179,7 +180,7 @@ fn serve(args: Vec<String>) {
             (None, None) => {
                 let c = std::path::PathBuf::from(format!("{path}.cert.pem"));
                 let k = std::path::PathBuf::from(format!("{path}.key.pem"));
-                match hakodb::server::ensure_self_signed(&c, &k) {
+                match kurasql::server::ensure_self_signed(&c, &k) {
                     Ok(true) => eprintln!("自己署名の証明書を作りました：{}（秘密鍵 {}）", c.display(), k.display()),
                     Ok(false) => {}
                     Err(e) => {
@@ -194,7 +195,7 @@ fn serve(args: Vec<String>) {
                 std::process::exit(2);
             }
         };
-        match hakodb::server::tls_config(&cert, &key) {
+        match kurasql::server::tls_config(&cert, &key) {
             Ok(t) => cfg.tls = Some(t),
             Err(e) => {
                 eprintln!("{e}");
@@ -211,12 +212,12 @@ fn serve(args: Vec<String>) {
         }
     };
     eprintln!(
-        "hakodb サーバ：{bind}:{port} で待ち受けます（データベース {}、ユーザー {}）",
+        "KuraSQL サーバ：{bind}:{port} で待ち受けます（データベース {}、ユーザー {}）",
         db.database_name(),
         cfg.user
     );
     if cfg.password.is_empty() {
-        eprintln!("注意：パスワードが空です。--password か環境変数 HAKODB_PASSWORD で決めてください");
+        eprintln!("注意：パスワードが空です。--password か環境変数 KURASQL_PASSWORD で決めてください");
     }
     eprintln!(
         "暗号化：{}",
@@ -225,7 +226,7 @@ fn serve(args: Vec<String>) {
     if bind != "127.0.0.1" && bind != "localhost" && bind != "::1" && !cfg.require_tls {
         eprintln!("注意：{bind} で待ち受けるので、ほかのマシンからも接続できます。--require-tls で暗号化を必須にできます");
     }
-    if let Err(e) = hakodb::server::serve(listener, db, cfg) {
+    if let Err(e) = kurasql::server::serve(listener, db, cfg) {
         eprintln!("サーバが止まりました: {e}");
         std::process::exit(1);
     }
@@ -236,13 +237,21 @@ fn serve(args: Vec<String>) {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// 既定のデータファイル：kurasql.hdb。無くて前の名前の hakodb.hdb があればそれを使う
+fn default_path() -> String {
+    if !std::path::Path::new("kurasql.hdb").exists() && std::path::Path::new("hakodb.hdb").exists() {
+        return "hakodb.hdb".into();
+    }
+    "kurasql.hdb".into()
+}
+
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.first().is_some_and(|a| a == "serve") {
         serve(all[1..].to_vec());
         return;
     }
-    let mut path = String::from("hakodb.hdb");
+    let mut path = default_path();
     let mut exec: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -279,7 +288,7 @@ fn main() {
 
     let interactive = io::stdin().is_terminal();
     if interactive {
-        println!("hakodb {} へようこそ（ファイル: {path}）", env!("CARGO_PKG_VERSION"));
+        println!("kurasql {} へようこそ（ファイル: {path}）", env!("CARGO_PKG_VERSION"));
         println!("SQL は ; で終わります。終了は exit");
     }
     let stdin = io::stdin();
@@ -291,8 +300,8 @@ fn main() {
     loop {
         if interactive {
             let prompt = match (buf.trim().is_empty(), db.in_transaction()) {
-                (true, false) => "hakodb> ",
-                (true, true) => "hakodb*> ",
+                (true, false) => "kurasql> ",
+                (true, true) => "kurasql*> ",
                 (false, false) => "     -> ",
                 (false, true) => "      -> ",
             };
@@ -355,14 +364,14 @@ fn print_output(out: Output, secs: f64, top: bool) {
     match out {
         Output::Rows { columns, mut rows } => {
             // 日時の列は、秒の小数を列（式）の桁数ちょうどで出す（MySQL と同じ）
-            let origins = if top { hakodb::resultmeta::take_result_origins() } else { Vec::new() };
+            let origins = if top { kurasql::resultmeta::take_result_origins() } else { Vec::new() };
             if origins.len() == columns.len() {
                 for r in &mut rows {
                     for (v, o) in r.iter_mut().zip(&origins) {
                         if let Some(o) = o
-                            && let Some(s) = hakodb::value::temporal_text(v, o.info.fsp)
+                            && let Some(s) = kurasql::value::temporal_text(v, o.info.fsp)
                         {
-                            *v = hakodb::Value::Text(s);
+                            *v = kurasql::Value::Text(s);
                         }
                     }
                 }
@@ -403,7 +412,7 @@ fn print_help() {
   INSERT INTO t SELECT * FROM t AS OF '...' WHERE id = 1;  消した行を戻す
   PURGE HISTORY t [BEFORE '2026-11-01'];      古い履歴を消す
 トランザクション:
-  BEGIN;  ...;  COMMIT;   （ROLLBACK で取り消し。プロンプトが hakodb*> になります）
+  BEGIN;  ...;  COMMIT;   （ROLLBACK で取り消し。プロンプトが KuraSQL*> になります）
 関数: COUNT SUM AVG MIN MAX / UPPER LOWER LENGTH ABS ROUND COALESCE CONCAT NOW
 終了: exit"
     );

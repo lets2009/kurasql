@@ -1,5 +1,5 @@
 //! 表の定義（DEFAULT・AUTO_INCREMENT・制約・外部キー・ALTER など）のテスト
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,7 +8,7 @@ static N: AtomicUsize = AtomicUsize::new(0);
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-ddl-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!("kurasql-ddl-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let t = TempFile(p);
         t.clean();
         t
@@ -424,7 +424,7 @@ fn rename_fulltext_index_and_sum_type_hint() {
     assert_eq!(s(&mut db, "SELECT COUNT(*) FROM logs WHERE MATCH(msg) AGAINST('rust')"), "1");
     // SUM の結果は、通信では DECIMAL として返す印が付く（副問い合わせ・IFNULL で包んでも）
     db.execute("SELECT SUM(n), (SELECT SUM(n) FROM logs), IFNULL(SUM(n), 0), COUNT(*) FROM logs").unwrap();
-    let o = hakodb::resultmeta::take_result_origins();
+    let o = kurasql::resultmeta::take_result_origins();
     assert_eq!(o.iter().map(|x| x.as_ref().is_some_and(|c| c.sum)).collect::<Vec<_>>(), vec![true, true, true, false]);
 }
 

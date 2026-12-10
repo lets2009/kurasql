@@ -1,5 +1,5 @@
 //! ストアドプロシージャ（CREATE PROCEDURE・CALL）とストアド関数（CREATE FUNCTION）
-use hakodb::{Database, Output};
+use kurasql::{Database, Output};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,7 +8,7 @@ static N: AtomicUsize = AtomicUsize::new(0);
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-sp-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!("kurasql-sp-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let t = TempFile(p);
         t.clean();
         t
@@ -37,7 +37,7 @@ fn col(db: &mut Database, sql: &str) -> Vec<String> {
 }
 
 fn code(db: &mut Database, sql: &str) -> u16 {
-    hakodb::server::error_code(&db.execute(sql).unwrap_err()).0
+    kurasql::server::error_code(&db.execute(sql).unwrap_err()).0
 }
 
 fn setup(db: &mut Database) {

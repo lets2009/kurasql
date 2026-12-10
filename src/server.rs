@@ -423,7 +423,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// hakodb のエラーを MySQL のエラー番号と SQLSTATE に
+/// KuraSQL のエラーを MySQL のエラー番号と SQLSTATE に
 /// SIGNAL の SQLSTATE（5 文字）を 'static にする（種類は少ないので覚えておく）
 fn intern_state(s: &str) -> &'static str {
     static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -1142,7 +1142,7 @@ impl Conn {
             self.flush()?;
             auth = self.read_packet()?;
         }
-        if std::env::var("HAKODB_DEBUG").is_ok() {
+        if std::env::var("KURASQL_DEBUG").is_ok() {
             eprintln!("[{}] ログイン：user={user} plugin={plugin} auth={} バイト caps={caps:#x}", self.id, auth.len());
         }
         let ok_pw = match &acct {
@@ -1718,7 +1718,7 @@ impl Conn {
                 }
                 0x04 => self.handle_field_list(&pkt)?,
                 0x09 => {
-                    let msg = format!("hakodb {} 接続中", SERVER_VERSION);
+                    let msg = format!("kurasql {} 接続中", SERVER_VERSION);
                     self.write_packet(msg.as_bytes())?;
                 }
                 0x0e => self.send_ok(0, 0, false)?,

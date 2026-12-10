@@ -699,7 +699,7 @@ mod tests {
     /// 大きい順に読む：全部・上限つき・途中で止める
     #[test]
     fn scan_back_matches_reverse_order() {
-        let path = std::env::temp_dir().join(format!("hakodb-btree-back-{}.hdb", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kurasql-btree-back-{}.hdb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut pager = Pager::open(&path).unwrap();
         let mut root = create(&mut pager).unwrap();
@@ -735,7 +735,7 @@ mod tests {
     /// 足す・外すを繰り返しても、集合と同じ中身・順番になる（分かれる・詰め直すも含む）
     #[test]
     fn random_insert_remove_matches_a_set() {
-        let dir = std::env::temp_dir().join(format!("hakodb-btree-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kurasql-btree-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut pager = Pager::open(dir.join("b.hdb")).unwrap();
         let mut root = create(&mut pager).unwrap();

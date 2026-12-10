@@ -1,5 +1,5 @@
 //! シーケンス（CREATE SEQUENCE・NEXTVAL）のテスト
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,7 +8,7 @@ static N: AtomicUsize = AtomicUsize::new(0);
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-seq-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!("kurasql-seq-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let t = TempFile(p);
         t.clean();
         t

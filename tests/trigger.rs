@@ -1,5 +1,5 @@
 //! トリガー（CREATE TRIGGER）と複合文（BEGIN ... END）
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,7 +8,7 @@ static N: AtomicUsize = AtomicUsize::new(0);
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-trg-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!("kurasql-trg-{}-{}.hdb", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let t = TempFile(p);
         t.clean();
         t
@@ -74,7 +74,7 @@ fn before_and_after_triggers_on_each_row() {
     // SIGNAL：書いた番号・文。文の全体（それまでの行とトリガーの書き込みも）が取り消される
     let e = db.execute("INSERT INTO acct (name, bal) VALUES ('carol', 1), ('eve', -5)").unwrap_err();
     assert!(e.to_string().contains("残高はマイナスにできません"));
-    assert_eq!(hakodb::server::error_code(&e).0, 3100);
+    assert_eq!(kurasql::server::error_code(&e).0, 3100);
     assert_eq!(col(&mut db, "SELECT COUNT(*) FROM acct"), vec!["2"]);
     db.execute("UPDATE acct SET bal = bal + 10").unwrap();
     // 変わらない行も AFTER UPDATE は動く（書き換えはしない）
@@ -126,7 +126,7 @@ fn errors_like_mysql() {
     let f = TempFile::new();
     let mut db = Database::open(&f.0).unwrap();
     setup(&mut db);
-    let code = |db: &mut Database, sql: &str| hakodb::server::error_code(&db.execute(sql).unwrap_err()).0;
+    let code = |db: &mut Database, sql: &str| kurasql::server::error_code(&db.execute(sql).unwrap_err()).0;
     // 作る時点で確かめる
     assert_eq!(code(&mut db, "CREATE TRIGGER x BEFORE DELETE ON acct FOR EACH ROW SET @a = NEW.bal"), 1363);
     assert_eq!(code(&mut db, "CREATE TRIGGER x BEFORE INSERT ON acct FOR EACH ROW SET @a = OLD.bal"), 1363);

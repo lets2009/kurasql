@@ -1,12 +1,12 @@
 //! 索引 2 本の表に 1000 行ずつ入れ、10 万行ごとに「実行・確定の時間」「WAL の量」「書き出したページ」を出す
 //!   cargo run --release --example loadsplit [行数]
-use hakodb::Database;
+use kurasql::Database;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 fn main() {
     let n: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
-    let dir = std::env::temp_dir().join(format!("hakodb-load-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kurasql-load-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Database::open(dir.join("p.hdb")).unwrap();
     // DIRTY_MB：本体にまだ書いていないページの上限
@@ -26,7 +26,7 @@ fn main() {
         r % m
     };
     let (mut te, mut tc) = (0.0, 0.0);
-    let (mut w0, mut f0) = (hakodb::pager::LOG_WRITTEN.load(Relaxed), hakodb::pager::PAGES_FLUSHED.load(Relaxed));
+    let (mut w0, mut f0) = (kurasql::pager::LOG_WRITTEN.load(Relaxed), kurasql::pager::PAGES_FLUSHED.load(Relaxed));
     let mut done = 0;
     while done < n {
         let vals: Vec<String> = (0..1000)
@@ -41,7 +41,7 @@ fn main() {
         tc += t1.elapsed().as_secs_f64();
         done += 1000;
         if done % 100_000 == 0 {
-            let (w, f) = (hakodb::pager::LOG_WRITTEN.load(Relaxed), hakodb::pager::PAGES_FLUSHED.load(Relaxed));
+            let (w, f) = (kurasql::pager::LOG_WRITTEN.load(Relaxed), kurasql::pager::PAGES_FLUSHED.load(Relaxed));
             let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<u64>().unwrap_or(0) / 1024)).unwrap_or(0);
             println!("{:>8} 行：実行 {:.2} 秒・確定 {:.2} 秒／WAL {} MB・書き出し {} ページ・メモリ {rss} MB", done, te, tc, (w - w0) >> 20, f - f0);
             (te, tc, w0, f0) = (0.0, 0.0, w, f);
@@ -52,7 +52,7 @@ fn main() {
     for q in ["SELECT COUNT(*) FROM ev", "SELECT MAX(id) FROM ev", "SELECT COUNT(*) FROM ev WHERE user_id >= 0", "SELECT kind, COUNT(*), SUM(amount) FROM ev GROUP BY kind", "SELECT COUNT(*) FROM ev WHERE created >= '2026-03-01' AND created < '2026-03-03'"] {
         let t = Instant::now();
         let r = db.execute(q).unwrap();
-        println!("{q}：{:.2} 秒・最大メモリ {} MB（{:?}）", t.elapsed().as_secs_f64(), rss(), match r.last() { Some(hakodb::Output::Rows { rows, .. }) => rows.first().map(|r| r[0].to_string()), _ => None });
+        println!("{q}：{:.2} 秒・最大メモリ {} MB（{:?}）", t.elapsed().as_secs_f64(), rss(), match r.last() { Some(kurasql::Output::Rows { rows, .. }) => rows.first().map(|r| r[0].to_string()), _ => None });
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

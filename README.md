@@ -1,4 +1,4 @@
-# hakodb
+# kurasql
 
 Rust で一から作る、自分好みのリレーショナルデータベース。外部ライブラリは TLS（rustls）だけ。
 
@@ -6,9 +6,9 @@ Rust で一から作る、自分好みのリレーショナルデータベース
 
 ```sh
 cargo build --release
-./target/release/hakodb data.hdb            # 対話画面（hakodb> ）
-./target/release/hakodb data.hdb -e "SELECT * FROM t"
-./target/release/hakodb data.hdb < schema.sql
+./target/release/kurasql data.hdb            # 対話画面（KuraSQL> ）
+./target/release/kurasql data.hdb -e "SELECT * FROM t"
+./target/release/kurasql data.hdb < schema.sql
 ```
 
 対話画面で `help` と打つと使える SQL が出る。終了は `exit`。
@@ -16,14 +16,14 @@ cargo build --release
 ### MySQL のクライアントからつなぐ
 
 ```sh
-HAKODB_PASSWORD=himitsu ./target/release/hakodb serve app.hdb --port 3306
+KURASQL_PASSWORD=himitsu ./target/release/kurasql serve app.hdb --port 3306
 mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライアント
 ```
 
 - PHP（PDO・mysqli）、Laravel、MySQL 8 の `mysql` コマンドからそのまま使える（`tests/compat/` 参照）
 - データベース名はファイル名（`app.hdb` → `app`）。`--database 名前` で変えられる
 - ログインは `caching_sha2_password`（MySQL 8 の既定）と `mysql_native_password`
-- 管理者は起動時の `--user`（既定 root）と `--password`（または `HAKODB_PASSWORD`）。ほかのユーザーは SQL で作る：
+- 管理者は起動時の `--user`（既定 root）と `--password`（または `KURASQL_PASSWORD`）。ほかのユーザーは SQL で作る：
   `CREATE USER 'app'@'%' IDENTIFIED BY '...'`・`GRANT SELECT, INSERT ON app.* TO 'app'@'%'`・`REVOKE`・`SHOW GRANTS`・`ALTER USER`（`SET PASSWORD`）・`DROP USER`
   - 権限が足りないと MySQL と同じ `1142`（表の権限）・`1227`（全体の権限）。`SHOW TABLES` と `information_schema` は見える表だけ
 - 通信は TLS で暗号化できる（MySQL の `--ssl-mode` がそのまま効く）。証明書を指定しないと `ファイル名.cert.pem`・`.key.pem` を自己署名で作る
@@ -41,8 +41,8 @@ mysql -h 127.0.0.1 -P 3306 -uroot -phimitsu app      # MySQL の公式クライ�
 ### 管理画面（ブラウザ）
 
 ```sh
-HAKODB_PASSWORD=himitsu ./target/release/hakodb serve app.hdb --port 3306 --http 8080
-# → http://127.0.0.1:8080/ をブラウザで開き、hakodb のユーザーでログイン
+KURASQL_PASSWORD=himitsu ./target/release/kurasql serve app.hdb --port 3306 --http 8080
+# → http://127.0.0.1:8080/ をブラウザで開き、KuraSQL のユーザーでログイン
 ```
 
 - 左に表の一覧（押すと中身）、真ん中に SQL を打つ欄と結果、右に変更の通知（ほかの接続の変更がその場で流れる）
@@ -59,10 +59,10 @@ BACKUP TO '/var/backups/app-20261208.hdb';   -- 動かしたまま、確定済�
 ```
 
 - ほかの接続の書き込みを止めずに写す（写している間に確定したものは入らない。確定していないトランザクションの変更も入らない）。履歴もそのまま入る
-- 写しはそのまま hakodb のファイルとして開ける（戻すときは、サーバーを止めて元のファイルと置き換える）
+- 写しはそのまま KuraSQL のファイルとして開ける（戻すときは、サーバーを止めて元のファイルと置き換える）
 - 同じ名前のファイルがあれば上書きしない。サーバーの上にファイルを書くので、`SELECT` と `FILE` の権限（`*.*`）が要る
-- MySQL の `mysqldump` でも書き出せる（`mysqldump -h ... -u root データベース名`・`--single-transaction`・`--hex-blob`・`--routines`・`--triggers`・`--events`・`--databases 名前`）。書き出したものは hakodb にも MySQL 8.0 にも戻せる（逆に MySQL で書き出したものも hakodb に戻せる）
-  - `--all-databases` は空になる（mysqldump は `mysql` データベースが見つかるまで書き出さない作りで、hakodb は 1 ファイル 1 データベースのため）。データベース名を指定して使う
+- MySQL の `mysqldump` でも書き出せる（`mysqldump -h ... -u root データベース名`・`--single-transaction`・`--hex-blob`・`--routines`・`--triggers`・`--events`・`--databases 名前`）。書き出したものは KuraSQL にも MySQL 8.0 にも戻せる（逆に MySQL で書き出したものも KuraSQL に戻せる）
+  - `--all-databases` は空になる（mysqldump は `mysql` データベースが見つかるまで書き出さない作りで、KuraSQL は 1 ファイル 1 データベースのため）。データベース名を指定して使う
   - Docker の中の `mysql`・`mysqldump` は、文字コードを決められずに日本語の最後のバイトを削ることがある（本物の MySQL でも同じ）。`--default-character-set=utf8mb4` を付ける
 
 ### 運用（接続の一覧・止める・遅い問い合わせ）
@@ -79,15 +79,15 @@ SELECT /*+ MAX_EXECUTION_TIME(1000) */ ...;   -- この SELECT だけ 1 秒で�
 - `PROCESS` 権限が無いユーザーには自分の接続だけ見せる。ほかのユーザーの接続を止めるには `CONNECTION_ADMIN`（か `SUPER`）が要る
 - 止まるのは、行を読む・表をつなぐ繰り返しの中と、行のロック待ち（State が `Waiting for row lock`）・`WAIT FOR CHANGES`・`SLEEP()` の間（`SLEEP` は MySQL と同じく 1 を返す）。並べ替えなどの途中では、終わってから止まる
 - `max_execution_time` は MySQL と同じく `SELECT`（`FOR UPDATE` でないもの）にだけ効く
-- 遅い問い合わせの記録：`hakodb serve ... --slow-log slow.log --long-query-time 1`（既定 10 秒。0 なら全部）。MySQL の slow query log と同じ形なので `mysqldumpslow`・`pt-query-digest` で読める。`@@slow_query_log`・`@@long_query_time` で設定を見られる
+- 遅い問い合わせの記録：`kurasql serve ... --slow-log slow.log --long-query-time 1`（既定 10 秒。0 なら全部）。MySQL の slow query log と同じ形なので `mysqldumpslow`・`pt-query-digest` で読める。`@@slow_query_log`・`@@long_query_time` で設定を見られる
 - `CONNECTION_ID()` は接続の番号（一覧の Id と同じ）を返す
 
 ### 日本語で問い合わせる（別のツール）
 
 「商品から値段が100円以下のものを先頭10件出して」のような日本語のお願いを SQL に直すツールは、
-DB 本体とは別のプロジェクト [hakodb-kotoba](../hakodb-kotoba) にした。MySQL の通信方式で hakodb につなぐ（MySQL にも使える）。
+DB 本体とは別のプロジェクト [hakodb-kotoba](../hakodb-kotoba) にした。MySQL の通信方式で KuraSQL につなぐ（MySQL にも使える）。
 
-### 変更の通知（hakodb 独自）
+### 変更の通知（KuraSQL 独自）
 
 ほかの接続が表を変えたら知らせてもらう。キャッシュの消し直しや画面の自動更新に使える。
 
@@ -156,7 +156,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 | 運用 | `SHOW [FULL] PROCESSLIST`・`information_schema.PROCESSLIST`、`KILL [CONNECTION \| QUERY]`、`max_execution_time`（変数とヒント `/*+ MAX_EXECUTION_TIME(ミリ秒) */`）、`SLEEP()`、遅い問い合わせの記録（`--slow-log`） |
 | 保守 | `OPTIMIZE TABLE`（表を詰め直す）・`VACUUM`（全部の表）、`ANALYZE TABLE`・`CHECK TABLE`（OK を返すだけ）、`BACKUP TO 'ファイル'`（動かしたままのバックアップ） |
 | mysqldump の形 | 版つきコメント `/*!40101 ... */`（8.0.36 以下の版の中身を実行）、`_binary '...'`・`_utf8mb4 '...'`（SQL の文の中のバイナリのバイトもそのまま受け取る）、`SHOW TABLE STATUS`、ビューへの `SHOW CREATE TABLE`・`SHOW FIELDS`、`SELECT SQL_NO_CACHE` などの修飾語、`LOCK TABLES`・`UNLOCK TABLES`・`ALTER TABLE ... DISABLE KEYS`（受け付けるだけ）、`information_schema.FILES`・`COLUMN_STATISTICS`（空）、`SET 変数 = 名前`（`SET character_set_client = utf8mb4`） |
-| hakodb 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES [SINCE 番号]`・`WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]`、ファイルにも残す）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
+| KuraSQL 独自 | 変更の通知（`LISTEN 表`・`SHOW CHANGES [SINCE 番号]`・`WAIT FOR CHANGES [SINCE 番号] [TIMEOUT 秒]`、ファイルにも残す）、`==`・`!==`（完全に一致の比較）、履歴（`AS OF`・`ALL VERSIONS`・`PURGE HISTORY`）、日本語の名前・日本語のエラー |
 
 ### まだ（この順で入れる予定）
 
@@ -170,13 +170,13 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 ### MySQL と違うところ（わざと）
 
 - 型の扱いは `sql_mode` に従う（MySQL と同じ）：厳格モード（既定）では INT の列に `'abc'` は入らない。厳格モードを外すと（WordPress など）、数の列は読める先頭の数（無ければ 0）、日付の列はゼロの日付にして警告 1366。ゼロの日付 `'0000-00-00'` は、`NO_ZERO_DATE` と厳格モードの両方があるときだけ断る。文字と数を比べるときは文字を数として読む（`'12abc'` は 12、読めなければ 0）
-- 文字列の比較は、大文字・小文字、全角・半角の英数字、ひらがな・カタカナ、半角カナ（`ｶﾞ` ＝ `ガ` ＝ `が`）を区別しない（`=`・`LIKE`・`INSTR`・インデックス・一意・`GROUP BY`・`FULLTEXT` すべて）。MySQL の既定（`utf8mb4_0900_ai_ci`）と違い、濁点・半濁点（`ハハ` と `パパ`）とアクセント（é と e）は区別する。全部区別したいときは `a == b`（hakodb 独自。否定は `!==`。文字以外は `=` と同じで、インデックスも使う）か、`BINARY x`・`x COLLATE utf8mb4_bin`・`x COLLATE utf8mb4_ja_0900_as_cs`。接続ごとに `SET hakodb_exact_compare = 1` とすると、その接続の `=`・`<>`・`<`・`>`・`IN`・`LIKE`・`<=>`・`ANY`/`ALL` も完全に一致で比べる（一意の制約・`GROUP BY`・`DISTINCT`・`UNION` の重なり、`INSTR` などの関数は変わらない）
+- 文字列の比較は、大文字・小文字、全角・半角の英数字、ひらがな・カタカナ、半角カナ（`ｶﾞ` ＝ `ガ` ＝ `が`）を区別しない（`=`・`LIKE`・`INSTR`・インデックス・一意・`GROUP BY`・`FULLTEXT` すべて）。MySQL の既定（`utf8mb4_0900_ai_ci`）と違い、濁点・半濁点（`ハハ` と `パパ`）とアクセント（é と e）は区別する。全部区別したいときは `a == b`（KuraSQL 独自。否定は `!==`。文字以外は `=` と同じで、インデックスも使う）か、`BINARY x`・`x COLLATE utf8mb4_bin`・`x COLLATE utf8mb4_ja_0900_as_cs`。接続ごとに `SET kurasql_exact_compare = 1` とすると、その接続の `=`・`<>`・`<`・`>`・`IN`・`LIKE`・`<=>`・`ANY`/`ALL` も完全に一致で比べる（一意の制約・`GROUP BY`・`DISTINCT`・`UNION` の重なり、`INSTR` などの関数は変わらない）
 - 前の形式のファイルを開くと、文字のキーの作り方が変わったのでインデックスを作り直す（ひらがな・カタカナだけが違う値が一意の列にあると、開けない）
 - 列に書いた `REFERENCES`（列の後ろに書く外部キー）も効く（MySQL は無視する）
 - `TRUNCATE`・`DROP TABLE` は履歴も消す
 - `TIMESTAMP` は `DATETIME` と同じ扱い（時差の変換はしない）
 - `\|\|` は文字列をつなぐ（MySQL の既定は OR）
-- `==`・`!==` は hakodb 独自の「完全に一致」の比較（MySQL には無い演算子で、構文エラーになる。なので MySQL 向けの SQL とはぶつからない）
+- `==`・`!==` は KuraSQL 独自の「完全に一致」の比較（MySQL には無い演算子で、構文エラーになる。なので MySQL 向けの SQL とはぶつからない）
 - `ENUM`・`SET` の並び順は文字の順（MySQL は選択肢の順）。`SET` に数（ビットの値）は入れられない
 - ビューは作るときに一度実行して誤りを確かめる。`WITH LOCAL CHECK OPTION` も `CASCADED` として扱う
 - `DECIMAL` は 38 桁まで（MySQL は 65 桁）
@@ -186,8 +186,8 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - ロックは行（版）ごとだけで、範囲のロック（ギャップロック）は無い。`FOR SHARE`・`LOCK IN SHARE MODE` と、外部キーの子を入れたときの親の行は共有ロック（共有どうしは並び、書き換えは待つ）
 - DDL（`CREATE`・`ALTER`・`DROP`）もトランザクションの中で取り消せる（MySQL は DDL で確定してしまう）
 - `SHOW TABLES` の見出しは MySQL と同じ `Tables_in_データベース名`、`DESCRIBE` は `SHOW COLUMNS` と同じ（`Field`・`Type`・`Null`・`Key`・`Default`・`Extra`）
-- `ORDER BY` で同じ値の行どうしの順は、MySQL（主キーの順に読む）と違うことがある（hakodb は行を置いた順。インデックスの列を書き換えた行は後ろへ移る）。SQL では決まっていない順なので、順が要るなら `ORDER BY` に主キーも足す
-- ストレージエンジンは、MySQL の道具のために `InnoDB` として見せる（`information_schema.TABLES`・`SHOW ENGINES`・`@@default_storage_engine`。中身は hakodb の保存方式）
+- `ORDER BY` で同じ値の行どうしの順は、MySQL（主キーの順に読む）と違うことがある（KuraSQL は行を置いた順。インデックスの列を書き換えた行は後ろへ移る）。SQL では決まっていない順なので、順が要るなら `ORDER BY` に主キーも足す
+- ストレージエンジンは、MySQL の道具のために `InnoDB` として見せる（`information_schema.TABLES`・`SHOW ENGINES`・`@@default_storage_engine`。中身は KuraSQL の保存方式）
 - `LENGTH` は文字数（MySQL はバイト数。バイト数は `OCTET_LENGTH`）
 - インデックスの前の部分の長さ（`KEY (name(10))`）と `DESC` は覚えて `SHOW CREATE TABLE` などに出すが、キーは値の全部で作る（`UNIQUE (name(10))` は値の全部で一意かを確かめる）
 - 整数の計算が 64 ビットの符号つきを超えても、0〜18446744073709551615 に入れば符号なしの値として返す（`BIGINT UNSIGNED` の上の半分の計算のため。MySQL は符号つき同士のあふれならエラー 1690）
@@ -199,7 +199,7 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - シーケンスは表ではない（`SELECT * FROM シーケンス` で中を見る使い方は無い。番号は `NEXTVAL`・`LASTVAL` で）。`SETVAL` の後の `CACHE` の確保の区切りは MariaDB と違うことがある（`ALTER SEQUENCE` の後は MariaDB と同じく確保の先から）。`mysqldump` はシーケンスを知らないので、写すときは `BACKUP TO` を使う
 - `USING`・`NATURAL` で重なった列は左の表の値を使う（`RIGHT`・`FULL` では右の値にならない）
 
-## 履歴の使い方（hakodb 独自）
+## 履歴の使い方（KuraSQL 独自）
 
 - 書き換え・削除した行は消えずに「版」として残る
 - `SELECT * FROM t AS OF '2026-12-01 10:00'` … その時点の内容（`FOR SYSTEM_TIME AS OF` も可）。結合する表ごとに指定できる
@@ -207,10 +207,10 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 - `INSERT INTO t SELECT * FROM t AS OF '...' WHERE id = 1` … 消した行を戻す
 - `PURGE HISTORY t [BEFORE '2026-11-01']` … 古い履歴を消す
 - 同じトランザクションの中での途中の値は残さない。値が変わらない UPDATE は版を作らない
-- 履歴は残す期間を過ぎたら消す：既定は 30 日（起動オプション `--history-retention 7d`・`SET GLOBAL hakodb_history_retention = 604800`。0 は無期限。SET GLOBAL は再起動で起動オプションの値に戻る）。表ごとに `CREATE TABLE ... HISTORY_RETENTION = 90 DAY`・`ALTER TABLE t HISTORY_RETENTION = 0 | DEFAULT`（単位は SECOND・MINUTE・HOUR・DAY・WEEK・MONTH・YEAR、省略は秒）。期間を過ぎて終わった版は `ALL VERSIONS`・`AS OF` からすぐに見えなくなり、確定のついでに少しずつ（1 秒に 1 回、64 ページずつ）消す。REPEATABLE READ で見ている時点の版は消さない
+- 履歴は残す期間を過ぎたら消す：既定は 30 日（起動オプション `--history-retention 7d`・`SET GLOBAL kurasql_history_retention = 604800`。0 は無期限。SET GLOBAL は再起動で起動オプションの値に戻る）。表ごとに `CREATE TABLE ... HISTORY_RETENTION = 90 DAY`・`ALTER TABLE t HISTORY_RETENTION = 0 | DEFAULT`（単位は SECOND・MINUTE・HOUR・DAY・WEEK・MONTH・YEAR、省略は秒）。期間を過ぎて終わった版は `ALL VERSIONS`・`AS OF` からすぐに見えなくなり、確定のついでに少しずつ（1 秒に 1 回、64 ページずつ）消す。REPEATABLE READ で見ている時点の版は消さない
 - 終わった版は表の本体とは別の「履歴の置き場」に置く（今の行を全件読むときは本体だけを読む。REPEATABLE READ の古い時点・`ALL VERSIONS`・`AS OF` は両方を読む）。前の形式のファイルで本体に残っている古い版は、期間を過ぎた版を消す見回りのついでに少しずつ移す
 - 履歴は差分で残す：主キーのある表で、更新で終わった版は「主キーと、次の版と違う列の値」だけを残し、読むときに今の版から戻す（閲覧数 +1 のような更新なら、1 行が数十バイト）。削除した行の最後の版と、主キーの無い表の版は丸ごと残す
-- 履歴の要らない表は `CREATE TABLE ... HISTORY = OFF`・`ALTER TABLE t HISTORY = OFF`（`ON` で戻す）。書き換え・削除で終わった版は、ほかのトランザクション（REPEATABLE READ で見る時点を決めているもの）が読まなくなった確定のときに消し、履歴のインデックスも持たない。`AS OF`・`ALL VERSIONS` はエラーになる。1000 行の UPDATE が 9.5 → 5.9 ミリ秒、WAL が半分以下（Linux）。MySQL と同じ使い方をする表（セッション・キャッシュ・キューなど）向け。`SHOW CREATE TABLE` には `/*!999999 HISTORY=OFF */` と出す（MySQL は読み飛ばし、hakodb は読む）
+- 履歴の要らない表は `CREATE TABLE ... HISTORY = OFF`・`ALTER TABLE t HISTORY = OFF`（`ON` で戻す）。書き換え・削除で終わった版は、ほかのトランザクション（REPEATABLE READ で見る時点を決めているもの）が読まなくなった確定のときに消し、履歴のインデックスも持たない。`AS OF`・`ALL VERSIONS` はエラーになる。1000 行の UPDATE が 9.5 → 5.9 ミリ秒、WAL が半分以下（Linux）。MySQL と同じ使い方をする表（セッション・キャッシュ・キューなど）向け。`SHOW CREATE TABLE` には `/*!999999 HISTORY=OFF */` と出す（MySQL は読み飛ばし、KuraSQL は読む）
 
 ## 速さの工夫
 

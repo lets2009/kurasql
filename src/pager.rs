@@ -927,9 +927,9 @@ impl Pager {
         }
         if &b[0..8] != MAGIC {
             if b[0..7] == MAGIC[0..7] {
-                return Err(DbError::Corrupt("古い形式の hakodb ファイルです（作り直してください）".into()));
+                return Err(DbError::Corrupt("古い形式の KuraSQL ファイルです（作り直してください）".into()));
             }
-            return Err(DbError::Corrupt("hakodb のデータファイルではありません".into()));
+            return Err(DbError::Corrupt("KuraSQL のデータファイルではありません".into()));
         }
         self.h = Header {
             page_count: get_u32(&b, 8),

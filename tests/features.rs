@@ -1,5 +1,5 @@
 //! インデックス・履歴・トランザクションのテスト
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
         let p = std::env::temp_dir().join(format!(
-            "hakodb-ftest-{}-{}.hdb",
+            "kurasql-ftest-{}-{}.hdb",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
@@ -804,10 +804,10 @@ fn tiny_buffer_pool_stays_correct() {
     db.execute("SET GLOBAL innodb_redo_log_capacity = DEFAULT").unwrap();
     assert_eq!(db.checkpoint_bytes(), 256 * 1024 * 1024);
     // まだ書いていないページをためる上限
-    assert_eq!(one(&mut db, "SELECT @@hakodb_dirty_limit"), int(db.unflushed_max() as i64 * 4096));
-    db.execute("SET GLOBAL hakodb_dirty_limit = 1073741824").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@kurasql_dirty_limit"), int(db.unflushed_max() as i64 * 4096));
+    db.execute("SET GLOBAL kurasql_dirty_limit = 1073741824").unwrap();
     assert_eq!(db.unflushed_max(), 262144);
-    db.execute("SET GLOBAL hakodb_dirty_limit = DEFAULT").unwrap();
+    db.execute("SET GLOBAL kurasql_dirty_limit = DEFAULT").unwrap();
     assert_eq!(db.unflushed_max(), 131072);
     assert_eq!(one(&mut db, "SELECT @@innodb_buffer_pool_size"), int(128 * 1024 * 1024));
     // 開き直しても同じ

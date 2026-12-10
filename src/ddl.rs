@@ -1631,7 +1631,7 @@ impl Database {
         if !t.comment.is_empty() {
             sql.push_str(&format!(" COMMENT='{}'", t.comment.replace('\'', "''")));
         }
-        // hakodb だけが読む印（MySQL は読み飛ばす）
+        // KuraSQL だけが読む印（MySQL は読み飛ばす）
         if t.no_history {
             sql.push_str(" /*!999999 HISTORY=OFF */");
         }

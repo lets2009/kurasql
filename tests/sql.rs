@@ -1,5 +1,5 @@
 //! JOIN・GROUP BY・サブクエリ・UNION・WITH・関数のテスト
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
         let p = std::env::temp_dir().join(format!(
-            "hakodb-sql-{}-{}.hdb",
+            "kurasql-sql-{}-{}.hdb",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
@@ -651,9 +651,9 @@ fn like_patterns() {
     assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'i̇st%'"), 1);
     // 完全に一致の比較・否定・パターンが行ごとに変わる
     assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s NOT LIKE 'ab%'"), 6);
-    db.execute("SET hakodb_exact_compare = 1").unwrap();
+    db.execute("SET kurasql_exact_compare = 1").unwrap();
     assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w WHERE s LIKE 'ab%'"), 2);
-    db.execute("SET hakodb_exact_compare = 0").unwrap();
+    db.execute("SET kurasql_exact_compare = 0").unwrap();
     assert_eq!(n(&mut db, "SELECT COUNT(*) FROM w a, w b WHERE a.s LIKE CONCAT(b.s, '%') AND b.s = 'ab'"), 3);
 }
 
@@ -885,7 +885,7 @@ fn rollup_row_compare_and_mysql_functions() {
         one(&mut db, "SELECT BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1)"),
         Value::Text("6ccd780c-baba-1026-9564-5b8c656024db".into())
     );
-    assert_eq!(one(&mut db, "SELECT TIMEDIFF('10:00:00', '08:30:00')"), Value::Text("01:30:00".into()).coerce(hakodb::DataType::Time).unwrap());
+    assert_eq!(one(&mut db, "SELECT TIMEDIFF('10:00:00', '08:30:00')"), Value::Text("01:30:00".into()).coerce(kurasql::DataType::Time).unwrap());
     // 0 で割る：SELECT は NULL（警告）、書き込みの値は厳格モードでエラー
     assert_eq!(one(&mut db, "SELECT 1 / 0"), Value::Null);
     assert!(err(&mut db, "INSERT INTO s VALUES (1 / 0, 1, 1)").contains("Division by 0"));
@@ -1049,10 +1049,10 @@ fn prepared_limit_placeholders() {
         ("SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?", 2),
         ("DELETE FROM t WHERE id > ? ORDER BY id LIMIT ?", 2),
     ] {
-        assert_eq!(hakodb::parse_with_params(sql).unwrap().1, n, "{sql}");
+        assert_eq!(kurasql::parse_with_params(sql).unwrap().1, n, "{sql}");
     }
     let run = |db: &mut Database, sql: &str, vals: &[Value]| -> Vec<String> {
-        let st = hakodb::parse_bound(sql, vals).unwrap().remove(0);
+        let st = kurasql::parse_bound(sql, vals).unwrap().remove(0);
         match db.execute_statement(st).unwrap() {
             Output::Rows { rows, .. } => rows.into_iter().map(|r| r[0].to_string()).collect(),
             o => panic!("{o:?}"),
@@ -1063,8 +1063,8 @@ fn prepared_limit_placeholders() {
     assert_eq!(run(&mut db, "SELECT id FROM t ORDER BY id LIMIT ?, ?", &[text("1"), int(2)]), vec!["2", "3"]);
     assert_eq!(run(&mut db, "SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?", &[Value::Real(2.0), text("3")]), vec!["4", "5"]);
     // 整数にならない値はエラー
-    assert!(hakodb::parse_bound("SELECT id FROM t LIMIT ?", &[text("x")]).is_err());
-    assert!(hakodb::parse_bound("SELECT id FROM t LIMIT ?", &[int(-1)]).is_err());
+    assert!(kurasql::parse_bound("SELECT id FROM t LIMIT ?", &[text("x")]).is_err());
+    assert!(kurasql::parse_bound("SELECT id FROM t LIMIT ?", &[int(-1)]).is_err());
     // ? でない LIMIT '2' は今までどおり構文エラー（MySQL と同じ）
     assert!(db.execute("SELECT id FROM t LIMIT '2'").is_err());
 }

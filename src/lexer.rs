@@ -47,7 +47,7 @@ pub enum Token {
     Shl,
     Shr,
     NullSafeEq,
-    /// == と !==（文字を完全に一致で比べる。hakodb 独自）
+    /// == と !==（文字を完全に一致で比べる。KuraSQL 独自）
     ExactEq,
     ExactNe,
     /// @名前（ユーザー変数）
@@ -195,7 +195,7 @@ pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
             i += 2;
             continue;
         }
-        // /*!版 ... */：MySQL の版が「版」以上なら中身を実行する（hakodb は 8.0.36 として振る舞う）
+        // /*!版 ... */：MySQL の版が「版」以上なら中身を実行する（KuraSQL は 8.0.36 として振る舞う）
         if c == '/' && at(i + 1) == '*' && at(i + 2) == '!' && !in_versioned {
             let mut j = i + 3;
             while j < n && j < i + 9 && cs[j].is_ascii_digit() {
@@ -204,7 +204,7 @@ pub fn tokenize_spans(src: &str) -> Result<(Vec<Token>, Spans)> {
             let digits: String = cs[i + 3..j].iter().collect();
             let ok = match digits.len() {
                 0 => true,
-                // 999999 は hakodb だけが読む印（MySQL は版が新しすぎて読み飛ばす。SHOW CREATE TABLE の HISTORY=OFF など）
+                // 999999 は KuraSQL だけが読む印（MySQL は版が新しすぎて読み飛ばす。SHOW CREATE TABLE の HISTORY=OFF など）
                 5 | 6 => digits.parse::<u32>().is_ok_and(|v| v <= 80036 || v == 999_999),
                 _ => false,
             };

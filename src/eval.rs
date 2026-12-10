@@ -168,7 +168,7 @@ thread_local! {
     pub static USER_VARS: RefCell<std::collections::HashMap<String, Value>> = RefCell::new(std::collections::HashMap::new());
     /// 文の実行中に出た警告（IGNORE で飛ばした行など）
     pub static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// SET hakodb_exact_compare = 1：文字の比較を完全に一致で行う（= も == と同じ）
+    /// SET kurasql_exact_compare = 1：文字の比較を完全に一致で行う（= も == と同じ）
     pub static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// INSERT・UPDATE の値を作っている（0 で割ると、厳格モードではエラー。それ以外は NULL と警告）
     pub static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -178,13 +178,18 @@ thread_local! {
 
 /// @@session.x・@@global.x の「x」だけにする
 pub fn sysvar_name(n: &str) -> String {
-    let l = n.to_ascii_lowercase();
+    let mut l = n.to_ascii_lowercase();
     for p in ["session.", "global.", "local.", "persist."] {
         if let Some(r) = l.strip_prefix(p) {
-            return r.to_string();
+            l = r.to_string();
+            break;
         }
     }
-    l
+    // 前の名前（hakodb_〜）も受け付ける（KuraSQL の前は hakodb という名前だった）
+    match l.strip_prefix("hakodb_") {
+        Some(r) => format!("kurasql_{r}"),
+        None => l,
+    }
 }
 
 /// WHERE を通るか（TRUE のときだけ通す。NULL は通さない）
@@ -650,7 +655,7 @@ pub fn exact_mode() -> bool {
 }
 
 pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
-    // hakodb_exact_compare：文字どうしの比較は、かな・大文字小文字・全角半角も区別する
+    // kurasql_exact_compare：文字どうしの比較は、かな・大文字小文字・全角半角も区別する
     if exact_mode()
         && let (Value::Text(x), Value::Text(y)) = (&a, &b)
     {
@@ -777,7 +782,7 @@ fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
                 }
             };
             // 64 ビットの符号つきを超えても、0〜18446744073709551615 に入るなら符号なしの値にする
-            // （BIGINT UNSIGNED の上の半分。hakodb は値に符号なしの印を持たないので、MySQL のように 1690 にはしない）
+            // （BIGINT UNSIGNED の上の半分。KuraSQL は値に符号なしの印を持たないので、MySQL のように 1690 にはしない）
             match r {
                 Some(v) => Ok(Value::Int(v)),
                 None => {
@@ -844,7 +849,7 @@ fn arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
     }
 }
 
-/// 完全に一致の LIKE（hakodb_exact_compare）：比べる形にしないで照らす
+/// 完全に一致の LIKE（kurasql_exact_compare）：比べる形にしないで照らす
 fn like_exact(s: &str, p: &str, esc: Option<char>) -> bool {
     with_pattern(p, esc, true, |toks| like_toks(s.chars(), toks))
 }
@@ -1943,7 +1948,7 @@ fn call(name: &str, args: &[Expr], star: bool, distinct: bool, ctx: &Ctx) -> Res
             Ok(match name {
                 "UPPER" | "UCASE" => Value::Text(s.to_uppercase()),
                 "LOWER" | "LCASE" => Value::Text(s.to_lowercase()),
-                // hakodb の LENGTH は文字数（MySQL はバイト数）。バイト数は OCTET_LENGTH
+                // KuraSQL の LENGTH は文字数（MySQL はバイト数）。バイト数は OCTET_LENGTH
                 "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => match v {
                     Value::Blob(b) => Value::Int(b.len() as i64),
                     _ => Value::Int(s.chars().count() as i64),

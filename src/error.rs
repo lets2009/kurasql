@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// hakodb のエラー。メッセージは日本語で返す。
+/// KuraSQL のエラー。メッセージは日本語で返す。
 #[derive(Debug)]
 pub enum DbError {
     /// ファイルの読み書きに失敗した

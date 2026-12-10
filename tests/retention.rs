@@ -1,13 +1,13 @@
-//! 履歴を残す期間（HISTORY_RETENTION・hakodb_history_retention）。
+//! 履歴を残す期間（HISTORY_RETENTION・kurasql_history_retention）。
 //! 既定の期間はプロセス全体の値なので、このファイルのテストは 1 つにまとめる（並んで走らせない）
-use hakodb::{Database, Output, Session};
+use kurasql::{Database, Output, Session};
 use std::path::PathBuf;
 use std::time::Duration;
 
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-rt-{}.hdb", std::process::id()));
+        let p = std::env::temp_dir().join(format!("kurasql-rt-{}.hdb", std::process::id()));
         let t = TempFile(p);
         t.clean();
         t
@@ -40,11 +40,11 @@ fn retention_hides_and_purges_old_versions() {
     let f = TempFile::new();
     let mut db = Database::open(&f.0).unwrap();
     // 既定の期間の変数
-    assert_eq!(one(&mut db, "SELECT @@hakodb_history_retention"), (30 * 86400).to_string());
-    db.execute("SET GLOBAL hakodb_history_retention = '12h'").unwrap();
-    assert_eq!(one(&mut db, "SELECT @@hakodb_history_retention"), "43200");
-    db.execute("SET GLOBAL hakodb_history_retention = DEFAULT").unwrap();
-    assert_eq!(one(&mut db, "SELECT @@hakodb_history_retention"), "2592000");
+    assert_eq!(one(&mut db, "SELECT @@kurasql_history_retention"), (30 * 86400).to_string());
+    db.execute("SET GLOBAL kurasql_history_retention = '12h'").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@kurasql_history_retention"), "43200");
+    db.execute("SET GLOBAL kurasql_history_retention = DEFAULT").unwrap();
+    assert_eq!(one(&mut db, "SELECT @@kurasql_history_retention"), "2592000");
 
     // 表ごとの期間：2 秒
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT, body VARCHAR(3000)) HISTORY_RETENTION = 2 SECOND").unwrap();

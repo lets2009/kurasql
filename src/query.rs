@@ -78,7 +78,7 @@ impl SubRunner for Runner<'_> {
 }
 
 /// 相関サブクエリの結果を使い回すときのキー。文字はそのままも含める
-/// （== や hakodb_exact_compare では「りんご」と「リンゴ」で結果が違うため）
+/// （== や kurasql_exact_compare では「りんご」と「リンゴ」で結果が違うため）
 fn cache_key(vals: &[Value]) -> Vec<u8> {
     let mut k = key_of(vals);
     for v in vals {
@@ -644,7 +644,7 @@ fn join_into(
         if let Expr::Binary { op: op @ (BinaryOp::Eq | BinaryOp::ExactEq), left: a, right: b } = &c
             && !c.has_subquery()
         {
-            // == と、hakodb_exact_compare の = は、ハッシュで候補を絞り、完全に一致かは残りの条件で確かめる
+            // == と、kurasql_exact_compare の = は、ハッシュで候補を絞り、完全に一致かは残りの条件で確かめる
             let exact = *op == BinaryOp::ExactEq || crate::eval::exact_mode();
             let (mut ai, mut bi) = (Vec::new(), Vec::new());
             col_refs(a, &combined, &mut ai)?;

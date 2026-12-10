@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hakodb 管理画面</title>
+<title>KuraSQL 管理画面</title>
 <style>
 :root {
   --bg: #f6f7f9; --panel: #ffffff; --ink: #1d232b; --sub: #66707c; --line: #e2e5ea;
@@ -101,8 +101,8 @@ tr:hover td { background: var(--soft); }
 
 <div id="login">
   <form id="loginform" autocomplete="on">
-    <h1>hakodb 管理画面</h1>
-    <p>hakodb のユーザー名とパスワードでログインします。</p>
+    <h1>KuraSQL 管理画面</h1>
+    <p>KuraSQL のユーザー名とパスワードでログインします。</p>
     <input id="user" name="username" placeholder="ユーザー名" autocomplete="username" required>
     <input id="pw" name="password" type="password" placeholder="パスワード" autocomplete="current-password">
     <div class="err" id="loginerr"></div>
@@ -112,7 +112,7 @@ tr:hover td { background: var(--soft); }
 
 <div id="app" class="hidden">
   <header>
-    <span class="logo">hakodb</span>
+    <span class="logo">kurasql</span>
     <span class="db" id="dbname"></span>
     <span class="badge txn hidden" id="txn">トランザクション中</span>
     <span class="spacer"></span>
@@ -147,7 +147,7 @@ const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
 async function api(path, body) {
-  const opt = { method: body ? "POST" : "GET", headers: { "X-Hakodb": "1" }, credentials: "same-origin" };
+  const opt = { method: body ? "POST" : "GET", headers: { "X-KuraSQL": "1" }, credentials: "same-origin" };
   if (body) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
   const r = await fetch(path, opt);
   const j = await r.json().catch(() => ({ error: "応答を読めません" }));
@@ -185,7 +185,7 @@ async function loadTables() {
 }
 
 // ---------- 実行 ----------
-const HKEY = "hakodb_history";
+const HKEY = "kurasql_history";
 function history() { try { return JSON.parse(localStorage.getItem(HKEY) || "[]"); } catch { return []; } }
 function remember(t) {
   try { const h = [t, ...history().filter((x) => x !== t)].slice(0, 8); localStorage.setItem(HKEY, JSON.stringify(h)); } catch {}

@@ -1,5 +1,5 @@
 //! 試験用の大きな表を作る：cargo run --release --example mkbig -- ファイル 行数
-use hakodb::Database;
+use kurasql::Database;
 
 fn main() {
     let mut a = std::env::args().skip(1);

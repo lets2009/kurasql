@@ -401,7 +401,7 @@ impl Database {
         Ok(())
     }
 
-    /// 期間（HISTORY_RETENTION・hakodb_history_retention）を過ぎて終わった版を少しずつ消す。
+    /// 期間（HISTORY_RETENTION・kurasql_history_retention）を過ぎて終わった版を少しずつ消す。
     /// 確定のついでに 1 秒に 1 回、表の本体のページを順に PURGE_PAGES ページずつ見る。
     /// ほかの接続が見る時点（REPEATABLE READ）より後に終わった版は消さない
     fn purge_expired(&mut self, now: i64) -> Result<()> {

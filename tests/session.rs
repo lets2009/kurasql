@@ -1,5 +1,5 @@
 //! UPSERT・SET と変数・SAVEPOINT・USE・information_schema のテスト
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,7 +8,7 @@ static N: AtomicUsize = AtomicUsize::new(0);
 struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
-        let p = std::env::temp_dir().join(format!("hakodb-sess-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!("kurasql-sess-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&p);
         TempFile(p)
     }
@@ -128,7 +128,7 @@ fn variables() {
     ok(&mut db, "SET @m = (SELECT MAX(x) FROM t)");
     assert_eq!(s(&mut db, "SELECT COUNT(*) FROM t WHERE x < @m"), "2");
     // システム変数
-    assert!(s(&mut db, "SELECT @@version").contains("hakodb"));
+    assert!(s(&mut db, "SELECT @@version").contains("kurasql"));
     assert_eq!(s(&mut db, "SELECT @@session.autocommit"), "1");
     assert_eq!(s(&mut db, "SELECT @@max_allowed_packet"), "67108864");
     ok(&mut db, "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");

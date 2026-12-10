@@ -1,11 +1,11 @@
 //! 表の本体のページのつながりが、ファイルの中でどう並んでいるかを数える（調べ物用）
 //!   cargo run --release --example chainstat ファイル 表
-use hakodb::pager::{get_u32, Pager};
+use kurasql::pager::{get_u32, Pager};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let mut p = Pager::open(&a[1]).unwrap();
-    let cat = hakodb::catalog::Catalog::load(&mut p).unwrap();
+    let cat = kurasql::catalog::Catalog::load(&mut p).unwrap();
     let t = &cat.tables[cat.find(&a[2]).unwrap()];
     let (mut pid, mut n, mut back, mut jumps) = (t.first_page, 0u64, 0u64, 0u64);
     let mut hist = [0u64; 8];

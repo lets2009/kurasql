@@ -8,7 +8,7 @@ use crate::value::{DataType, Value};
 use crate::{Database, Output};
 use std::collections::HashMap;
 
-pub const SERVER_VERSION: &str = concat!("8.0.36-hakodb-", env!("CARGO_PKG_VERSION"));
+pub const SERVER_VERSION: &str = concat!("8.0.36-kurasql-", env!("CARGO_PKG_VERSION"));
 
 fn t(s: &str) -> Value {
     Value::Text(s.to_string())
@@ -42,7 +42,7 @@ fn static_variables() -> &'static HashMap<String, Value> {
             m.insert(k.to_string(), v);
         };
         put("version", t(SERVER_VERSION));
-        put("version_comment", t("hakodb（自作のデータベース）"));
+        put("version_comment", t("KuraSQL（自作のデータベース）"));
         put("version_compile_os", t(std::env::consts::OS));
         put("version_compile_machine", t(std::env::consts::ARCH));
         put("auto_increment_increment", Value::Int(1));
@@ -74,7 +74,7 @@ fn static_variables() -> &'static HashMap<String, Value> {
         put("lock_wait_timeout", Value::Int(50));
         put("max_connections", Value::Int(151));
         put("have_ssl", t("DISABLED"));
-        put("license", t("hakodb"));
+        put("license", t("kurasql"));
         put("init_connect", t(""));
         put("performance_schema", Value::Int(0));
         put("query_cache_size", Value::Int(0));
@@ -82,7 +82,7 @@ fn static_variables() -> &'static HashMap<String, Value> {
         put("sql_select_limit", Value::Int(i64::MAX));
         put("sql_auto_is_null", Value::Int(0));
         put("unique_checks", Value::Int(1));
-        // MySQL の道具が見る値（中身は hakodb の保存方式。InnoDB として見せる）
+        // MySQL の道具が見る値（中身は KuraSQL の保存方式。InnoDB として見せる）
         put("default_storage_engine", t("InnoDB"));
         put("storage_engine", t("InnoDB"));
         put("explicit_defaults_for_timestamp", Value::Int(1));
@@ -129,8 +129,8 @@ pub(crate) fn sys_var(key: &str) -> Option<Value> {
 
 /// 接続ごとに変わるシステム変数の名前（SHOW VARIABLES 用）
 const DYN_KEYS: &[&str] = &[
-    "autocommit", "foreign_key_checks", "hakodb_exact_compare", "last_insert_id", "identity", "database", "pseudo_thread_id",
-    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "innodb_redo_log_capacity", "hakodb_dirty_limit", "hakodb_history_retention", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
+    "autocommit", "foreign_key_checks", "kurasql_exact_compare", "last_insert_id", "identity", "database", "pseudo_thread_id",
+    "innodb_flush_log_at_trx_commit", "innodb_buffer_pool_size", "innodb_redo_log_capacity", "kurasql_dirty_limit", "kurasql_history_retention", "current_user", "in_transaction", "transaction_isolation", "tx_isolation",
 ];
 
 /// 文ごとに控える、接続ごとのシステム変数の元
@@ -164,15 +164,15 @@ impl DynVars {
         Some(match key {
             "autocommit" => Value::Int(self.autocommit as i64),
             "foreign_key_checks" => Value::Int(self.fk_checks as i64),
-            "hakodb_exact_compare" => Value::Int(self.exact as i64),
+            "kurasql_exact_compare" => Value::Int(self.exact as i64),
             "last_insert_id" | "identity" => Value::Int(self.last_insert_id),
             "database" => t(&self.database),
             "pseudo_thread_id" => Value::Int(self.conn_id as i64),
             "innodb_flush_log_at_trx_commit" => Value::Int(self.sync_mode as i64),
             "innodb_buffer_pool_size" => Value::Int(self.pool_bytes as i64),
             "innodb_redo_log_capacity" => Value::Int(self.redo_bytes as i64),
-            "hakodb_dirty_limit" => Value::Int(self.dirty_bytes as i64),
-            "hakodb_history_retention" => Value::Int(crate::txn::HISTORY_RETENTION.load(std::sync::atomic::Ordering::Relaxed)),
+            "kurasql_dirty_limit" => Value::Int(self.dirty_bytes as i64),
+            "kurasql_history_retention" => Value::Int(crate::txn::HISTORY_RETENTION.load(std::sync::atomic::Ordering::Relaxed)),
             "current_user" => t(&self.login),
             "session_user" => t(&self.client),
             "in_transaction" => Value::Int(self.in_txn as i64),
@@ -246,9 +246,9 @@ impl Database {
         v.push(("Innodb_buffer_pool_reads".into(), miss.to_string()));
         v.push(("Innodb_page_size".into(), crate::pager::PAGE_SIZE.to_string()));
         let (cache, unflushed, old) = self.pager.memory_pages();
-        v.push(("Hakodb_cache_pages".into(), cache.to_string()));
-        v.push(("Hakodb_unflushed_pages".into(), unflushed.to_string()));
-        v.push(("Hakodb_old_version_pages".into(), old.to_string()));
+        v.push(("Kurasql_cache_pages".into(), cache.to_string()));
+        v.push(("Kurasql_unflushed_pages".into(), unflushed.to_string()));
+        v.push(("Kurasql_old_version_pages".into(), old.to_string()));
         v.push(("Innodb_buffer_pool_pages_flushed".into(), crate::pager::PAGES_FLUSHED.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.push(("Innodb_os_log_written".into(), crate::pager::LOG_WRITTEN.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.sort();
@@ -286,7 +286,7 @@ impl Database {
                     let key = sysvar_name(&n);
                     let is_default = matches!(&v, Value::Text(s) if s.eq_ignore_ascii_case("DEFAULT"));
                     match key.as_str() {
-                        "hakodb_exact_compare" => {
+                        "kurasql_exact_compare" => {
                             self.session.exact_compare = !is_default
                                 && on_off(&v).ok_or_else(|| DbError::Exec(format!("{key} には 0 か 1（ON・OFF）を指定してください")))?;
                             crate::eval::EXACT.with(|e| e.set(self.session.exact_compare));
@@ -323,7 +323,7 @@ impl Database {
                         "names" => {
                             let cs = v.to_string().to_ascii_lowercase();
                             if !matches!(cs.as_str(), "utf8mb4" | "utf8" | "utf8mb3" | "ascii" | "binary" | "default") {
-                                return exec_err(format!("文字コード {cs} は使えません（hakodb は utf8mb4 だけです）"));
+                                return exec_err(format!("文字コード {cs} は使えません（KuraSQL は utf8mb4 だけです）"));
                             }
                             for k in ["character_set_client", "character_set_connection", "character_set_results"] {
                                 self.session.sys_vars.insert(k.into(), t("utf8mb4"));
@@ -343,7 +343,7 @@ impl Database {
                             }
                             self.pager.pool().set_bytes(bytes as usize);
                         }
-                        "hakodb_history_retention" => {
+                        "kurasql_history_retention" => {
                             // 終わった版を残す既定の期間（秒。0 は無期限）。プロセス全体（MySQL の SET GLOBAL と同じく再起動で戻る）
                             let secs = if is_default {
                                 30 * 86_400
@@ -352,27 +352,27 @@ impl Database {
                                     Some(Value::Int(i)) if i >= 0 => i,
                                     _ => match crate::txn::parse_retention(&v.to_string()) {
                                         Some(i) => i,
-                                        None => return exec_err("hakodb_history_retention には秒数（0 は無期限。'30d' のようにも書ける）を指定してください"),
+                                        None => return exec_err("kurasql_history_retention には秒数（0 は無期限。'30d' のようにも書ける）を指定してください"),
                                     },
                                 }
                             };
                             if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
-                                return exec_err("権限がありません：hakodb_history_retention を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                                return exec_err("権限がありません：kurasql_history_retention を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
                             }
                             crate::txn::HISTORY_RETENTION.store(secs, std::sync::atomic::Ordering::Relaxed);
                         }
-                        "hakodb_dirty_limit" => {
+                        "kurasql_dirty_limit" => {
                             // 本体にまだ書いていないページを、ここまでためてから書く（バイト）
                             let bytes = if is_default {
                                 (crate::pager::UNFLUSHED_MAX * crate::pager::PAGE_SIZE) as i64
                             } else {
                                 match v.clone().coerce(DataType::Int) {
                                     Some(Value::Int(i)) if i >= 8 * 1024 * 1024 => i,
-                                    _ => return exec_err("hakodb_dirty_limit にはバイト数（8MB 以上）を指定してください"),
+                                    _ => return exec_err("kurasql_dirty_limit にはバイト数（8MB 以上）を指定してください"),
                                 }
                             };
                             if self.session.user.is_some() && !self.has_priv("SUPER", None) && !self.has_priv("SYSTEM_VARIABLES_ADMIN", None) {
-                                return exec_err("権限がありません：hakodb_dirty_limit を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
+                                return exec_err("権限がありません：kurasql_dirty_limit を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
                             }
                             self.pager.set_unflushed_max(bytes as usize / crate::pager::PAGE_SIZE);
                         }
@@ -752,7 +752,7 @@ impl Database {
                 }
                 cols(&["CONSTRAINT_CATALOG", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME", "CHECK_CLAUSE"])
             }
-            // hakodb には無いものは空で返す
+            // KuraSQL には無いものは空で返す
             "views" => {
                 for v in self.catalog.views.iter().filter(|v| self.can_see(&v.name)) {
                     rows.push(vec![def.clone(), db.clone(), t(&v.name), t(&v.sql), t("NONE"), t("NO"), t("root@localhost"), t("DEFINER")]);
@@ -799,7 +799,7 @@ impl Database {
                 cols(&["COLLATION_NAME", "CHARACTER_SET_NAME", "ID", "IS_DEFAULT", "IS_COMPILED", "SORTLEN", "PAD_ATTRIBUTE"])
             }
             "engines" => {
-                rows.push(vec![t("InnoDB"), t("DEFAULT"), t("hakodb の保存方式（MySQL の道具のため InnoDB として見せる）"), t("YES"), t("NO"), t("YES")]);
+                rows.push(vec![t("InnoDB"), t("DEFAULT"), t("KuraSQL の保存方式（MySQL の道具のため InnoDB として見せる）"), t("YES"), t("NO"), t("YES")]);
                 cols(&["ENGINE", "SUPPORT", "COMMENT", "TRANSACTIONS", "XA", "SAVEPOINTS"])
             }
             // performance_schema（状態と変数だけ）

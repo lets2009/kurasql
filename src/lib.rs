@@ -1,8 +1,8 @@
-//! hakodb：自作のリレーショナルデータベース
+//! KuraSQL：自作のリレーショナルデータベース
 //!
 //! 使い方：
 //! ```no_run
-//! let mut db = hakodb::Database::open("data.hdb").unwrap();
+//! let mut db = kurasql::Database::open("data.hdb").unwrap();
 //! db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").unwrap();
 //! ```
 pub mod ast;
@@ -103,7 +103,7 @@ pub struct Session {
     pub seen: u64,
     /// 接続の番号（サーバーが付ける。通知の「自分の変更か」に使う）
     pub conn_id: u32,
-    /// SET hakodb_exact_compare = 1：文字の = なども完全に一致で比べる
+    /// SET kurasql_exact_compare = 1：文字の = なども完全に一致で比べる
     pub exact_compare: bool,
     /// 実行中の文を止める印（0 = なし、1 = KILL QUERY、2 = KILL CONNECTION）。ほかの接続から立てる
     pub interrupt: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -236,7 +236,7 @@ impl Database {
     /// データファイルを開く（無ければ作る）。前回落ちていたら直してから開く。
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         let path = path.as_ref();
-        let db_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "hakodb".into());
+        let db_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "kurasql".into());
         let mut pager = pager::Pager::open(path)?;
         let catalog: CatRef = catalog::Catalog::load(&mut pager)?.into();
         let mut store = sequence::SeqStore::open(Some(sequence::file_for(path)))?;

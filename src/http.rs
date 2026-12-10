@@ -1,4 +1,4 @@
-//! 管理画面（ブラウザから使う）：hakodb serve --http 8080
+//! 管理画面（ブラウザから使う）：KuraSQL serve --http 8080
 //!
 //! 外部のライブラリを使わずに HTTP/1.1 を話す。画面は 1 枚の HTML（admin.html）で、
 //! 中身は JSON の API（/api/...）で取る。
@@ -7,7 +7,7 @@
 //!   GET  /api/changes ?wait=秒          → 変更の通知（来るまで待つ）
 //!   POST /api/logout
 //! 安全のため：既定は 127.0.0.1 だけ。ほかのマシンから開くときは HTTPS。書き換えの要求には
-//! X-Hakodb ヘッダーを必須にし、クッキーは HttpOnly・SameSite=Strict。
+//! X-KuraSQL ヘッダーを必須にし、クッキーは HttpOnly・SameSite=Strict。
 use crate::error::DbError;
 use crate::server::Shared;
 use crate::value::Value;
@@ -130,7 +130,7 @@ fn err_json(msg: &str) -> Json {
 }
 
 fn cookie_sid(req: &Req) -> Option<String> {
-    req.headers.get("cookie")?.split(';').find_map(|c| c.trim().strip_prefix("hakodb_sid=").map(|v| v.to_string()))
+    req.headers.get("cookie")?.split(';').find_map(|c| c.trim().strip_prefix("kurasql_sid=").map(|v| v.to_string()))
 }
 
 fn body_json(req: &Req) -> Option<Json> {
@@ -244,8 +244,8 @@ fn handle<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, peer: &str) ->
         }
         ("GET", "/favicon.ico") => respond(s, "204 No Content", "text/plain", b"", &[]),
         (m, p) if p.starts_with("/api/") => {
-            // 書き換えの要求は、画面から送った印（X-Hakodb）が無ければ断る（ほかのサイトからの成りすまし対策）
-            if m == "POST" && req.headers.get("x-hakodb").map(|v| v.as_str()) != Some("1") {
+            // 書き換えの要求は、画面から送った印（X-KuraSQL）が無ければ断る（ほかのサイトからの成りすまし対策）
+            if m == "POST" && req.headers.get("x-kurasql").map(|v| v.as_str()) != Some("1") {
                 return json_resp(s, "403 Forbidden", err_json("画面からの要求ではありません"), &[]);
             }
             api(s, sh, ss, &req, peer)
@@ -286,7 +286,7 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
         let sid: String = crate::server::random_hex(24);
         let db_name = sh.db.lock().unwrap_or_else(|e| e.into_inner()).database_name().to_string();
         ss.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.clone(), WebSession { session: Some(session), watch: Some(watch), user: user.clone(), last: Instant::now() });
-        let cookie = format!("Set-Cookie: hakodb_sid={sid}; HttpOnly; SameSite=Strict; Path=/");
+        let cookie = format!("Set-Cookie: kurasql_sid={sid}; HttpOnly; SameSite=Strict; Path=/");
         return json_resp(s, "200 OK", Json::Obj(vec![("user".into(), Json::Str(user)), ("database".into(), Json::Str(db_name))]), &[cookie]);
     }
     // ログインしているかの確かめ（画面を開いたとき）は、していなくても 200 で返す
@@ -323,7 +323,7 @@ fn api<S: Read + Write>(s: &mut S, sh: &Shared, ss: &Sessions, req: &Req, peer: 
         ("POST", "/api/logout") => {
             let _ = with_db(sh, &mut se, |db| db.abandon_transaction());
             ss.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
-            json_resp(s, "200 OK", Json::obj(vec![("ok".into(), Json::Bool(true))]), &["Set-Cookie: hakodb_sid=; Max-Age=0; Path=/".into()])
+            json_resp(s, "200 OK", Json::obj(vec![("ok".into(), Json::Bool(true))]), &["Set-Cookie: kurasql_sid=; Max-Age=0; Path=/".into()])
         }
         ("GET", "/api/me") => {
             let db_name = sh.db.lock().unwrap_or_else(|e| e.into_inner()).database_name().to_string();

@@ -1,6 +1,6 @@
 //! 1 つの SQL を繰り返し流す（sample などで重いところを見る用）
 //!   cargo run --release --example prof -- 秒数 "SQL（{i} は回数に置き換え）"
-use hakodb::Database;
+use kurasql::Database;
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -8,7 +8,7 @@ fn main() {
     let secs: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(5.0);
     let sql = args.next().unwrap_or_else(|| "SELECT COUNT(*) FROM item WHERE price < 100".into());
     let n = 100_000;
-    let dir = std::env::temp_dir().join(format!("hakodb-prof-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kurasql-prof-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Database::open(dir.join("p.hdb")).unwrap();
     db.set_flush_log_at_trx_commit(2).unwrap();

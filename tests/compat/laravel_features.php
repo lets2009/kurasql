@@ -1,5 +1,5 @@
 <?php
-// Laravel の色々な機能を流し、結果を 1 行ずつ出す（hakodb と MySQL で突き合わせる用）
+// Laravel の色々な機能を流し、結果を 1 行ずつ出す（KuraSQL と MySQL で突き合わせる用）
 require getenv('LARAVEL_DIR') . '/vendor/autoload.php';
 $app = require getenv('LARAVEL_DIR') . '/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();

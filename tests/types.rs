@@ -1,5 +1,5 @@
 //! 型（DATE・DECIMAL・JSON・ENUM・BLOB など）と関数・演算子のテスト
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
         let p = std::env::temp_dir().join(format!(
-            "hakodb-types-{}-{}.hdb",
+            "kurasql-types-{}-{}.hdb",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
@@ -99,15 +99,15 @@ fn expressions() {
         // 文字の関数
         ("SUBSTRING_INDEX('a.b.c', '.', 2)", "a.b"),
         ("SUBSTRING_INDEX('a.b.c', '.', -1)", "c"),
-        ("SUBSTRING('hakodb' FROM 2 FOR 3)", "ako"),
+        ("SUBSTRING('kurasql' FROM 2 FOR 3)", "ura"),
         ("TRIM(LEADING '0' FROM '00123')", "123"),
         ("POSITION('b' IN 'abc')", "2"),
         ("FIELD('b', 'a', 'b', 'c')", "2"),
         ("FIND_IN_SET('b', 'a,b,c')", "2"),
         ("ELT(2, 'x', 'y')", "y"),
         ("HEX('AB')", "4142"),
-        ("TO_BASE64('hakodb')", "aGFrb2Ri"),
-        ("CAST(FROM_BASE64('aGFrb2Ri') AS CHAR)", "hakodb"),
+        ("TO_BASE64('kurasql')", "a3VyYXNxbA=="),
+        ("CAST(FROM_BASE64('a3VyYXNxbA==') AS CHAR)", "kurasql"),
         ("INSERT('abcdef', 2, 3, 'XY')", "aXYef"),
         ("LENGTH(UUID())", "36"),
         // MySQL にあって足したもの
@@ -427,11 +427,11 @@ fn exact_compare_setting() {
          CREATE TABLE q (name VARCHAR(20)); INSERT INTO q VALUES ('リンゴ'), ('ringo');",
     )
     .unwrap();
-    assert_eq!(r(&mut db, "SELECT @@hakodb_exact_compare, 'カ' = 'か'"), ["0|TRUE"]);
-    db.execute("SET hakodb_exact_compare = ON").unwrap();
+    assert_eq!(r(&mut db, "SELECT @@kurasql_exact_compare, 'カ' = 'か'"), ["0|TRUE"]);
+    db.execute("SET kurasql_exact_compare = ON").unwrap();
     // = <> IN LIKE <=> ANY も完全に一致で比べる。数は今までどおり
     assert_eq!(
-        r(&mut db, "SELECT @@hakodb_exact_compare, 'カ' = 'か', 'カ' <> 'か', 'a' IN ('A', 'b'), 'ABC' LIKE 'a%', 'カ' <=> 'か', 1 = 1.0, 'カ' = 'カ'"),
+        r(&mut db, "SELECT @@kurasql_exact_compare, 'カ' = 'か', 'カ' <> 'か', 'a' IN ('A', 'b'), 'ABC' LIKE 'a%', 'カ' <=> 'か', 1 = 1.0, 'カ' = 'カ'"),
         ["1|FALSE|TRUE|FALSE|FALSE|FALSE|TRUE|TRUE"]
     );
     // インデックス・結合・サブクエリ・UPDATE でも（候補を取ってから確かめる）
@@ -443,7 +443,7 @@ fn exact_compare_setting() {
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'x'"), ["3"]);
     // 一意・GROUP BY は表の決まりなので変わらない
     assert_eq!(r(&mut db, "SELECT COUNT(*) FROM (SELECT name FROM q UNION SELECT 'りんご') t"), ["2"]);
-    db.execute("SET hakodb_exact_compare = 0").unwrap();
+    db.execute("SET kurasql_exact_compare = 0").unwrap();
     // 設定なしでも、相関サブクエリの == は行ごとに正しく比べる
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE q.name == p.name) ORDER BY id"), ["2", "5"]);
     assert_eq!(r(&mut db, "SELECT id FROM p WHERE name = 'リンゴ' ORDER BY id"), ["1", "2"]);
@@ -530,7 +530,7 @@ fn headers_are_written_text_and_origins_follow_the_table() {
     assert_eq!(columns, vec!["count(*)", "1+1", "1 + 1", "あ", "vc", "(id)"]);
     // 列の元：表の列そのものなら定義が分かる
     db.execute("SELECT *, id AS x, id + 1 FROM t").unwrap();
-    let o = hakodb::resultmeta::take_result_origins();
+    let o = kurasql::resultmeta::take_result_origins();
     assert_eq!(o.len(), 5);
     let id = o[0].as_ref().unwrap();
     assert!(id.primary_key && id.auto_increment && id.not_null && id.info.unsigned);
@@ -551,7 +551,7 @@ fn temporal_expression_fsp() {
     db.execute("INSERT INTO f VALUES (1, '2026-01-02 03:04:05', '2026-01-02 03:04:05.123456', '03:04:05.9876', '2026-01-02 03:04:05.5')").unwrap();
     let fsps = |db: &mut Database, sql: &str| -> Vec<Option<u8>> {
         db.execute(sql).unwrap();
-        hakodb::resultmeta::take_result_origins().into_iter().map(|o| o.map(|o| o.info.fsp)).collect()
+        kurasql::resultmeta::take_result_origins().into_iter().map(|o| o.map(|o| o.info.fsp)).collect()
     };
     assert_eq!(fsps(&mut db, "SELECT MAX(b), MIN(c) FROM f"), vec![Some(3), Some(2)]);
     assert_eq!(
@@ -562,9 +562,9 @@ fn temporal_expression_fsp() {
     assert_eq!(fsps(&mut db, "SELECT id + 1, CONCAT(b) FROM f"), vec![None, None]);
     // 桁数ちょうどの文字にする
     let v = rows(&mut db, "SELECT b, c FROM f").remove(0);
-    assert_eq!(hakodb::value::temporal_text(&v[0], 3).as_deref(), Some("2026-01-02 03:04:05.123"));
-    assert_eq!(hakodb::value::temporal_text(&v[0], 0).as_deref(), Some("2026-01-02 03:04:05"));
-    assert_eq!(hakodb::value::temporal_text(&v[1], 2).as_deref(), Some("03:04:05.99"));
+    assert_eq!(kurasql::value::temporal_text(&v[0], 3).as_deref(), Some("2026-01-02 03:04:05.123"));
+    assert_eq!(kurasql::value::temporal_text(&v[0], 0).as_deref(), Some("2026-01-02 03:04:05"));
+    assert_eq!(kurasql::value::temporal_text(&v[1], 2).as_deref(), Some("03:04:05.99"));
     // NULL を許す TIMESTAMP は NULL と書く（MySQL と同じ）
     assert!(rows(&mut db, "SHOW CREATE TABLE f")[0][1].to_string().contains("`d` timestamp(6) NULL DEFAULT NULL"));
 }

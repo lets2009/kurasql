@@ -1,4 +1,4 @@
-use hakodb::{Database, Output, Value};
+use kurasql::{Database, Output, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ struct TempFile(PathBuf);
 impl TempFile {
     fn new() -> TempFile {
         let p = std::env::temp_dir().join(format!(
-            "hakodb-test-{}-{}.hdb",
+            "kurasql-test-{}-{}.hdb",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
@@ -207,7 +207,7 @@ fn errors_are_japanese() {
 }
 
 #[test]
-fn rejects_non_hakodb_file() {
+fn rejects_non_kurasql_file() {
     let f = TempFile::new();
     std::fs::write(&f.0, vec![1u8; 4096]).unwrap();
     assert!(Database::open(&f.0).is_err());
