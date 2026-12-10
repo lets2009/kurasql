@@ -309,4 +309,8 @@ UNLISTEN;                        -- 全部やめる（UNLISTEN orders で 1 つ�
 
 ## ライセンス
 
-Apache License 2.0（[LICENSE](LICENSE)）。Copyright 2026 株式会社マイレージテクノ
+MIT License（[LICENSE-MIT](LICENSE-MIT)）と Apache License 2.0（[LICENSE-APACHE](LICENSE-APACHE)）の、どちらか好きなほうを選んで使える（Rust でよく使われる形）。Copyright 2026 株式会社マイレージテクノ
+
+送ってもらった変更（プルリクエストなど）は、特に断りが無ければ、この 2 つのライセンスの両方で受け取る。
+
+*Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work shall be dual licensed as above, without any additional terms or conditions.*
