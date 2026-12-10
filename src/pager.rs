@@ -77,6 +77,10 @@ pub const CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 const WAL_END: &[u8; 8] = b"COMMIT!!";
 /// 書き手の手元に置くページの上限（64MB）。超えたら変更していないページを捨てる（バッファプールから読み直せる）
 const CACHE_MAX: usize = 16384;
+/// 読み手（トランザクションの外の読み取りの文ごとに作る）の手元のページの上限（4MB）。
+/// 読み手はページを書き換えないので、捨ててもバッファプールから読み直せる。
+/// 書き手と同じ 64MB にしていると、同時に大きな表を読む文の数だけ積み上がる（9 本で 700MB を超えた）
+const READER_CACHE_MAX: usize = 1024;
 /// 本体にまだ書いていないページがこれを超えたら書く（512MB。バッファプールと中身を共有するので、メモリは二重にならない）。
 /// 大きい索引にばらばらにキーを入れるとき、同じ葉を何度も書き出さないように大きめにする
 /// （1 千万行・ばらばらな索引 2 本の読み込みで、256MB 980 秒 → 512MB 461 秒 → 1GB 365 秒）
@@ -324,6 +328,8 @@ pub struct Pager {
     io_lock: Option<Arc<RwLock<()>>>,
     wal_path: PathBuf,
     cache: HashMap<PageId, Box<PageBuf>>,
+    /// 手元に置くページの上限（書き手は CACHE_MAX、読み手は READER_CACHE_MAX）
+    cache_max: usize,
     dirty: HashSet<PageId>,
     h: Header,
     header_dirty: bool,
@@ -430,6 +436,7 @@ impl Pager {
             io_lock: None,
             wal_path: PathBuf::from(wal),
             cache: HashMap::default(),
+            cache_max: CACHE_MAX,
             dirty: HashSet::default(),
             h: Header {
                 page_count: 1,
@@ -999,7 +1006,7 @@ impl Pager {
 
     /// 手元のページが多すぎたら、変更していないページを捨てる（バッファプールから読み直せる）
     fn trim_cache(&mut self) {
-        if self.cache.len() >= CACHE_MAX {
+        if self.cache.len() >= self.cache_max {
             let dirty = &self.dirty;
             self.cache.retain(|k, _| dirty.contains(k));
         }
@@ -1036,6 +1043,7 @@ impl Pager {
             io_lock: None,
             wal_path: PathBuf::new(),
             cache: HashMap::default(),
+            cache_max: READER_CACHE_MAX,
             dirty: HashSet::default(),
             h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0, pending: 0, ext: [Ext::default(); EXT_SLOTS] },
             header_dirty: false,
