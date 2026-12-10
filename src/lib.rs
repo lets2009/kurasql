@@ -25,7 +25,8 @@ pub mod pager;
 pub mod parser;
 mod regex;
 pub mod server;
-pub(crate) mod sha;
+#[doc(hidden)]
+pub mod sha;
 pub mod time;
 mod sys;
 pub mod value;

@@ -25,17 +25,8 @@ fn start_with(cfg: ServerConfig) -> (u16, PathBuf) {
 }
 
 fn sha256(d: &[u8]) -> Vec<u8> {
-    // テスト側は外部の道具を使わずに、OS の shasum で計算する
-    let mut c = std::process::Command::new("shasum")
-        .args(["-a", "256"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    c.stdin.take().unwrap().write_all(d).unwrap();
-    let out = c.wait_with_output().unwrap();
-    let h = String::from_utf8(out.stdout).unwrap();
-    (0..32).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap()).collect()
+    // KuraSQL の中の実装を使う（Windows には shasum が無い）
+    kurasql::sha::sha256(d).to_vec()
 }
 
 /// 最小限の MySQL クライアント
