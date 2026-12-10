@@ -4,6 +4,8 @@ Rust で一から作る、MySQL と同じように使えるリレーショナル
 
 *A relational database written from scratch in Rust. It speaks the MySQL protocol and SQL, so MySQL clients, drivers and ORMs (Django, Rails, Laravel, WordPress) work as-is. It keeps row history and lets you query the past with `AS OF`. Documentation is in Japanese.*
 
+**紹介とインストールの手順：https://lets2009.github.io/kurasql/** （Mac・Windows・Linux のバイナリは [Releases](https://github.com/lets2009/kurasql/releases)、Docker は `ghcr.io/lets2009/kurasql`）
+
 外部のライブラリは、TLS（rustls・rcgen）、メモリの割り当て（mimalloc）、OS の呼び出し（libc）だけ。
 
 ## 使い方

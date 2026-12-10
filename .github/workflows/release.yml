@@ -28,7 +28,7 @@ jobs:
         run: |
           d=kurasql-${{ github.ref_name }}-${{ matrix.name }}
           mkdir $d && cp target/${{ matrix.target }}/release/kurasql README.md LICENSE-MIT LICENSE-APACHE $d/
-          tar -czf $d.tar.gz $d
+          tar -czf kurasql-${{ matrix.name }}.tar.gz $d
       - name: まとめる（Windows）
         if: runner.os == 'Windows'
         shell: pwsh
@@ -36,7 +36,7 @@ jobs:
           $d = "kurasql-${{ github.ref_name }}-${{ matrix.name }}"
           New-Item -ItemType Directory $d | Out-Null
           Copy-Item target/${{ matrix.target }}/release/kurasql.exe, README.md, LICENSE-MIT, LICENSE-APACHE $d/
-          Compress-Archive -Path $d -DestinationPath "$d.zip"
+          Compress-Archive -Path $d -DestinationPath "kurasql-${{ matrix.name }}.zip"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
