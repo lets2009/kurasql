@@ -381,6 +381,29 @@ impl Database {
                     return exec_err(format!("外部キー {name} は既にあります"));
                 }
                 let ref_name = self.norm_table(&refs.table)?;
+                // FOREIGN_KEY_CHECKS=0 なら、参照先がまだ無くても作れる（MySQL と同じ。
+                // mysqldump の写しは表を名前順に作るので、参照先が後から来る）
+                if !self.session.fk_checks
+                    && !ref_name.eq_ignore_ascii_case(&t.name)
+                    && self.catalog.find(&ref_name).is_none()
+                {
+                    if refs.columns.len() != cs.len() {
+                        return exec_err(format!("外部キー {name}：列の数が参照先と合いません"));
+                    }
+                    if t.index_on(&cs).is_none() {
+                        let iname = free_index_name(t, &name);
+                        t.indexes.push(IndexMeta { name: iname, columns: cs.clone(), unique: false, root: 0, ..Default::default() });
+                    }
+                    t.fks.push(ForeignKey {
+                        name,
+                        columns: cs,
+                        ref_table: ref_name,
+                        ref_columns: refs.columns.clone(),
+                        on_delete: fk_action(refs.on_delete),
+                        on_update: fk_action(refs.on_update),
+                    });
+                    return Ok(());
+                }
                 let parent: TableMeta = if ref_name.eq_ignore_ascii_case(&t.name) {
                     t.clone()
                 } else {

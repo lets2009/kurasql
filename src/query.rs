@@ -1803,7 +1803,58 @@ impl Database {
         Ok(Some((heads, vec![row])))
     }
 
+    /// ORDER BY の ENUM の列は、定義した順（選択肢の番号）で並べる（MySQL と同じ。文字の順ではない）。
+    /// 列を FIELD(列, 選択肢...) に置き換える（NULL はそのまま NULL）
+    fn enum_order(&self, s: &mut Select) {
+        if s.order_by.is_empty() {
+            return;
+        }
+        let mut tabs: Vec<(String, usize)> = Vec::new();
+        for f in &s.from {
+            let Source::Table { name, .. } = &f.source else { continue };
+            if self.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let Some(ti) = self.norm_table(name).ok().and_then(|n| self.catalog.find(&n)) else { continue };
+            tabs.push((f.alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()), ti));
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        for (e, _) in s.order_by.iter_mut() {
+            let Expr::Column { table, name } = &*e else { continue };
+            // SELECT の別名が同じ名前なら、そちらを指す（列そのままの別名は除く）
+            if table.is_none()
+                && s.items.iter().any(|it| {
+                    matches!(it, SelectItem::Expr { expr, alias: Some(a) } if a.eq_ignore_ascii_case(name)
+                        && !matches!(expr, Expr::Column { name: n, .. } if n.eq_ignore_ascii_case(name)))
+                })
+            {
+                continue;
+            }
+            let hits: Vec<&crate::catalog::Column> = tabs
+                .iter()
+                .filter(|(q, _)| table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(q)))
+                .filter_map(|(_, ti)| self.catalog.tables[*ti].columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+                .collect();
+            let [c] = hits[..] else { continue };
+            let d = &c.info.display;
+            if c.info.enums.is_empty() || !d.get(..5).is_some_and(|x| x.eq_ignore_ascii_case("ENUM(")) {
+                continue;
+            }
+            let col = e.clone();
+            let mut args = vec![col.clone()];
+            args.extend(c.info.enums.iter().map(|v| Expr::Literal(Value::Text(v.clone()))));
+            *e = Expr::Case {
+                operand: None,
+                whens: vec![(Expr::IsNull { expr: Box::new(col), negated: false }, Expr::Literal(Value::Null))],
+                else_: Some(Box::new(Expr::Function { name: "FIELD".into(), args, star: false, distinct: false })),
+            };
+        }
+    }
+
     fn select_core(&mut self, mut s: Select) -> Result<(Vec<String>, Rows)> {
+        self.enum_order(&mut s);
         if let Some(r) = self.count_star_fast(&s)? {
             return Ok(r);
         }
@@ -2549,8 +2600,8 @@ impl Database {
         }
         let old = std::mem::replace(e, Expr::Literal(Value::Null));
         *e = match old {
-            Expr::Subquery(q) => Expr::Literal(scalar(self.sub_rows(*q)?)?),
-            Expr::Exists(q) => Expr::Literal(Value::Bool(!self.sub_rows(*q)?.is_empty())),
+            Expr::Subquery(q) => Expr::Literal(scalar(self.sub_rows(std::sync::Arc::unwrap_or_clone(q))?)?),
+            Expr::Exists(q) => Expr::Literal(Value::Bool(!self.sub_rows(std::sync::Arc::unwrap_or_clone(q))?.is_empty())),
             Expr::InSubquery {
                 expr,
                 query,
@@ -2559,7 +2610,7 @@ impl Database {
             } => {
                 let mut ex = *expr;
                 self.resolve_subqueries(&mut ex, scope)?;
-                let list = first_column(self.sub_rows(*query)?)?;
+                let list = first_column(self.sub_rows(std::sync::Arc::unwrap_or_clone(query))?)?;
                 match quant {
                     None => Expr::InList {
                         expr: Box::new(ex),
@@ -2742,10 +2793,10 @@ impl Database {
                 }
                 Ok(())
             }
-            Expr::Subquery(q) | Expr::Exists(q) => self.bind_outer(q, outer, row, inner, used),
+            Expr::Subquery(q) | Expr::Exists(q) => self.bind_outer(std::sync::Arc::make_mut(q), outer, row, inner, used),
             Expr::InSubquery { expr, query, .. } => {
                 self.bind_expr(expr, outer, row, inner, used)?;
-                self.bind_outer(query, outer, row, inner, used)
+                self.bind_outer(std::sync::Arc::make_mut(query), outer, row, inner, used)
             }
             _ => {
                 for c in e.children_mut() {

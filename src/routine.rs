@@ -259,10 +259,10 @@ fn walk_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> Result<()>) -> Result
 /// 式の子（副問い合わせの中も）に f を当てる
 fn walk_children(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> Result<()>) -> Result<()> {
     match e {
-        Expr::Subquery(q) | Expr::Exists(q) => return walk_select(q, f),
+        Expr::Subquery(q) | Expr::Exists(q) => return walk_select(std::sync::Arc::make_mut(q), f),
         Expr::InSubquery { expr, query, .. } => {
             f(expr)?;
-            return walk_select(query, f);
+            return walk_select(std::sync::Arc::make_mut(query), f);
         }
         _ => {}
     }

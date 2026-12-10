@@ -177,6 +177,26 @@ fn foreign_key_checks_off() {
     assert_eq!(s(&mut db, "SELECT @@foreign_key_checks"), "1");
 }
 
+/// mysqldump の写しは表を名前順に作るので、参照先が後から来る（FOREIGN_KEY_CHECKS=0 なら作れる）
+#[test]
+fn foreign_key_to_later_table_when_checks_off() {
+    let (_f, mut db) = open();
+    assert!(db.execute("CREATE TABLE a (id INT PRIMARY KEY, uid INT, CONSTRAINT a_u FOREIGN KEY (uid) REFERENCES users (id) ON DELETE CASCADE)").is_err());
+    ok(
+        &mut db,
+        "SET FOREIGN_KEY_CHECKS = 0;
+         CREATE TABLE a (id INT PRIMARY KEY, uid INT, CONSTRAINT a_u FOREIGN KEY (uid) REFERENCES users (id) ON DELETE CASCADE);
+         CREATE TABLE users (id INT PRIMARY KEY);
+         INSERT INTO a VALUES (1, 7);
+         INSERT INTO users VALUES (7);
+         SET FOREIGN_KEY_CHECKS = 1",
+    );
+    // 後から作った参照先で、ふつうの外部キーとして効く
+    assert!(db.execute("INSERT INTO a VALUES (2, 99)").is_err());
+    ok(&mut db, "DELETE FROM users WHERE id = 7");
+    assert_eq!(s(&mut db, "SELECT COUNT(*) FROM a"), "0");
+}
+
 #[test]
 fn databases_and_information_schema() {
     let (_f, mut db) = open();

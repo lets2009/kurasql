@@ -624,6 +624,9 @@ pub struct Cte {
     pub query: Box<Select>,
 }
 
+/// 式の中のサブクエリ（写しで共有する）
+pub type SubSel = std::sync::Arc<Select>;
+
 #[derive(Debug, Clone)]
 pub struct Select {
     pub with: Vec<Cte>,
@@ -812,16 +815,18 @@ pub enum Expr {
         star: bool,
         distinct: bool,
     },
-    /// (SELECT ...) … 値 1 つ
-    Subquery(Box<Select>),
+    /// (SELECT ...) … 値 1 つ。
+    /// 式の写しでサブクエリを共有する（Arc）。サブクエリの結果の使い回しはアドレスで見分けるので、
+    /// 写しごとに別の場所に作ると、捨てた写しの跡に別のサブクエリが入って取り違える
+    Subquery(SubSel),
     /// x IN (SELECT ...)、quant があれば x 比較 ANY/ALL (SELECT ...)（true なら ALL）
     InSubquery {
         expr: Box<Expr>,
-        query: Box<Select>,
+        query: SubSel,
         negated: bool,
         quant: Option<(BinaryOp, bool)>,
     },
-    Exists(Box<Select>),
+    Exists(SubSel),
     /// @変数
     UserVar(String),
     /// @@変数

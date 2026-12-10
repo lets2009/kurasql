@@ -3254,7 +3254,7 @@ impl Parser {
                     self.expect(&Token::RParen)?;
                     l = Expr::InSubquery {
                         expr: Box::new(l),
-                        query: Box::new(q),
+                        query: std::sync::Arc::new(q),
                         negated: false,
                         quant: Some((op, all)),
                     };
@@ -3334,7 +3334,7 @@ impl Parser {
                     self.expect(&Token::RParen)?;
                     l = Expr::InSubquery {
                         expr: Box::new(l),
-                        query: Box::new(q),
+                        query: std::sync::Arc::new(q),
                         negated,
                         quant: None,
                     };
@@ -3601,7 +3601,7 @@ impl Parser {
                 if self.at_query() {
                     let q = self.select()?;
                     self.expect(&Token::RParen)?;
-                    return Ok(Expr::Subquery(Box::new(q)));
+                    return Ok(Expr::Subquery(std::sync::Arc::new(q)));
                 }
                 let e = self.expr()?;
                 // (a, b, ...)：行（比較・IN でだけ使える）
@@ -3637,7 +3637,7 @@ impl Parser {
                         self.advance();
                         let q = self.select()?;
                         self.expect(&Token::RParen)?;
-                        return Ok(Expr::Exists(Box::new(q)));
+                        return Ok(Expr::Exists(std::sync::Arc::new(q)));
                     }
                     "CASE" => return self.case_expr(),
                     // NEXT VALUE FOR s・PREVIOUS VALUE FOR s（シーケンス）

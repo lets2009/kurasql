@@ -587,3 +587,27 @@ fn year_column_two_digits_and_decimal_unsigned() {
         _ => panic!(),
     }
 }
+
+/// ORDER BY の ENUM の列は、定義した順で並ぶ（MySQL と同じ。文字の順ではない）
+#[test]
+fn enum_orders_by_definition() {
+    let (_f, mut db) = open();
+    db.execute(
+        "CREATE TABLE e1 (id INT PRIMARY KEY, t ENUM('income','expense','zz') NULL, s INT, KEY (t));
+         INSERT INTO e1 VALUES (1,'expense',2),(2,'income',1),(3,NULL,0),(4,'zz',5),(5,'income',0),(6,'expense',1);
+         CREATE TABLE e2 (id INT PRIMARY KEY, e1_id INT);
+         INSERT INTO e2 VALUES (10,1),(11,2),(12,4)",
+    )
+    .unwrap();
+    let ids = |db: &mut Database, q: &str| rows(db, q).into_iter().map(|r| r[0].to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(ids(&mut db, "SELECT id FROM e1 ORDER BY t, s"), "3 5 2 6 1 4");
+    assert_eq!(ids(&mut db, "SELECT id FROM e1 ORDER BY t DESC, id"), "4 1 6 2 5 3");
+    assert_eq!(ids(&mut db, "SELECT DISTINCT t FROM e1 ORDER BY t"), "NULL income expense zz");
+    assert_eq!(ids(&mut db, "SELECT t, COUNT(*) FROM e1 GROUP BY t ORDER BY t"), "NULL income expense zz");
+    assert_eq!(ids(&mut db, "SELECT e2.id FROM e2 JOIN e1 x ON x.id = e2.e1_id ORDER BY x.t"), "11 10 12");
+    assert_eq!(ids(&mut db, "SELECT id FROM e1 ORDER BY t LIMIT 3"), "3 2 5");
+    // 別名が同じ名前の式なら、その式（文字）の順
+    assert_eq!(ids(&mut db, "SELECT id, CONCAT('', t) AS t FROM e1 WHERE t IS NOT NULL ORDER BY t, id"), "1 6 2 5 4");
+    // 比べるのは文字どうし
+    assert_eq!(ids(&mut db, "SELECT id FROM e1 WHERE t > 'f' ORDER BY id"), "2 4 5");
+}

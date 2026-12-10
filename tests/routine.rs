@@ -330,3 +330,29 @@ fn sql_prepare_execute_deallocate() {
         o => panic!("{o:?}"),
     }
 }
+
+/// WHERE の EXISTS と SELECT の列の値 1 つのサブクエリを同時に使う（プリペアドでも）。
+/// 前は、式の写しを捨てた跡に別のサブクエリが入ると、結果の使い回しで取り違えていた
+#[test]
+fn scalar_and_exists_subqueries_are_not_mixed_up() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10));
+         CREATE TABLE m (id INT PRIMARY KEY, user_id INT, hidden_at DATETIME NULL, created_at DATETIME);
+         INSERT INTO u VALUES (1,'a'),(2,'b'),(3,'c');
+         INSERT INTO m VALUES (1,1,NULL,'2026-12-01'),(2,2,NULL,'2026-12-02'),(3,2,NULL,'2026-12-05');
+         SET @a = 3, @b = '2026-10-11 13:55:51'",
+    )
+    .unwrap();
+    let q = "SELECT u.*, (SELECT MAX(m.created_at) FROM m WHERE u.id = m.user_id) AS mx FROM u \
+             WHERE id NOT IN (?) AND EXISTS (SELECT * FROM m WHERE u.id = m.user_id AND hidden_at IS NULL AND created_at >= ?) \
+             ORDER BY mx DESC LIMIT 10";
+    db.execute(&format!("PREPARE s FROM \"{q}\"")).unwrap();
+    let want = vec![vec!["2", "b", "2026-12-05 00:00:00"], vec!["1", "a", "2026-12-01 00:00:00"]];
+    for _ in 0..20 {
+        assert_eq!(rows(&mut db, "EXECUTE s USING @a, @b"), want);
+        let lit = q.replacen('?', "3", 1).replacen('?', "'2026-10-11 13:55:51'", 1);
+        assert_eq!(rows(&mut db, &lit), want);
+    }
+}
