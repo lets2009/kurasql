@@ -875,12 +875,16 @@ fn processlist_and_kill() {
     // KILL CONNECTION：待っている接続も切れ、確定していない変更は捨てられる
     b.query("BEGIN; INSERT INTO k VALUES (2, 2)");
     root.one(&format!("KILL {b_id}"));
-    std::thread::sleep(Duration::from_millis(200));
+    // 切った接続が一覧から消えるまで待つ（遅い機械では 0.2 秒では足りない。3 秒まで）
+    let gone = (0..30).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        match root.one("SHOW PROCESSLIST") {
+            Reply::Rows { rows, .. } => rows.iter().all(|r| r[0].as_deref() != Some(&*b_id.to_string())),
+            r => panic!("{r:?}"),
+        }
+    });
+    assert!(gone, "KILL した接続が一覧に残っている");
     assert_eq!(root.value("SELECT COUNT(*) FROM k").as_deref(), Some("1"));
-    match root.one("SHOW PROCESSLIST") {
-        Reply::Rows { rows, .. } => assert!(rows.iter().all(|r| r[0].as_deref() != Some(&*b_id.to_string()))),
-        r => panic!("{r:?}"),
-    }
     // いない接続
     assert_eq!(err_code(root.one("KILL 99999")), 1094);
     // ほかのユーザー：一覧には自分の接続だけ、ほかの人の接続は止められない
