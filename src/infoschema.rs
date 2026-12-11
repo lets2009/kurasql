@@ -249,6 +249,8 @@ impl Database {
         v.push(("Kurasql_cache_pages".into(), cache.to_string()));
         v.push(("Kurasql_unflushed_pages".into(), unflushed.to_string()));
         v.push(("Kurasql_old_version_pages".into(), old.to_string()));
+        v.push(("Kurasql_spilled_pages".into(), crate::pager::SPILLED_PAGES.load(std::sync::atomic::Ordering::Relaxed).to_string()));
+        v.push(("Kurasql_big_commits".into(), crate::pager::BIG_COMMITS.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.push(("Innodb_buffer_pool_pages_flushed".into(), crate::pager::PAGES_FLUSHED.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.push(("Innodb_os_log_written".into(), crate::pager::LOG_WRITTEN.load(std::sync::atomic::Ordering::Relaxed).to_string()));
         v.sort();
@@ -342,6 +344,7 @@ impl Database {
                                 return exec_err("権限がありません：innodb_buffer_pool_size を変えるには SUPER か SYSTEM_VARIABLES_ADMIN の権限が必要です");
                             }
                             self.pager.pool().set_bytes(bytes as usize);
+                            self.pager.set_txn_mem_from_pool();
                         }
                         "kurasql_history_retention" => {
                             // 終わった版を残す既定の期間（秒。0 は無期限）。プロセス全体（MySQL の SET GLOBAL と同じく再起動で戻る）

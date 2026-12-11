@@ -156,6 +156,11 @@ fn and_all(v: Vec<Expr>) -> Option<Expr> {
     v.into_iter().reduce(|a, b| Expr::binary(BinaryOp::And, a, b))
 }
 
+/// 式が MATCH ... AGAINST（中では __MATCH）を含むか
+fn has_match(e: &Expr) -> bool {
+    matches!(e, Expr::Function { name, .. } if name == "__MATCH" || name == "MATCH") || e.children().into_iter().any(has_match)
+}
+
 fn col_refs(e: &Expr, scope: &Scope, out: &mut Vec<usize>) -> Result<()> {
     if let Expr::Column { table, name } = e {
         out.push(scope.find(table.as_deref(), name)?);
@@ -1973,7 +1978,16 @@ impl Database {
                 let t = &self.catalog.tables[ti];
                 let cond = and_all(pushed[0].clone());
                 let snap = crate::executor::SNAPSHOT.with(|v| v.get());
-                let plain = snap == 0 && t.fulltext.is_empty() && cond.as_ref().is_none_or(|c| !c.has_subquery());
+                // FULLTEXT の索引がある表でも、MATCH を使わない問い合わせならそのまま流して集計できる
+                let uses_match = cond.as_ref().is_some_and(has_match)
+                    || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if has_match(expr)))
+                    || s.group_by.iter().any(has_match)
+                    || s.having.as_ref().is_some_and(has_match);
+                // REPEATABLE READ の読む時点があっても、このトランザクションがまだ書いていなければ、見える版はそのまま流せる
+                // （書いた行は、見る時点の古い版を隠す処理が溜めた行に対して要る）
+                let plain = (snap == 0 || self.session.txn.rows.is_empty())
+                    && (t.fulltext.is_empty() || !uses_match)
+                    && cond.as_ref().is_none_or(|c| !c.has_subquery());
                 if plain && let Some(mut agg) = StreamAgg::new(&s, &srcs[0].scope, None)? {
                     let hint = &srcs[0].hint;
                     let mut p = plan_hinted(t, cond.as_ref(), hint);
@@ -2019,6 +2033,8 @@ impl Database {
                     if fill.is_none() && !hint.force {
                         p = crate::executor::prefer_scan(&mut self.pager, t, p);
                     }
+                    // 読む時点があるとき：索引は今の版しか持たないので、全件を（終わった版も）読んで見える版を数える
+                    let (p, fill) = if snap != 0 { (Plan::Full, None) } else { (p, fill) };
                     notes.push(format!("{}（読みながら集計する。行を溜めない）", describe_plan(t, &p)));
                     match fill {
                         Some(fill) => crate::executor::visit_index_only(&mut self.pager, t, &p, &fill, &mut |vals| agg.push(vals, None))?,
@@ -2097,7 +2113,36 @@ impl Database {
                         && self.table_commits.get(&self.catalog.tables[ti].name.to_lowercase()).is_some_and(|&t| t > snap);
                     let ft_rows = if !stale && matches!(ver, Version::Current) && !self.catalog.tables[ti].fulltext.is_empty() {
                         let n0 = self.notes.as_ref().map(|n| n.len());
-                        let r = self.match_rows(ti, cond.as_ref())?;
+                        // 候補が多くてもメモリに並べすぎないよう、読みながら絞る：
+                        // 1 つの表だけの問い合わせなら、後で使う列（WHERE 以外）だけ残し、並べ替え・集計が無ければ LIMIT 件で止める
+                        let simple = n == 1 && !self.rowid_mode && !s.locking && !mine_filter && s.windows.is_empty() && s.compound.is_empty();
+                        let keep_cols: Option<Vec<bool>> = if simple && s.items.iter().all(|it| matches!(it, SelectItem::Expr { .. })) {
+                            let mut refs = Vec::new();
+                            let mut ok = true;
+                            for e in s.exprs().into_iter().chain(rest.iter()) {
+                                ok &= col_refs(e, &src.scope, &mut refs).is_ok();
+                            }
+                            ok.then(|| (0..src.scope.cols.len()).map(|k| refs.contains(&k)).collect())
+                        } else {
+                            None
+                        };
+                        let stop = if simple
+                            && rest.is_empty()
+                            && s.group_by.is_empty()
+                            && s.having.is_none()
+                            && !s.distinct
+                            && s.order_by.is_empty()
+                            && !s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr.has_aggregate() || expr.has_window()))
+                        {
+                            s.limit.map(|l| l.saturating_add(s.offset) as usize)
+                        } else {
+                            None
+                        };
+                        let scope = src.scope.clone();
+                        let r = self.match_rows(ti, cond.as_ref(), &scope, keep_cols.as_deref(), stop)?;
+                        if r.is_some() {
+                            cond_applied = true;
+                        }
                         if let (Some(n0), Some(ns)) = (n0, &mut self.notes) {
                             notes.extend(ns.drain(n0..));
                         }
@@ -2477,7 +2522,16 @@ impl Database {
     }
 
     /// WHERE の __MATCH から、FULLTEXT インデックスで当たりうる行だけを読む（None は使えない）
-    fn match_rows(&mut self, ti: usize, cond: Option<&Expr>) -> Result<Option<Vec<crate::executor::VRow>>> {
+    /// FULLTEXT の候補の行を読む。読みながら cond を当て（合わない行は残さない）、keep_cols が false の列は空にし、
+    /// stop 件そろったら止める（候補が多いときに、全部の行を全部の列ごとメモリに並べない）
+    fn match_rows(
+        &mut self,
+        ti: usize,
+        cond: Option<&Expr>,
+        scope: &Scope,
+        keep_cols: Option<&[bool]>,
+        stop: Option<usize>,
+    ) -> Result<Option<Vec<crate::executor::VRow>>> {
         let Some(c) = cond else { return Ok(None) };
         let mut conj = Vec::new();
         split_and(c.clone(), &mut conj);
@@ -2506,10 +2560,24 @@ impl Database {
             if let Some(ns) = &mut self.notes {
                 ns.push(format!("FULLTEXT インデックス {} で {name} の候補 {} 行を読む", f.name, rids.len()));
             }
+            let bound = crate::eval::bind(c, scope);
             let mut out = Vec::new();
             for r in rids {
-                if let Some(v) = self.current_row(ti, r)? {
-                    out.push(v);
+                crate::executor::check_interrupt()?;
+                let Some(mut v) = self.current_row(ti, r)? else { continue };
+                if !is_true(&eval(&bound, &Ctx::row(scope, &v.vals, None))?) {
+                    continue;
+                }
+                if let Some(k) = keep_cols {
+                    for (i, x) in v.vals.iter_mut().enumerate() {
+                        if !k.get(i).copied().unwrap_or(true) {
+                            *x = Value::Null;
+                        }
+                    }
+                }
+                out.push(v);
+                if stop.is_some_and(|k| out.len() >= k) {
+                    break;
                 }
             }
             return Ok(Some(out));

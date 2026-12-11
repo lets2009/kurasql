@@ -507,6 +507,50 @@ pub(crate) fn count_by_index(pager: &mut Pager, t: &TableMeta) -> Result<Option<
 }
 
 /// 全件を読む：見える版の、need の列だけを読み、keep が true の行を返す
+/// 大きな UPDATE・DELETE を少しずつ処理する：当たる行がこれより多い文だけ
+pub(crate) const CHUNK_MIN: usize = 5000;
+/// 一度に読み直して書き換える行の数
+pub(crate) const CHUNK_ROWS: usize = 2000;
+
+/// 今の版のうち keep が true を返す行の場所だけを集める（行の中身はメモリに残さない）
+pub(crate) fn scan_rids(pager: &mut Pager, t: &TableMeta, keep: &mut dyn FnMut(&[Value]) -> Result<bool>) -> Result<Vec<RowId>> {
+    let mut out = Vec::new();
+    let ncols = t.columns.len();
+    let mut vals = Vec::with_capacity(ncols);
+    scan_table(pager, t, false, &mut |rid, bytes| {
+        check_interrupt()?;
+        let (since, until) = times_of(bytes)?;
+        // 差分の版は終わった版（今の版ではない）
+        if !visible_now(since, until) || is_delta(bytes) {
+            return Ok(());
+        }
+        crate::value::decode_row_into(&bytes[16..], ncols, None, &mut vals)?;
+        if keep(&vals)? {
+            out.push(rid);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// 場所から今の版を読み直す（前の塊の書き換えで新しい版に移っていれば、そちらを。消えていれば無し）
+pub(crate) fn load_rows(pager: &mut Pager, t: &TableMeta, rids: &[RowId]) -> Result<Vec<VRow>> {
+    let mut out = Vec::with_capacity(rids.len());
+    for &rid in rids {
+        let Some(bytes) = heap::get(pager, rid)? else { continue };
+        let (since, until) = times_of(&bytes)?;
+        if visible_now(since, until) && !is_delta(&bytes) {
+            out.push(VRow { rid, since, until, vals: version_vals(pager, t, &bytes, None)? });
+        } else if until < 0
+            && let Some((y, b)) = redirect(pager, t, rid, until)?
+        {
+            let (since, until) = times_of(&b)?;
+            out.push(VRow { rid: y, since, until, vals: version_vals(pager, t, &b, None)? });
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn scan_select(
     pager: &mut Pager,
     t: &TableMeta,
@@ -515,6 +559,22 @@ pub(crate) fn scan_select(
     keep: &mut dyn FnMut(&[Value]) -> Result<bool>,
 ) -> Result<Vec<VRow>> {
     let mut out = Vec::new();
+    scan_select_each(pager, t, ver, need, keep, &mut |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// scan_select の、行を溜めずに 1 行ずつ sink に渡す形（表の作り直しなど、全部の版を読むとき用）
+pub(crate) fn scan_select_each(
+    pager: &mut Pager,
+    t: &TableMeta,
+    ver: &Version,
+    need: Option<&[bool]>,
+    keep: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    sink: &mut dyn FnMut(VRow) -> Result<()>,
+) -> Result<()> {
     let ncols = t.columns.len();
     // 置き場を使い回す（合わない行のためにメモリを取り直さない）
     let mut vals = Vec::with_capacity(ncols);
@@ -534,7 +594,7 @@ pub(crate) fn scan_select(
         }
         crate::value::decode_row_into(&bytes[16..], ncols, need, &mut vals)?;
         if keep(&vals)? {
-            out.push(VRow { rid, since, until, vals: std::mem::replace(&mut vals, Vec::with_capacity(ncols)) });
+            sink(VRow { rid, since, until, vals: std::mem::replace(&mut vals, Vec::with_capacity(ncols)) })?;
         }
         Ok(())
     })?;
@@ -548,10 +608,10 @@ pub(crate) fn scan_select(
             Err(e) => return Err(e),
         };
         if keep(&r.vals)? {
-            out.push(r);
+            sink(r)?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 索引を付け替えずに新しい版を作った行（索引の値が変わらない UPDATE）。
@@ -2632,6 +2692,70 @@ impl Database {
     // ---------- 更新・削除 ----------
 
     /// UPDATE・DELETE の対象の行と、UPDATE なら新しい値（未検査）を計算する
+    /// 大きな UPDATE・DELETE を少しずつ処理できる形なら、WHERE に当たる行の場所を返す（CHUNK_MIN 行より多いときだけ）。
+    /// ORDER BY・LIMIT・サブクエリ・履歴の列があれば None（今までどおり全部を先に集める）
+    fn chunk_rids(&mut self, ti: usize, where_: &Option<Expr>, assigns: &[(usize, Expr)], order_by: &[(Expr, bool)], limit: Option<u64>) -> Result<Option<Vec<RowId>>> {
+        if !order_by.is_empty()
+            || limit.is_some()
+            || where_.as_ref().is_some_and(|w| w.has_subquery() || mentions_history(w))
+            || assigns.iter().any(|(_, e)| e.has_subquery() || mentions_history(e))
+        {
+            return Ok(None);
+        }
+        let t = self.catalog.tables[ti].clone();
+        let scope = table_scope(&t, false);
+        let p = plan(&t, where_.as_ref());
+        let mut test = |vals: &[Value]| -> Result<bool> {
+            match where_ {
+                Some(w) => Ok(is_true(&eval(w, &Ctx::row(&scope, vals, None))?)),
+                None => Ok(true),
+            }
+        };
+        let rids = match plan_rids(&mut self.pager, &t, &p, |ixm| ixm.root)? {
+            // 索引で絞れるなら、その行だけ読んで確かめる
+            Some(cand) => {
+                if cand.len() <= self.chunk_min {
+                    return Ok(None);
+                }
+                let mut out = Vec::new();
+                for c in cand.chunks(CHUNK_ROWS) {
+                    for r in load_rows(&mut self.pager, &t, c)? {
+                        if test(&r.vals)? {
+                            out.push(r.rid);
+                        }
+                    }
+                }
+                out
+            }
+            None => scan_rids(&mut self.pager, &t, &mut test)?,
+        };
+        Ok((rids.len() > self.chunk_min).then_some(rids))
+    }
+
+    /// 少しずつ処理する UPDATE・DELETE の 1 つの塊：行を読み直し、まだ WHERE に当たるものだけ（UPDATE なら新しい値も）
+    fn chunk_changes(&mut self, ti: usize, rids: &[RowId], where_: &Option<Expr>, assigns: &[(usize, Expr)], defaults: &[Option<Value>]) -> Result<Vec<(VRow, Vec<Value>)>> {
+        let t = self.catalog.tables[ti].clone();
+        let scope = table_scope(&t, false);
+        let mut out = Vec::with_capacity(rids.len());
+        for r in load_rows(&mut self.pager, &t, rids)? {
+            let ctx = Ctx::row(&scope, &r.vals, None);
+            if let Some(w) = where_
+                && !is_true(&eval(w, &ctx)?)
+            {
+                continue;
+            }
+            let mut nr = r.vals.clone();
+            for ((ci, e), d) in assigns.iter().zip(defaults) {
+                nr[*ci] = match d {
+                    Some(v) => v.clone(),
+                    None => eval(e, &ctx)?,
+                };
+            }
+            out.push((r, nr));
+        }
+        Ok(out)
+    }
+
     fn plan_changes(
         &mut self,
         ti: usize,
@@ -2731,6 +2855,54 @@ impl Database {
             }
         }
         let assigned: Vec<usize> = assigns.iter().map(|(i, _)| *i).collect();
+        // 当たる行が多い文は、行の場所だけを集めて少しずつ読み直して書き換える（全部の行をメモリに並べない）
+        if !self.has_triggers(ti, "UPDATE")
+            && let Some(rids) = self.chunk_rids(ti, &where_, &assigns, &order_by, limit)?
+        {
+            let defaults: Vec<Option<Value>> = {
+                let t = &self.catalog.tables[ti];
+                assigns
+                    .iter()
+                    .map(|(ci, e)| if is_default_marker(e) { Ok(Some(default_value(&t.columns[*ci])?.unwrap_or(Value::Null))) } else { Ok(None) })
+                    .collect::<Result<_>>()?
+            };
+            let ts = self.write_ts();
+            let (mut matched, mut n) = (0, 0);
+            for c in rids.chunks(CHUNK_ROWS) {
+                let mut changes = Vec::new();
+                for (r, nr) in self.chunk_changes(ti, c, &where_, &assigns, &defaults)? {
+                    matched += 1;
+                    let nr = match check_row(&self.catalog.tables[ti], nr) {
+                        Ok(nr) => nr,
+                        Err(DbError::Exec(m)) if ignore => {
+                            crate::eval::push_warning(m);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if nr != r.vals {
+                        changes.push((r, nr));
+                    }
+                }
+                if changes.is_empty() {
+                    continue;
+                }
+                self.apply_on_update(ti, &assigned, &mut changes)?;
+                if ignore {
+                    for ch in changes {
+                        if self.try_row(|db| db.apply_updates(ti, vec![ch], ts, 0))?.is_some() {
+                            n += 1;
+                        }
+                    }
+                } else {
+                    n += changes.len();
+                    self.apply_updates(ti, changes, ts, 0)?;
+                }
+            }
+            self.catalog.save(&mut self.pager)?;
+            self.session.info = Some(format!("Rows matched: {matched}  Changed: {n}  Warnings: {}", crate::eval::warning_count()));
+            return Ok(Output::Affected(n));
+        }
         let mut changes = Vec::new();
         let planned = self.plan_changes(ti, where_, assigns, &order_by, limit)?;
         let matched = planned.len();
@@ -2841,6 +3013,30 @@ impl Database {
 
     fn delete(&mut self, table: &str, where_: Option<Expr>, order_by: Vec<(Expr, bool)>, limit: Option<u64>, ignore: bool) -> Result<Output> {
         let ti = self.table_index(table)?;
+        // 当たる行が多い文は、行の場所だけを集めて少しずつ消す（全部の行をメモリに並べない）
+        if !self.has_triggers(ti, "DELETE")
+            && let Some(rids) = self.chunk_rids(ti, &where_, &[], &order_by, limit)?
+        {
+            let ts = self.write_ts();
+            let mut n = 0;
+            for c in rids.chunks(CHUNK_ROWS) {
+                let hits: Vec<VRow> = self.chunk_changes(ti, c, &where_, &[], &[])?.into_iter().map(|(r, _)| r).collect();
+                if ignore {
+                    for r in hits {
+                        if self.try_row(|db| db.delete_rows(ti, vec![r], ts, 0))?.is_some() {
+                            n += 1;
+                        }
+                    }
+                } else {
+                    n += hits.len();
+                    if !hits.is_empty() {
+                        self.delete_rows(ti, hits, ts, 0)?;
+                    }
+                }
+            }
+            self.catalog.save(&mut self.pager)?;
+            return Ok(Output::Affected(n));
+        }
         let hits: Vec<VRow> = self.plan_changes(ti, where_, Vec::new(), &order_by, limit)?.into_iter().map(|(r, _)| r).collect();
         if hits.is_empty() {
             return Ok(Output::Affected(0));

@@ -5,7 +5,7 @@ use crate::catalog::{Check, Column, FkAction, ForeignKey, IndexMeta, TableMeta, 
 use crate::decimal::Decimal;
 use crate::error::{exec_err, DbError, Result};
 use crate::eval::{eval, Ctx};
-use crate::executor::{check_constraints, default_value, encode_version, index_add, scan_versions, table_scope, Version, CURRENT, SINCE, UNTIL};
+use crate::executor::{check_constraints, default_value, encode_version, index_add, table_scope, Version, CURRENT, SINCE, UNTIL};
 use crate::heap;
 use crate::parser::parse_expr;
 use crate::value::{DataType, TypeInfo, Value};
@@ -475,20 +475,27 @@ impl Database {
         if pending.is_empty() && ft_pending.is_empty() {
             return self.ensure_history_index(ti);
         }
-        let rows = scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Current)?;
-        for i in pending {
+        // 行の場所だけを集め、少しずつ読み戻して索引に入れる（全部の行をメモリに並べない）
+        let t = self.catalog.tables[ti].clone();
+        let rids = crate::executor::scan_rids(&mut self.pager, &t, &mut |_| Ok(true))?;
+        for &i in &pending {
             let root = btree::create(&mut self.pager)?;
             self.catalog.tables[ti].indexes[i].root = root;
-            for r in &rows {
-                index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &r.vals, r.rid)?;
-            }
         }
-        for k in ft_pending {
+        for &k in &ft_pending {
             let root = btree::create(&mut self.pager)?;
             self.catalog.tables[ti].fulltext[k].root = root;
             self.catalog.tables[ti].fulltext[k].docs = 0;
-            for r in &rows {
-                crate::fulltext::add(&mut self.pager, &mut self.catalog.tables[ti], k, &r.vals, r.rid)?;
+        }
+        for c in rids.chunks(crate::executor::CHUNK_ROWS) {
+            let t = self.catalog.tables[ti].clone();
+            for r in crate::executor::load_rows(&mut self.pager, &t, c)? {
+                for &i in &pending {
+                    index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &r.vals, r.rid)?;
+                }
+                for &k in &ft_pending {
+                    crate::fulltext::add(&mut self.pager, &mut self.catalog.tables[ti], k, &r.vals, r.rid)?;
+                }
             }
         }
         self.ensure_history_index(ti)
@@ -511,10 +518,13 @@ impl Database {
             ));
         }
         if data {
-            let rows = scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Current)?;
-            for r in &rows {
-                check_constraints(&self.catalog.tables[ti], &r.vals)?;
-                self.check_fk_child(ti, &r.vals)?;
+            let t = self.catalog.tables[ti].clone();
+            let rids = crate::executor::scan_rids(&mut self.pager, &t, &mut |_| Ok(true))?;
+            for c in rids.chunks(crate::executor::CHUNK_ROWS) {
+                for r in crate::executor::load_rows(&mut self.pager, &t, c)? {
+                    check_constraints(&self.catalog.tables[ti], &r.vals)?;
+                    self.check_fk_child(ti, &r.vals)?;
+                }
             }
         }
         Ok(())
@@ -731,11 +741,19 @@ impl Database {
                 Ok(())
             }
             (Some(cols), 0) => {
-                let mut root = btree::create(&mut self.pager)?;
-                for r in scan_versions(&mut self.pager, &self.catalog.tables[ti], &Version::Raw)? {
+                // 終わった版のキーだけを集める（行の中身は溜めない）。集め終わってから索引に入れる
+                // （読んでいる間は同じ pager に書けない）
+                let mut keys = Vec::new();
+                let t = self.catalog.tables[ti].clone();
+                crate::executor::scan_select_each(&mut self.pager, &t, &Version::Raw, None, &mut |_| Ok(true), &mut |r| {
                     if r.since >= 0 && r.until >= 0 && r.until != CURRENT {
-                        btree::insert(&mut self.pager, &mut root, crate::executor::hist_key(&r.vals, &cols, r.since, r.rid))?;
+                        keys.push(crate::executor::hist_key(&r.vals, &cols, r.since, r.rid));
                     }
+                    Ok(())
+                })?;
+                let mut root = btree::create(&mut self.pager)?;
+                for k in keys {
+                    btree::insert(&mut self.pager, &mut root, k)?;
                 }
                 self.catalog.tables[ti].hist_root = root;
                 Ok(())
@@ -1233,14 +1251,17 @@ impl Database {
         if let Some(n) = set_ai {
             let t = &self.catalog.tables[ti];
             let max = match t.auto_col() {
-                Some(ai) => scan_versions(&mut self.pager, t, &Version::Current)?
-                    .iter()
-                    .filter_map(|r| match r.vals[ai] {
-                        Value::Int(i) => Some(i),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0),
+                Some(ai) => {
+                    let t = t.clone();
+                    let mut m = 0;
+                    crate::executor::scan_select_each(&mut self.pager, &t, &Version::Current, None, &mut |_| Ok(true), &mut |r| {
+                        if let Value::Int(i) = r.vals[ai] {
+                            m = m.max(i);
+                        }
+                        Ok(())
+                    })?;
+                    m
+                }
                 None => 0,
             };
             self.catalog.tables[ti].auto_inc = (n - 1).max(max);
@@ -1249,10 +1270,16 @@ impl Database {
         if self.catalog.tables[ti].no_history && !orig.no_history {
             let t = &self.catalog.tables[ti];
             let name = t.name.clone();
-            for r in scan_versions(&mut self.pager, t, &Version::All)? {
+            let t = t.clone();
+            let mut old = Vec::new();
+            crate::executor::scan_select_each(&mut self.pager, &t, &Version::All, None, &mut |_| Ok(true), &mut |r| {
                 if r.until >= 0 && r.until != CURRENT {
-                    self.txns.purge.push((name.clone(), r.rid, r.until));
+                    old.push((r.rid, r.until));
                 }
+                Ok(())
+            })?;
+            for (rid, until) in old {
+                self.txns.purge.push((name.clone(), rid, until));
             }
         }
         self.validate_table(ti, check_data || rebuild)?;
@@ -1288,7 +1315,46 @@ impl Database {
 
     /// 列の形が変わったので、過去の版も含めて行を作り直し、インデックスも作り直す
     fn rebuild_table(&mut self, ti: usize, orig: &TableMeta, src: &[Option<usize>]) -> Result<()> {
-        let versions = scan_versions(&mut self.pager, orig, &Version::Raw)?;
+        // 全部の版（今の版・履歴）を、メモリに並べずに作業用のファイル（<データファイル>-rebuild）へ順に書き出す。
+        // 古い置き場を空けてから、ファイルを頭から読み戻して入れ直す（大きな表でもメモリは増えない）
+        let path = self.pager.side_path("-rebuild").ok_or_else(|| DbError::Exec("読み取り専用の接続では表を作り直せません".into()))?;
+        let res = self.rebuild_via_file(ti, orig, src, &path);
+        let _ = std::fs::remove_file(&path);
+        res
+    }
+
+    fn rebuild_via_file(&mut self, ti: usize, orig: &TableMeta, src: &[Option<usize>], path: &std::path::Path) -> Result<()> {
+        use std::io::{Read, Write};
+        let mut count = 0u64;
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+            crate::executor::scan_select_each(&mut self.pager, orig, &Version::Raw, None, &mut |_| Ok(true), &mut |v| {
+                let b = encode_version(v.since, v.until, &v.vals);
+                w.write_all(&(b.len() as u32).to_le_bytes())?;
+                w.write_all(&b)?;
+                count += 1;
+                Ok(())
+            })?;
+            w.flush()?;
+        }
+        let ncols_orig = orig.columns.len();
+        let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let mut next_version = move || -> Result<Option<crate::executor::VRow>> {
+            if count == 0 {
+                return Ok(None);
+            }
+            count -= 1;
+            let mut l = [0u8; 4];
+            r.read_exact(&mut l)?;
+            let mut b = vec![0u8; u32::from_le_bytes(l) as usize];
+            r.read_exact(&mut b)?;
+            let since = i64::from_le_bytes(b[0..8].try_into().unwrap());
+            let until = i64::from_le_bytes(b[8..16].try_into().unwrap());
+            let mut vals = Vec::with_capacity(ncols_orig);
+            crate::value::decode_row_into(&b[16..], ncols_orig, None, &mut vals)?;
+            Ok(Some(crate::executor::VRow { rid: heap::RowId { page: 0, slot: 0 }, since, until, vals }))
+        };
         self.free_table_storage(orig)?;
         self.catalog.tables[ti].hist_root = 0;
         // 空いたページの小さい番号から使う（ファイルの前の方に詰める）
@@ -1315,7 +1381,7 @@ impl Database {
             .zip(src)
             .map(|(c, s)| if s.is_none() { Ok(default_value(c)?.unwrap_or(Value::Null)) } else { Ok(Value::Null) })
             .collect::<Result<_>>()?;
-        for v in versions {
+        while let Some(v) = next_version()? {
             // 今の版（確定していないトランザクションが終わらせた版も、確定まではインデックスに入れる）
             let current = v.until == CURRENT || v.until < 0;
             let mut vals = Vec::with_capacity(cols.len());

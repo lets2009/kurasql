@@ -48,7 +48,7 @@ type IdBuild = std::hash::BuildHasherDefault<IdHasher>;
 type HashMap<K, V> = std::collections::HashMap<K, V, IdBuild>;
 type HashSet<K> = std::collections::HashSet<K, IdBuild>;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use crate::sys::PosIo;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -81,6 +81,15 @@ const CACHE_MAX: usize = 16384;
 /// 読み手はページを書き換えないので、捨ててもバッファプールから読み直せる。
 /// 書き手と同じ 64MB にしていると、同時に大きな表を読む文の数だけ積み上がる（9 本で 700MB を超えた）
 const READER_CACHE_MAX: usize = 1024;
+/// 確定していない変更をメモリに置く上限の下限（16MB）。ふだんはバッファプールの半分
+const TXN_MEM_MIN: usize = 4096;
+
+/// 一時ファイルの場所（<データファイル>-spill）
+fn spill_path(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push("-spill");
+    PathBuf::from(p)
+}
 /// 本体にまだ書いていないページがこれを超えたら書く（512MB。バッファプールと中身を共有するので、メモリは二重にならない）。
 /// 大きい索引にばらばらにキーを入れるとき、同じ葉を何度も書き出さないように大きめにする
 /// （1 千万行・ばらばらな索引 2 本の読み込みで、256MB 980 秒 → 512MB 461 秒 → 1GB 365 秒）
@@ -144,6 +153,10 @@ impl GroupSync {
 pub static LOG_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 本体に書き出したページ数（SHOW STATUS の Innodb_buffer_pool_pages_flushed）
 pub static PAGES_FLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 一時ファイルに逃がしたページの数（SHOW STATUS の Kurasql_spilled_pages）
+pub static SPILLED_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// メモリの上限を超えて、少しずつ書いた確定の数（SHOW STATUS の Kurasql_big_commits）
+pub static BIG_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub type SharedPages = Arc<RwLock<HashMap<PageId, Arc<PageBuf>>>>;
 
@@ -244,6 +257,69 @@ pub fn put_u32(b: &mut [u8], o: usize, v: u32) {
 }
 
 /// WAL の記録のチェックサム（8 バイトずつ混ぜる。長さは 4 の倍数）
+/// ファイルの決まった範囲を順に読む（立て直しで WAL の記録を読む）
+struct ReadAt<'a> {
+    f: &'a File,
+    pos: u64,
+    end: u64,
+}
+
+impl std::io::Read for ReadAt<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = ((self.end - self.pos) as usize).min(out.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        self.f.read_exact_at(&mut out[..n], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// sum64 を少しずつ計算する（大きな確定の WAL の記録を、まとめて作らずに書くため）
+struct Sum64 {
+    h: u64,
+    /// 8 バイトに満たない残り
+    carry: Vec<u8>,
+}
+
+impl Sum64 {
+    fn new() -> Sum64 {
+        Sum64 { h: 0xcbf29ce484222325, carry: Vec::with_capacity(8) }
+    }
+
+    fn push(&mut self, mut d: &[u8]) {
+        if !self.carry.is_empty() {
+            let need = 8 - self.carry.len();
+            let take = need.min(d.len());
+            self.carry.extend_from_slice(&d[..take]);
+            d = &d[take..];
+            if self.carry.len() < 8 {
+                return;
+            }
+            let c: [u8; 8] = self.carry[..].try_into().unwrap();
+            self.h ^= u64::from_le_bytes(c);
+            self.h = self.h.wrapping_mul(0x100000001b3).rotate_left(29);
+            self.carry.clear();
+        }
+        let (words, rest) = d.as_chunks::<8>();
+        for c in words {
+            self.h ^= u64::from_le_bytes(*c);
+            self.h = self.h.wrapping_mul(0x100000001b3).rotate_left(29);
+        }
+        self.carry.extend_from_slice(rest);
+    }
+
+    fn finish(self) -> u64 {
+        let mut h = self.h;
+        for &b in &self.carry {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+}
+
 fn sum64(d: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let (words, rest) = d.as_chunks::<8>();
@@ -302,19 +378,72 @@ const FRAG_PAGES: u32 = 16;
 /// あふれページの持ち主（表の本体の持ち主と分ける）
 pub const OVERFLOW_OWNER: PageId = 0x8000_0000;
 
+/// 取り消し用に控えたページ
+enum UndoPage {
+    /// 文の中で新しく作ったページ（取り消すと手元から消す）
+    New,
+    /// 確定済みのまま（変えていなかった）。取り消すと手元から消す（確定済みの中身は読み直せるので写さない）
+    Committed,
+    /// 確定していない変更があったページの写し
+    Mem(Box<PageBuf>),
+    /// 同じく、一時ファイルに逃がした写し
+    Spilled(u64),
+}
+
 /// 1 つの文の取り消し用：変更前のページと、ヘッダーの値
 pub struct Undo {
-    /// None = 文の中で新しく作ったページ
-    pages: HashMap<PageId, Option<(Box<PageBuf>, bool)>>,
+    pages: HashMap<PageId, UndoPage>,
     header: Header,
     header_dirty: bool,
 }
 
-/// SAVEPOINT の時点の、確定していない変更の控え
-pub struct Savepoint {
-    pages: HashMap<PageId, Box<PageBuf>>,
-    header: Header,
-    header_dirty: bool,
+/// 確定していない変更のうち、メモリに置ききれないページの逃がし先（<データファイル>-spill）。
+/// 中身はトランザクションの間だけ要るので、確定・取り消しで空にする。落ちた後も要らない
+struct Spill {
+    path: PathBuf,
+    file: Option<File>,
+    next: u64,
+    /// 使い終わって空いた場所（戻したページの場所。取り消し用の控えが指していないもの）
+    free: Vec<u64>,
+    /// 取り消し用の控えが指した場所（トランザクションの終わりまで使い回さない。入れ子の控えは呼び出し側が持つので、
+    /// ページを戻したときに控えを見ても全部は分からない）
+    pinned: HashSet<u64>,
+}
+
+impl Spill {
+    fn put(&mut self, b: &[u8]) -> Result<u64> {
+        if self.file.is_none() {
+            let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&self.path)?;
+            self.file = Some(f);
+        }
+        let slot = match self.free.pop() {
+            Some(s) => s,
+            None => {
+                self.next += 1;
+                self.next - 1
+            }
+        };
+        SPILLED_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.file.as_ref().unwrap().write_all_at(b, slot * PAGE_SIZE as u64)?;
+        Ok(slot)
+    }
+
+    fn get(&self, slot: u64, out: &mut [u8]) -> Result<()> {
+        match &self.file {
+            Some(f) => Ok(f.read_exact_at(out, slot * PAGE_SIZE as u64)?),
+            None => Err(DbError::Corrupt("一時ファイルのページがありません".into())),
+        }
+    }
+
+    /// 全部捨てる（ファイルは消す）
+    fn reset(&mut self) {
+        if self.file.take().is_some() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        self.next = 0;
+        self.free.clear();
+        self.pinned.clear();
+    }
 }
 
 pub struct Pager {
@@ -331,6 +460,17 @@ pub struct Pager {
     /// 手元に置くページの上限（書き手は CACHE_MAX、読み手は READER_CACHE_MAX）
     cache_max: usize,
     dirty: HashSet<PageId>,
+    /// 変更したが、メモリに置ききれず一時ファイルに逃がしたページ（dirty にも入っている。cache には無い）
+    spilled: HashMap<PageId, u64>,
+    spill: Spill,
+    /// 確定していない変更をメモリに置く上限（ページ数。変えたページ・取り消し用の写しを合わせて）。
+    /// 超えたら一時ファイルに逃がす（大きな書き換えでもメモリが増え続けない）
+    txn_mem_max: usize,
+    /// 取り消し用にメモリに持っている写しの数
+    undo_mem: usize,
+    /// 変えたページを最後に使った順（一時ファイルに逃がすとき、しばらく使っていないものから選ぶ）
+    touched: HashMap<PageId, u64>,
+    tick: u64,
     h: Header,
     header_dirty: bool,
     undo: Option<Undo>,
@@ -438,6 +578,12 @@ impl Pager {
             cache: HashMap::default(),
             cache_max: CACHE_MAX,
             dirty: HashSet::default(),
+            spilled: HashMap::default(),
+            spill: Spill { path: spill_path(path), file: None, next: 0, free: Vec::new(), pinned: HashSet::default() },
+            txn_mem_max: TXN_MEM_MIN,
+            undo_mem: 0,
+            touched: HashMap::default(),
+            tick: 0,
             h: Header {
                 page_count: 1,
                 catalog_page: 0,
@@ -473,6 +619,9 @@ impl Pager {
             imaged: Default::default(),
             newly_imaged: Vec::new(),
         };
+        p.set_txn_mem_from_pool();
+        // 前に落ちたときの一時ファイルは要らない（確定していない変更なので）
+        let _ = std::fs::remove_file(&p.spill.path);
         p.recover()?;
         let mut created = false;
         for wp in [p.wal_path.clone(), p.wal_path2()] {
@@ -551,6 +700,20 @@ impl Pager {
 
     fn recover(&mut self) -> Result<()> {
         self.restore_dblwr()?;
+        // 今の形（WAL3）だけなら、記録を 1 つずつ読んで当てる（WAL を丸ごとメモリに読まない。
+        // 大きな確定の後は WAL のファイルが大きいまま残るので、丸ごと読むと開くだけでメモリを使う）
+        let mut all_wal3 = true;
+        for wp in [self.wal_path.clone(), self.wal_path2()] {
+            if let Ok(f) = File::open(&wp) {
+                let mut head = [0u8; 8];
+                if f.read_exact_at(&mut head, 0).is_ok() && (&head == WAL_MAGIC || head.starts_with(WAL2_MAGIC)) {
+                    all_wal3 = false;
+                }
+            }
+        }
+        if all_wal3 {
+            return self.recover_streaming();
+        }
         let mut datas = Vec::new();
         for wp in [self.wal_path.clone(), self.wal_path2()] {
             match std::fs::read(&wp) {
@@ -620,6 +783,137 @@ impl Pager {
             }
             self.file.sync_all()?;
         }
+        for wp in [self.wal_path.clone(), self.wal_path2(), self.dblwr_path()] {
+            if let Ok(w) = OpenOptions::new().write(true).open(&wp) {
+                w.set_len(0)?;
+                w.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// WAL3 の記録を、ファイルから 1 つずつ確かめて（チェックサム）、通し番号の順に本体へ当てる
+    fn recover_streaming(&mut self) -> Result<()> {
+        // (通し番号, どのファイル, 記録の始まり, 中身の長さ, 項目の数)
+        let mut recs: Vec<(u64, usize, u64, usize, usize)> = Vec::new();
+        let mut files = Vec::new();
+        for wp in [self.wal_path.clone(), self.wal_path2()] {
+            files.push(File::open(&wp).ok());
+        }
+        let mut chunk = vec![0u8; 1 << 20];
+        for (fi, f) in files.iter().enumerate() {
+            let Some(f) = f else { continue };
+            let len = f.metadata()?.len();
+            let mut pos = 0u64;
+            let mut prev: Option<u64> = None;
+            loop {
+                if pos + WAL3_HEAD as u64 > len {
+                    break;
+                }
+                let mut h = [0u8; WAL3_HEAD];
+                f.read_exact_at(&mut h, pos)?;
+                if &h[..8] != WAL3_MAGIC {
+                    break;
+                }
+                let seq = u64::from_le_bytes(h[8..16].try_into().unwrap());
+                if prev.is_some_and(|p| seq != p + 1) {
+                    break;
+                }
+                let body_len = get_u32(&h, 16) as usize;
+                let n = get_u32(&h, 20) as usize;
+                let body_end = pos + WAL3_HEAD as u64 + body_len as u64;
+                if n == 0 || body_end + 16 > len {
+                    break;
+                }
+                let mut tail = [0u8; 16];
+                f.read_exact_at(&mut tail, body_end)?;
+                if &tail[..8] != WAL_END {
+                    break;
+                }
+                // チェックサムを少しずつ確かめる
+                let mut sum = Sum64::new();
+                sum.push(&h);
+                let mut p = pos + WAL3_HEAD as u64;
+                while p < body_end {
+                    let k = ((body_end - p) as usize).min(chunk.len());
+                    f.read_exact_at(&mut chunk[..k], p)?;
+                    sum.push(&chunk[..k]);
+                    p += k as u64;
+                }
+                if sum.finish() != u64::from_le_bytes(tail[8..].try_into().unwrap()) {
+                    break;
+                }
+                recs.push((seq, fi, pos + WAL3_HEAD as u64, body_len, n));
+                prev = Some(seq);
+                pos = body_end + 16;
+            }
+        }
+        if !recs.is_empty() {
+            recs.sort_by_key(|r| r.0);
+            self.wal_seq = recs.last().unwrap().0 + 1;
+            // 本体に直接当てる。差分（Delta）は同じ WAL の前の丸ごとの記録から作った中身に当てるので、
+            // その中身がもう本体に書いてある（このやり直しで書いたページ）ことを確かめる
+            let mut written: HashSet<PageId> = HashSet::default();
+            let mut page_count = 0u32;
+            for &(_, fi, start, body_len, n) in &recs {
+                let f = files[fi].as_ref().unwrap();
+                let mut r = std::io::BufReader::with_capacity(1 << 20, ReadAt { f, pos: start, end: start + body_len as u64 });
+                let mut b = [0u8; PAGE_SIZE];
+                for _ in 0..n {
+                    let mut ih = [0u8; 5];
+                    r.read_exact(&mut ih)?;
+                    let id = get_u32(&ih, 0);
+                    let at = id as u64 * PAGE_SIZE as u64;
+                    match ih[4] {
+                        0 => r.read_exact(&mut b)?,
+                        1 => {
+                            if !written.contains(&id) {
+                                b.fill(0);
+                                let _ = self.file.read_exact_at(&mut b, at);
+                            } else {
+                                self.file.read_exact_at(&mut b, at)?;
+                            }
+                            let mut c = [0u8; 2];
+                            r.read_exact(&mut c)?;
+                            for _ in 0..u16::from_le_bytes(c) {
+                                let mut ol = [0u8; 4];
+                                r.read_exact(&mut ol)?;
+                                let off = get_u16(&ol, 0) as usize;
+                                let l = get_u16(&ol, 2) as usize;
+                                if off + l > PAGE_SIZE {
+                                    return Err(DbError::Corrupt(format!("WAL のページ {id} の差分が壊れています")));
+                                }
+                                r.read_exact(&mut b[off..off + l])?;
+                            }
+                        }
+                        2 => {
+                            let mut c = [0u8; 2];
+                            r.read_exact(&mut c)?;
+                            let mut d = vec![0u8; u16::from_le_bytes(c) as usize];
+                            r.read_exact(&mut d)?;
+                            if !written.contains(&id) {
+                                return Err(DbError::Corrupt(format!("WAL のページ {id} の差分を当てられません")));
+                            }
+                            self.file.read_exact_at(&mut b, at)?;
+                            let new = delta_apply(&b, &d).ok_or_else(|| DbError::Corrupt(format!("WAL のページ {id} の差分を当てられません")))?;
+                            b.copy_from_slice(&new[..]);
+                        }
+                        _ => return Err(DbError::Corrupt("WAL の項目の種類が分かりません".into())),
+                    }
+                    self.file.write_all_at(&b, at)?;
+                    written.insert(id);
+                    if id == 0 {
+                        page_count = get_u32(&b, 8);
+                    }
+                }
+            }
+            let want = page_count as u64 * PAGE_SIZE as u64;
+            if want > 0 && self.file.metadata()?.len() > want {
+                self.file.set_len(want)?;
+            }
+            self.file.sync_all()?;
+        }
+        drop(files);
         for wp in [self.wal_path.clone(), self.wal_path2(), self.dblwr_path()] {
             if let Ok(w) = OpenOptions::new().write(true).open(&wp) {
                 w.set_len(0)?;
@@ -1006,7 +1300,9 @@ impl Pager {
 
     /// 手元のページが多すぎたら、変更していないページを捨てる（バッファプールから読み直せる）
     fn trim_cache(&mut self) {
-        if self.cache.len() >= self.cache_max {
+        // 数えるのは変えていないページだけ（変えたページは捨てられないので、数えると毎回ここで全部を見ることになる）
+        let dirty_here = self.dirty.len().saturating_sub(self.spilled.len());
+        if self.cache.len().saturating_sub(dirty_here) >= self.cache_max {
             let dirty = &self.dirty;
             self.cache.retain(|k, _| dirty.contains(k));
         }
@@ -1018,8 +1314,20 @@ impl Pager {
         }
         if !self.cache.contains_key(&id) {
             self.trim_cache();
-            // 書き手も読み手も、確定済みの中身はバッファプールから（無ければファイルから読んで入れる）
             let mut b = Box::new([0u8; PAGE_SIZE]);
+            if let Some(slot) = self.spilled.remove(&id) {
+                // 一時ファイルに逃がした変更を戻す（変更したままの扱い）
+                self.spill.get(slot, &mut b[..])?;
+                self.cache.insert(id, b);
+                // 取り消し用の控えが指していない場所は使い回す
+                if !self.spill.pinned.contains(&slot) {
+                    self.spill.free.push(slot);
+                }
+                self.touch(id);
+                self.spill_some(id)?;
+                return Ok(());
+            }
+            // 書き手も読み手も、確定済みの中身はバッファプールから（無ければファイルから読んで入れる）
             self.read_shared(id, &mut b[..])?;
             self.cache.insert(id, b);
         }
@@ -1044,6 +1352,12 @@ impl Pager {
             wal_path: PathBuf::new(),
             cache: HashMap::default(),
             cache_max: READER_CACHE_MAX,
+            spilled: HashMap::default(),
+            spill: Spill { path: PathBuf::new(), file: None, next: 0, free: Vec::new(), pinned: HashSet::default() },
+            txn_mem_max: TXN_MEM_MIN,
+            undo_mem: 0,
+            touched: HashMap::default(),
+            tick: 0,
             dirty: HashSet::default(),
             h: Header { page_count: 1, catalog_page: 0, free_head: 0, last_ts: 0, pending: 0, ext: [Ext::default(); EXT_SLOTS] },
             header_dirty: false,
@@ -1087,9 +1401,124 @@ impl Pager {
 
     /// 文の取り消し用に、変更前の中身を控える
     fn note(&mut self, id: PageId) {
-        for u in [self.undo.as_mut(), self.capture.as_mut()].into_iter().flatten() {
-            u.pages.entry(id).or_insert_with(|| self.cache.get(&id).map(|b| (b.clone(), self.dirty.contains(&id))));
+        for which in 0..2 {
+            let u = if which == 0 { self.undo.as_ref() } else { self.capture.as_ref() };
+            if u.is_none_or(|u| u.pages.contains_key(&id)) {
+                continue;
+            }
+            let e = match self.cache.get(&id) {
+                // 逃がしてある変更：一時ファイルのその場所は書き換えないので、場所だけ控える
+                None if self.spilled.contains_key(&id) => {
+                    let slot = self.spilled[&id];
+                    self.spill.pinned.insert(slot);
+                    UndoPage::Spilled(slot)
+                }
+                None => UndoPage::New,
+                Some(_) if !self.dirty.contains(&id) => UndoPage::Committed,
+                // 確定していない変更の写しは、メモリが足りなければ一時ファイルへ
+                Some(b) if self.over_budget() => {
+                    let b = b.clone();
+                    match self.spill.put(&b[..]) {
+                        Ok(slot) => {
+                            self.spill.pinned.insert(slot);
+                            UndoPage::Spilled(slot)
+                        }
+                        Err(_) => UndoPage::Spilled(u64::MAX),
+                    }
+                }
+                Some(b) => {
+                    self.undo_mem += 1;
+                    UndoPage::Mem(b.clone())
+                }
+            };
+            // 一時ファイルに書けなかったときはメモリに持つ
+            let e = match e {
+                UndoPage::Spilled(u64::MAX) => {
+                    self.undo_mem += 1;
+                    UndoPage::Mem(self.cache[&id].clone())
+                }
+                e => e,
+            };
+            let u = if which == 0 { self.undo.as_mut() } else { self.capture.as_mut() };
+            u.unwrap().pages.insert(id, e);
         }
+    }
+
+    /// 確定していない変更（変えたページ・取り消し用の写し）がメモリの上限を超えているか
+    fn over_budget(&self) -> bool {
+        self.dirty.len() - self.spilled.len() + self.undo_mem > self.txn_mem_max
+    }
+
+    /// メモリの上限を超えていたら、変更したページの一部を一時ファイルに逃がす（keep は今使うページなので残す）。
+    /// 逃がしたページは、また使うときに load で戻す（遅くなるが、メモリは増え続けない）
+    fn spill_some(&mut self, keep: PageId) -> Result<()> {
+        if !self.over_budget() {
+            return Ok(());
+        }
+        // 上限の 4 分の 1 ずつまとめて逃がす（1 枚ずつだと、毎回ここに来る）。
+        // しばらく使っていないページから選ぶ（索引の根や枝のようによく使うページを逃がすと、何度も読み戻すことになる）
+        let want = (self.txn_mem_max / 4).max(1);
+        let mut cand: Vec<(u64, PageId)> = self
+            .cache
+            .keys()
+            .copied()
+            .filter(|id| *id != keep && self.dirty.contains(id))
+            .map(|id| (self.touched.get(&id).copied().unwrap_or(0), id))
+            .collect();
+        if cand.len() > want {
+            cand.select_nth_unstable(want);
+            cand.truncate(want);
+        }
+        let victims: Vec<PageId> = cand.into_iter().map(|(_, id)| id).collect();
+        for id in victims {
+            let b = self.cache.remove(&id).unwrap();
+            let slot = self.spill.put(&b[..])?;
+            self.spilled.insert(id, slot);
+            self.touched.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// 変えたページを使ったことを記録する
+    fn touch(&mut self, id: PageId) {
+        self.tick += 1;
+        self.touched.insert(id, self.tick);
+    }
+
+    /// バッファプールの大きさから、確定していない変更をメモリに置く上限を決める（半分。16MB 以上）
+    pub fn set_txn_mem_from_pool(&mut self) {
+        let pool_pages = self.pool.bytes() / PAGE_SIZE;
+        self.txn_mem_max = (pool_pages / 2).max(TXN_MEM_MIN);
+        // 書き手の手元の変えていないページは、バッファプールと同じ中身なので少しだけにする
+        // （捨ててもバッファプールから読み直せる。変えたページは txn_mem_max まで別に置く）
+        self.cache_max = (pool_pages / 16).clamp(READER_CACHE_MAX, CACHE_MAX);
+    }
+
+    /// データファイルの横に置く作業用のファイルの名前（<データファイル><suffix>）。読み取り専用の窓口では None
+    pub fn side_path(&self, suffix: &str) -> Option<PathBuf> {
+        if self.readonly {
+            return None;
+        }
+        let mut p = self.spill.path.clone().into_os_string();
+        let s = p.to_string_lossy().trim_end_matches("-spill").to_string();
+        p.clear();
+        p.push(s);
+        p.push(suffix);
+        Some(PathBuf::from(p))
+    }
+
+    /// テスト用：確定していない変更をメモリに置く上限（ページ数）
+    #[doc(hidden)]
+    pub fn set_txn_mem_max(&mut self, pages: usize) {
+        self.txn_mem_max = pages.max(8);
+    }
+
+    /// 確定していない変更の後片付け（一時ファイル・取り消し用の写しの数）
+    fn clear_txn_spill(&mut self) {
+        self.spilled.clear();
+        self.spill.reset();
+        self.undo_mem = 0;
+        self.touched.clear();
     }
 
     pub fn is_readonly(&self) -> bool {
@@ -1130,6 +1559,8 @@ impl Pager {
             self.note(l);
             self.cache.remove(&l);
             self.dirty.remove(&l);
+            self.spilled.remove(&l);
+            self.before.remove(&l);
             self.h.page_count -= 1;
         }
         for i in 0..ids.len() {
@@ -1147,7 +1578,10 @@ impl Pager {
     }
 
     pub fn end_capture(&mut self) {
-        self.capture = None;
+        if let Some(u) = self.capture.take() {
+            let n = u.pages.values().filter(|p| matches!(p, UndoPage::Mem(_))).count();
+            self.undo_mem = self.undo_mem.saturating_sub(n);
+        }
     }
 
     /// ひとり占めの始まりの状態にページを戻す
@@ -1174,8 +1608,15 @@ impl Pager {
         self.load(id)?;
         self.note(id);
         if self.dirty.insert(id) {
-            // 確定済みの中身を控える（WAL に差分で書くため）
-            self.before.insert(id, self.cache[&id].clone());
+            // 確定済みの中身を控える（WAL に差分で書くため）。上限（変えたページの上限の半分）を超えたら控えない
+            // （無ければ WAL には丸ごと書く。読み手のための古い版は確定のときに読み直す）
+            if self.before.len() < self.txn_mem_max / 2 {
+                self.before.insert(id, self.cache[&id].clone());
+            }
+            self.touch(id);
+            self.spill_some(id)?;
+        } else {
+            self.touch(id);
         }
         Ok(self.cache.get_mut(&id).unwrap())
     }
@@ -1200,6 +1641,7 @@ impl Pager {
         self.trim_cache();
         self.cache.insert(id, Box::new([0u8; PAGE_SIZE]));
         self.dirty.insert(id);
+        self.spill_some(id)?;
         Ok(id)
     }
 
@@ -1299,8 +1741,11 @@ impl Pager {
     fn fresh_page(&mut self, id: PageId) -> PageId {
         self.note(id);
         self.trim_cache();
+        self.spilled.remove(&id);
         self.cache.insert(id, Box::new([0u8; PAGE_SIZE]));
         self.dirty.insert(id);
+        // 逃がせなくてもメモリに置いたまま続ける（次に逃がすときにまとめて）
+        let _ = self.spill_some(id);
         id
     }
 
@@ -1326,25 +1771,38 @@ impl Pager {
     }
 
     pub fn end_statement(&mut self) {
-        self.undo = None;
+        self.drop_undo();
+    }
+
+    /// 取り消し用の控えを捨てる（メモリの写しの数を戻す）
+    fn drop_undo(&mut self) {
+        if let Some(u) = self.undo.take() {
+            let n = u.pages.values().filter(|p| matches!(p, UndoPage::Mem(_))).count();
+            self.undo_mem = self.undo_mem.saturating_sub(n);
+        }
     }
 
     /// 文の中の変更だけを取り消す（それより前のトランザクション中の変更は残す）
     pub fn undo_statement(&mut self) {
         if let Some(u) = self.undo.take() {
             for (id, pre) in u.pages {
+                self.spilled.remove(&id);
                 match pre {
-                    Some((b, was_dirty)) => {
+                    UndoPage::Mem(b) => {
+                        self.undo_mem = self.undo_mem.saturating_sub(1);
                         self.cache.insert(id, b);
-                        if was_dirty {
-                            self.dirty.insert(id);
-                        } else {
-                            self.dirty.remove(&id);
-                        }
+                        self.dirty.insert(id);
                     }
-                    None => {
+                    UndoPage::Spilled(slot) => {
+                        // 一時ファイルのその場所に、文の前の中身がある（逃がしたまま変更ありの扱い）
+                        self.cache.remove(&id);
+                        self.spilled.insert(id, slot);
+                        self.dirty.insert(id);
+                    }
+                    UndoPage::Committed | UndoPage::New => {
                         self.cache.remove(&id);
                         self.dirty.remove(&id);
+                        self.before.remove(&id);
                     }
                 }
             }
@@ -1367,45 +1825,32 @@ impl Pager {
         }
         let inner = self.undo.take();
         self.undo = outer;
-        if let (Some(o), Some(i)) = (self.undo.as_mut(), inner) {
-            // 外側が先に控えたページはそちらを残す（文の始めの状態）
-            for (id, pre) in i.pages {
-                o.pages.entry(id).or_insert(pre);
+        if let Some(i) = inner {
+            match self.undo.as_mut() {
+                Some(o) => {
+                    // 外側が先に控えたページはそちらを残す（文の始めの状態）
+                    let mut dropped = 0;
+                    for (id, pre) in i.pages {
+                        match o.pages.entry(id) {
+                            std::collections::hash_map::Entry::Occupied(_) => dropped += matches!(pre, UndoPage::Mem(_)) as usize,
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(pre);
+                            }
+                        }
+                    }
+                    self.undo_mem = self.undo_mem.saturating_sub(dropped);
+                }
+                None => {
+                    let n = i.pages.values().filter(|p| matches!(p, UndoPage::Mem(_))).count();
+                    self.undo_mem = self.undo_mem.saturating_sub(n);
+                }
             }
         }
-    }
-
-    // ---------- SAVEPOINT ----------
-
-    pub fn savepoint(&self) -> Savepoint {
-        Savepoint {
-            pages: self.dirty.iter().map(|id| (*id, self.cache[id].clone())).collect(),
-            header: self.h,
-            header_dirty: self.header_dirty,
-        }
-    }
-
-    pub fn restore_savepoint(&mut self, sp: &Savepoint) {
-        // 控えの後で書き換えたページは、ファイルの内容（控えの時点で未変更）に戻す
-        let now: Vec<PageId> = self.dirty.iter().copied().collect();
-        for id in now {
-            if !sp.pages.contains_key(&id) {
-                self.cache.remove(&id);
-                self.dirty.remove(&id);
-            }
-        }
-        for (id, b) in &sp.pages {
-            self.cache.insert(*id, b.clone());
-            self.dirty.insert(*id);
-        }
-        self.h = sp.header;
-        self.header_dirty = sp.header_dirty;
-        self.undo = None;
     }
 
     // ---------- 確定・取り消し ----------
 
-    fn build_wal(&mut self) -> Built {
+    fn build_wal(&mut self) -> Result<Built> {
         self.newly_imaged.clear();
         let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
@@ -1418,8 +1863,17 @@ impl Pager {
         let hdr_before = self.last_hdr.take();
         put_entry(&mut w, 0, &hdr[..], hdr_before.as_deref().map(|b| &b[..]), false);
         self.last_hdr = Some(hdr.clone());
+        let mut tmp = [0u8; PAGE_SIZE];
         for id in &ids {
-            if put_entry(&mut w, *id, &self.cache[id][..], self.before.get(id).map(|b| &b[..]), self.imaged.contains(id)) {
+            let cur: &[u8] = match self.cache.get(id) {
+                Some(b) => &b[..],
+                None => {
+                    // 一時ファイルに逃がしたページ（読めなければ確定を止める）
+                    self.spill.get(self.spilled[id], &mut tmp)?;
+                    &tmp[..]
+                }
+            };
+            if put_entry(&mut w, *id, cur, self.before.get(id).map(|b| &b[..]), self.imaged.contains(id)) {
                 // WAL に書けてから「丸ごと書いた」ことにする（書けなかった記録を当てにしない）
                 self.newly_imaged.push(*id);
             }
@@ -1431,7 +1885,7 @@ impl Pager {
         let sum = sum64(&w);
         w.extend_from_slice(WAL_END);
         w.extend_from_slice(&sum.to_le_bytes());
-        (w, ids, hdr, befores)
+        Ok((w, ids, hdr, befores))
     }
 
     /// WAL の終わりに記録を足す（同期の仕方 1 なら、ディスクまで届ける）
@@ -1475,14 +1929,18 @@ impl Pager {
 
     /// 変更を確定してディスクに書く
     pub fn commit(&mut self) -> Result<()> {
-        self.undo = None;
+        self.drop_undo();
         if self.dirty.is_empty() && !self.header_dirty {
             return Ok(());
         }
         if self.readonly {
             return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
         }
-        let (w, ids, hdr, befores) = self.build_wal();
+        // 変えたページがメモリの上限を超える大きな確定は、WAL も本体も少しずつ書く
+        if self.dirty.len() > self.txn_mem_max {
+            return self.commit_big();
+        }
+        let (w, ids, hdr, befores) = self.build_wal()?;
         self.write_wal(&w)?;
         let ni = std::mem::take(&mut self.newly_imaged);
         self.imaged.extend(ni);
@@ -1500,7 +1958,16 @@ impl Pager {
             let mut vg = self.versions.inner.lock().unwrap_or_else(|e| e.into_inner());
             let g_new = self.generation.load(std::sync::atomic::Ordering::SeqCst) + 1;
             if !vg.readers.is_empty() {
-                let saves = ids.iter().filter_map(|id| befores.get(id).map(|b| (*id, crate::pool::shared_page(&b[..]))));
+                // 控えの無いページ（メモリの上限を超えて控えなかった）は、確定済みの中身を読み直す
+                let mut old = [0u8; PAGE_SIZE];
+                let saves: Vec<(PageId, Arc<PageBuf>)> = ids
+                    .iter()
+                    .filter_map(|id| match befores.get(id) {
+                        Some(b) => Some((*id, crate::pool::shared_page(&b[..]))),
+                        None => self.read_shared(*id, &mut old).is_ok().then(|| (*id, crate::pool::shared_page(&old))),
+                    })
+                    .collect();
+                let saves = saves.into_iter();
                 let hdr_save = have_old_hdr.then(|| (0, crate::pool::shared_page(&old_hdr)));
                 for (id, p) in saves.chain(hdr_save) {
                     let last = vg.old.get(&id).and_then(|l| l.last()).map(|(g, _)| *g);
@@ -1517,7 +1984,17 @@ impl Pager {
             self.generation.store(g_new, std::sync::atomic::Ordering::SeqCst);
             // 本体には後でまとめて書く（同じページを何度も変えても 1 回で済む）
             // 確定した中身は 1 回だけ写し、本体にまだ書いていないページの置き場とバッファプールで共有する
-            let pages: Vec<Arc<PageBuf>> = ids.iter().map(|id| crate::pool::shared_page(&self.cache[id][..])).collect();
+            let mut pages: Vec<Arc<PageBuf>> = Vec::with_capacity(ids.len());
+            let mut tmp = [0u8; PAGE_SIZE];
+            for id in &ids {
+                pages.push(match self.cache.get(id) {
+                    Some(b) => crate::pool::shared_page(&b[..]),
+                    None => {
+                        self.spill.get(self.spilled[id], &mut tmp)?;
+                        crate::pool::shared_page(&tmp)
+                    }
+                });
+            }
             let hdr: Arc<PageBuf> = crate::pool::shared_page(&hdr[..]);
             let flush_now = {
                 let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
@@ -1549,8 +2026,188 @@ impl Pager {
         }
         // 本体の同期は待たない（WAL に残っているので、落ちてもやり直せる）
         self.dirty.clear();
+        self.clear_txn_spill();
         self.header_dirty = false;
         // 確定した中身はバッファプールにあるので、手元が多すぎれば捨てる
+        self.trim_cache();
+        if self.wal_len >= self.ckpt_bytes {
+            self.rotate_wal()?;
+        }
+        Ok(())
+    }
+
+    /// 変えたページ（id）の今の中身
+    fn dirty_page(&self, id: PageId, tmp: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        match self.cache.get(&id) {
+            Some(b) => tmp.copy_from_slice(&b[..]),
+            None => self.spill.get(self.spilled[&id], tmp)?,
+        }
+        Ok(())
+    }
+
+    /// 大きな確定：メモリに全部を並べずに確定する。
+    /// 1. WAL の記録を少しずつ書いて同期する（記録の長さは先に数えておく。チェックサムは書きながら）
+    /// 2. ほかの接続の読み取りを止め、変えたページを本体に直接、少しずつ書く（ダブルライトの写しつき）
+    ///
+    /// 読み取りを止めるのは本体に書く間だけ。落ちても、1 の記録が同期済みなので開くときにやり直せる
+    fn commit_big(&mut self) -> Result<()> {
+        BIG_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 裏のチェックポイントが古い中身で上書きしないように、先に終わらせる
+        self.join_checkpoint()?;
+        self.newly_imaged.clear();
+        let mut ids: Vec<PageId> = self.dirty.iter().copied().collect();
+        ids.sort_unstable();
+        let hdr = self.header_page();
+        let hdr_before = self.last_hdr.take();
+        let mut tmp = [0u8; PAGE_SIZE];
+        let mut scratch = Vec::with_capacity(PAGE_SIZE * 2);
+        // 1a. 記録の長さを数える（項目の作り方は決まっているので、2 回作れば同じになる）
+        let mut body = 0usize;
+        put_entry(&mut scratch, 0, &hdr[..], hdr_before.as_deref().map(|b| &b[..]), false);
+        body += scratch.len();
+        for id in &ids {
+            scratch.clear();
+            self.dirty_page(*id, &mut tmp)?;
+            put_entry(&mut scratch, *id, &tmp, self.before.get(id).map(|b| &b[..]), self.imaged.contains(id));
+            body += scratch.len();
+        }
+        let total = WAL3_HEAD + body + 16;
+        // 1b. 書く場所を確保してから、頭・項目・終わりの印を順に書く
+        let Some(f) = self.wal.get(self.wal_active).cloned() else {
+            return Err(DbError::Exec("読み取り専用の接続では書き込めません".into()));
+        };
+        let end = self.wal_len + total as u64;
+        if end > self.wal_alloc {
+            const STEP: u64 = 8 << 20;
+            let target = end.div_ceil(STEP) * STEP;
+            let zero = vec![0u8; 1 << 20];
+            let mut pos = self.wal_alloc.max(end);
+            while pos < target {
+                let n = (target - pos).min(zero.len() as u64) as usize;
+                f.write_all_at(&zero[..n], pos)?;
+                pos += n as u64;
+            }
+            self.wal_alloc = target;
+        }
+        let mut sum = Sum64::new();
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+        let mut pos = self.wal_len;
+        buf.extend_from_slice(WAL3_MAGIC);
+        buf.extend_from_slice(&self.wal_seq.to_le_bytes());
+        buf.extend_from_slice(&(body as u32).to_le_bytes());
+        buf.extend_from_slice(&(ids.len() as u32 + 1).to_le_bytes());
+        put_entry(&mut buf, 0, &hdr[..], hdr_before.as_deref().map(|b| &b[..]), false);
+        let flush = |buf: &mut Vec<u8>, sum: &mut Sum64, pos: &mut u64| -> Result<()> {
+            sum.push(buf);
+            f.write_all_at(buf, *pos)?;
+            *pos += buf.len() as u64;
+            buf.clear();
+            Ok(())
+        };
+        for id in &ids {
+            self.dirty_page(*id, &mut tmp)?;
+            if put_entry(&mut buf, *id, &tmp, self.before.get(id).map(|b| &b[..]), self.imaged.contains(id)) {
+                self.newly_imaged.push(*id);
+            }
+            if buf.len() >= 1 << 20 {
+                flush(&mut buf, &mut sum, &mut pos)?;
+            }
+        }
+        flush(&mut buf, &mut sum, &mut pos)?;
+        if pos - self.wal_len != (WAL3_HEAD + body) as u64 {
+            return Err(DbError::Exec("大きな確定：WAL の記録の長さが合いません（確定しませんでした）".into()));
+        }
+        let mut tail = Vec::with_capacity(16);
+        tail.extend_from_slice(WAL_END);
+        tail.extend_from_slice(&sum.finish().to_le_bytes());
+        f.write_all_at(&tail, pos)?;
+        // 本体に直接書くので、まとめて確定のときも先に WAL を届ける
+        f.sync_data()?;
+        if let Some(g) = &self.group {
+            let mut st = g.st.lock().unwrap_or_else(|e| e.into_inner());
+            st.written = self.wal_seq;
+            drop(st);
+            g.mark_all_synced();
+        }
+        LOG_WRITTEN.fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
+        self.wal_len += total as u64;
+        self.wal_seq += 1;
+        self.last_hdr = Some(hdr.clone());
+        let ni = std::mem::take(&mut self.newly_imaged);
+        self.imaged.extend(ni);
+
+        // 2. 読み取りを止めて、本体に直接書く
+        let want = self.h.page_count as u64 * PAGE_SIZE as u64;
+        let lock = self.io_lock.clone();
+        let _g = lock.as_ref().map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
+        let shrinking = self.file.metadata()?.len() > want;
+        let mut vg = self.versions.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g_new = self.generation.load(std::sync::atomic::Ordering::SeqCst) + 1;
+        // 続けて読んでいる読み手（スナップショット）がいれば、前の中身を古い版として残す
+        if !vg.readers.is_empty() {
+            let mut old = [0u8; PAGE_SIZE];
+            for id in std::iter::once(0).chain(ids.iter().copied()) {
+                let p = match self.before.get(&id) {
+                    Some(b) => crate::pool::shared_page(&b[..]),
+                    None if self.read_shared(id, &mut old).is_ok() => crate::pool::shared_page(&old),
+                    None => continue,
+                };
+                let last = vg.old.get(&id).and_then(|l| l.last()).map(|(g, _)| *g);
+                if last.is_none_or(|lg| vg.readers.range(lg..).next().is_some()) {
+                    vg.old.entry(id).or_default().push((g_new, p));
+                    vg.pages += 1;
+                }
+            }
+            if vg.pages > vg.gc_at {
+                vg.gc();
+            }
+        }
+        let dblwr = self.dblwr_path();
+        let hdr_arc = crate::pool::shared_page(&hdr[..]);
+        let mut batch: Vec<(PageId, Arc<PageBuf>)> = vec![(0, hdr_arc.clone())];
+        for (n, id) in ids.iter().enumerate() {
+            self.dirty_page(*id, &mut tmp)?;
+            batch.push((*id, crate::pool::shared_page(&tmp)));
+            if batch.len() >= 1024 || n + 1 == ids.len() {
+                write_pages(&self.file, &dblwr, &batch)?;
+                {
+                    let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
+                    for (id, _) in &batch {
+                        m.remove(id);
+                    }
+                }
+                for (id, p) in batch.drain(..) {
+                    if id == 0 {
+                        self.pool.update(0, p);
+                    } else {
+                        self.pool.put_shared(id, p);
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            write_pages(&self.file, &dblwr, &batch)?;
+            let mut m = self.unflushed.write().unwrap_or_else(|e| e.into_inner());
+            m.remove(&0);
+            drop(m);
+            self.pool.update(0, hdr_arc);
+        }
+        self.file.sync_data()?;
+        {
+            let count = self.h.page_count;
+            self.unflushed.write().unwrap_or_else(|e| e.into_inner()).retain(|&k, _| k < count);
+        }
+        self.pool.truncate(self.h.page_count);
+        self.generation.store(g_new, std::sync::atomic::Ordering::SeqCst);
+        drop(vg);
+        if shrinking {
+            self.file.set_len(want)?;
+        }
+        drop(_g);
+        self.before.clear();
+        self.dirty.clear();
+        self.clear_txn_spill();
+        self.header_dirty = false;
         self.trim_cache();
         if self.wal_len >= self.ckpt_bytes {
             self.rotate_wal()?;
@@ -1609,18 +2266,19 @@ impl Pager {
 
     /// 確定していない変更をすべて捨てる
     pub fn rollback(&mut self) -> Result<()> {
-        self.undo = None;
+        self.drop_undo();
         self.before.clear();
         for id in self.dirty.drain() {
             self.cache.remove(&id);
         }
+        self.clear_txn_spill();
         self.read_header()
     }
 
     /// テスト用：WAL だけ書いて、本体に書く前に「落ちた」ことにする
     #[doc(hidden)]
     pub fn crash_after_wal(&mut self) -> Result<()> {
-        let (w, _, _, _) = self.build_wal();
+        let (w, _, _, _) = self.build_wal()?;
         self.crashed = true;
         self.write_wal(&w)
     }

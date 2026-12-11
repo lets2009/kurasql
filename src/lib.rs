@@ -193,6 +193,8 @@ pub type ColumnLayout = (String, String, bool, bool, bool, bool);
 
 pub struct Database {
     pager: pager::Pager,
+    /// UPDATE・DELETE を少しずつ処理する境目（当たる行がこれより多い文だけ。テストで変える）
+    chunk_min: usize,
     catalog: CatRef,
     /// 書き込み中のトランザクションの台帳（全部の接続で共有）
     txns: txn::TxnTable,
@@ -246,6 +248,7 @@ impl Database {
         let seqs = std::sync::Arc::new(std::sync::Mutex::new(store));
         let mut db = Database {
             pager,
+            chunk_min: executor::CHUNK_MIN,
             catalog,
             txns: txn::TxnTable::default(),
             locks: std::collections::HashMap::new(),
@@ -300,6 +303,7 @@ impl Database {
         };
         Ok(Database {
             pager,
+            chunk_min: executor::CHUNK_MIN,
             catalog,
             txns: txn::TxnTable::default(),
             locks: std::collections::HashMap::new(),
@@ -739,6 +743,7 @@ impl Database {
     /// バッファプールの大きさ（バイト。MySQL の innodb_buffer_pool_size と同じ。既定 128MB）
     pub fn set_buffer_pool_size(&mut self, bytes: usize) {
         self.pager.pool().set_bytes(bytes);
+        self.pager.set_txn_mem_from_pool();
     }
 
     /// 確定の同期の仕方（MySQL の innodb_flush_log_at_trx_commit と同じ。1 = 毎回、0・2 = 1 秒ごと）
@@ -775,6 +780,18 @@ impl Database {
 
     pub fn unflushed_max(&self) -> usize {
         self.pager.unflushed_max()
+    }
+
+    /// テスト用：UPDATE・DELETE を少しずつ処理する境目（当たる行がこれより多い文だけ）
+    #[doc(hidden)]
+    pub fn set_chunk_min(&mut self, rows: usize) {
+        self.chunk_min = rows;
+    }
+
+    /// テスト用：確定していない変更をメモリに置く上限（ページ数。超えたら <データファイル>-spill に逃がす）
+    #[doc(hidden)]
+    pub fn set_txn_mem_max(&mut self, pages: usize) {
+        self.pager.set_txn_mem_max(pages);
     }
 
     /// テスト用：本体にまだ書いていないページを書く（同期・WAL を空にすることはしない）
