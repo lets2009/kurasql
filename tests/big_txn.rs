@@ -63,7 +63,8 @@ fn run(db: &mut Database, sqls: &[String]) -> Vec<String> {
                 Output::Rows { rows, .. } => format!("{} rows", rows.len()),
                 _ => String::new(),
             })),
-            Err(e) => format!("err {e}"),
+            // どの行で先にぶつかるかは処理の順番で変わる（MySQL も同じ）ので、エラーの文の中の数字は比べない
+            Err(e) => format!("err {}", e.to_string().chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect::<String>()),
         })
         .collect()
 }
