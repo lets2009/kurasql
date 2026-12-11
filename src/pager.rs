@@ -620,6 +620,7 @@ impl Pager {
             newly_imaged: Vec::new(),
         };
         p.set_txn_mem_from_pool();
+        crate::memguard::register_pool(&p.pool);
         // 前に落ちたときの一時ファイルは要らない（確定していない変更なので）
         let _ = std::fs::remove_file(&p.spill.path);
         p.recover()?;
@@ -1446,7 +1447,12 @@ impl Pager {
 
     /// 確定していない変更（変えたページ・取り消し用の写し）がメモリの上限を超えているか
     fn over_budget(&self) -> bool {
-        self.dirty.len() - self.spilled.len() + self.undo_mem > self.txn_mem_max
+        self.dirty.len() - self.spilled.len() + self.undo_mem > self.txn_budget()
+    }
+
+    /// 確定していない変更をメモリに置く上限（メモリが足りないあいだは 4MB）
+    fn txn_budget(&self) -> usize {
+        if crate::memguard::pressure() { self.txn_mem_max.min(TXN_MEM_MIN / 4) } else { self.txn_mem_max }
     }
 
     /// メモリの上限を超えていたら、変更したページの一部を一時ファイルに逃がす（keep は今使うページなので残す）。
@@ -1457,7 +1463,7 @@ impl Pager {
         }
         // 上限の 4 分の 1 ずつまとめて逃がす（1 枚ずつだと、毎回ここに来る）。
         // しばらく使っていないページから選ぶ（索引の根や枝のようによく使うページを逃がすと、何度も読み戻すことになる）
-        let want = (self.txn_mem_max / 4).max(1);
+        let want = (self.txn_budget() / 4).max(1);
         let mut cand: Vec<(u64, PageId)> = self
             .cache
             .keys()
@@ -1610,7 +1616,7 @@ impl Pager {
         if self.dirty.insert(id) {
             // 確定済みの中身を控える（WAL に差分で書くため）。上限（変えたページの上限の半分）を超えたら控えない
             // （無ければ WAL には丸ごと書く。読み手のための古い版は確定のときに読み直す）
-            if self.before.len() < self.txn_mem_max / 2 {
+            if self.before.len() < self.txn_budget() / 2 {
                 self.before.insert(id, self.cache[&id].clone());
             }
             self.touch(id);
@@ -2004,7 +2010,8 @@ impl Pager {
                 m.insert(0, hdr.clone());
                 let count = self.h.page_count;
                 m.retain(|&k, _| k < count);
-                m.len() >= self.unflushed_max
+                // メモリが足りないあいだは早めに本体へ書く
+                m.len() >= self.unflushed_max || (crate::memguard::pressure() && m.len() >= 256)
             };
             // バッファプールにも確定した中身を入れる（よく使うページが残る）
             for (id, p) in ids.iter().zip(pages) {

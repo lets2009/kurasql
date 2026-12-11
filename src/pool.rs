@@ -46,6 +46,8 @@ pub struct Pool {
     shards: Vec<RwLock<Inner>>,
     /// 入れられるページの数
     cap: AtomicUsize,
+    /// メモリが足りないあいだ一時的に絞る数（0 は絞らない）
+    squeezed: AtomicUsize,
     /// 読もうとした回数・置き場に無くてファイルから読んだ回数（SHOW STATUS）
     requests: AtomicU64,
     misses: AtomicU64,
@@ -62,6 +64,7 @@ impl Pool {
         Pool {
             shards: (0..SHARDS).map(|_| RwLock::new(Inner::default())).collect(),
             cap: AtomicUsize::new(bytes / PAGE_SIZE),
+            squeezed: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -73,7 +76,40 @@ impl Pool {
 
     /// 1 つの区画に入れられるページの数
     fn shard_cap(&self) -> usize {
-        self.cap.load(Ordering::Relaxed).div_ceil(SHARDS)
+        let cap = self.cap.load(Ordering::Relaxed);
+        let cap = match self.squeezed.load(Ordering::Relaxed) {
+            0 => cap,
+            s => cap.min(s),
+        };
+        cap.div_ceil(SHARDS)
+    }
+
+    /// メモリが足りないあいだ、入れられる数を 4 分の 1（1MB 以上）に絞って、あふれた分を外す。false で元に戻す
+    pub fn squeeze(&self, on: bool) {
+        let cap = self.cap.load(Ordering::Relaxed);
+        if !on {
+            self.squeezed.store(0, Ordering::Relaxed);
+            return;
+        }
+        if cap == 0 || self.squeezed.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        self.squeezed.store((cap / 4).max(256), Ordering::Relaxed);
+        let per = self.shard_cap();
+        for sh in &self.shards {
+            let mut g = sh.write().unwrap_or_else(|e| e.into_inner());
+            if g.slots.len() > per {
+                let mut slots = std::mem::take(&mut g.slots);
+                slots.sort_by_key(|s| !s.used.load(Ordering::Relaxed));
+                slots.truncate(per);
+                g.map.clear();
+                for (i, s) in slots.iter().enumerate() {
+                    g.map.insert(s.id, i);
+                }
+                g.slots = slots;
+                g.hand = 0;
+            }
+        }
     }
 
     /// ページがあれば out に写す

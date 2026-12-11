@@ -21,6 +21,9 @@ const HELP: &str = "使い方:
     --redo-log-capacity 大きさ
                        WAL の大きさ（2 本の合計。既定 512M。大きいほど大きな表への読み込みが速く、
                        落ちたあとの立ち上がりは遅くなる。MySQL の innodb_redo_log_capacity）
+    --memory-limit 大きさ|0|auto
+                       メモリの上限（既定 auto = Linux のコンテナの上限）。90% を超えたら、
+                       サーバーごと落ちる代わりに実行中の文をエラー（1041）で止め、新しい文は少し待たせる。0 で見張らない
     --dirty-limit 大きさ  本体にまだ書いていないページをためておく上限（既定 512M）。
                        大きいほど、メモリより大きい表への大量の読み込みが速い
     --flush-log-at-trx-commit 0|1|2
@@ -64,6 +67,8 @@ fn serve(args: Vec<String>) {
     let mut pool_bytes: Option<usize> = None;
     let mut redo_bytes: Option<usize> = None;
     let mut dirty_bytes: Option<usize> = None;
+    // None = 自動（Linux のコンテナの上限）、Some(0) = 見張らない
+    let mut mem_limit: Option<u64> = None;
     let mut it = args.into_iter();
     let need = |v: Option<String>, opt: &str| -> String {
         v.unwrap_or_else(|| {
@@ -114,6 +119,20 @@ fn serve(args: Vec<String>) {
                     std::process::exit(2);
                 }
             },
+            "--memory-limit" => {
+                let v = need(it.next(), "--memory-limit");
+                mem_limit = match v.as_str() {
+                    "0" | "off" => Some(0),
+                    "auto" => None,
+                    _ => match parse_size(&v) {
+                        Some(n) if n >= 32 << 20 => Some(n as u64),
+                        _ => {
+                            eprintln!("--memory-limit は 32M 以上の大きさか、0（見張らない）・auto で書いてください（例：512M）");
+                            std::process::exit(2);
+                        }
+                    },
+                };
+            }
             "--dirty-limit" => match parse_size(&need(it.next(), "--dirty-limit")) {
                 Some(n) if n >= 8 << 20 => dirty_bytes = Some(n),
                 _ => {
@@ -165,6 +184,14 @@ fn serve(args: Vec<String>) {
     }
     if let Some(b) = dirty_bytes {
         db.set_unflushed_max(b / kurasql::pager::PAGE_SIZE);
+    }
+    // メモリの見張り：上限に近づいたら、落ちる代わりに文をエラーで止める
+    match mem_limit.unwrap_or_else(|| kurasql::memguard::cgroup_limit().unwrap_or(0)) {
+        0 => {}
+        l => {
+            kurasql::memguard::start(l);
+            eprintln!("メモリの見張り：上限 {} MB（90% を超えたら文を止めます。--memory-limit で変えられます）", l >> 20);
+        }
     }
     if let Err(e) = db.set_flush_log_at_trx_commit(flush_mode) {
         eprintln!("{e}");

@@ -21,6 +21,7 @@ pub mod format;
 pub mod heap;
 pub mod json;
 pub mod lexer;
+pub mod memguard;
 pub mod pager;
 pub mod parser;
 mod regex;

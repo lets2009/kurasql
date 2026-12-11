@@ -681,6 +681,8 @@ pub(crate) fn check_interrupt() -> Result<()> {
 
 /// 数えずにすぐ確かめる（待っている間など）
 pub(crate) fn check_interrupt_now() -> Result<()> {
+    // メモリが上限に近ければ、サーバーごと落ちる前にこの文を止める
+    crate::memguard::check()?;
     INTERRUPT.with(|i| match &*i.borrow() {
         Some(x) if x.flag.load(std::sync::atomic::Ordering::Relaxed) != 0 => Err(DbError::Interrupted { timeout: false }),
         Some(Interrupt { deadline: Some(d), .. }) if std::time::Instant::now() >= *d => Err(DbError::Interrupted { timeout: true }),

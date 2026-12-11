@@ -462,6 +462,7 @@ pub fn error_code(e: &DbError) -> (u16, &'static str) {
         DbError::Interrupted { timeout: false } => (1317, "70100"),
         DbError::Interrupted { timeout: true } => (3024, "HY000"),
         DbError::Signal { code, state, .. } => (*code, intern_state(state)),
+        DbError::Exec(_) if has("Out of resources") => (1041, "HY000"),
         DbError::Exec(_) => {
             let routine = has("PROCEDURE ") || has("FUNCTION ");
             if routine && has(" already exists") {
@@ -1363,6 +1364,10 @@ impl Conn {
     }
 
     fn exec(&mut self, st: Statement) -> Result<Output, DbError> {
+        // メモリが上限に近ければ、空くまで少し待たせる（確定・取り消し・KILL は待たせない。メモリを空ける側なので）
+        if !matches!(st, Statement::Commit | Statement::Rollback | Statement::Kill { .. } | Statement::ShowProcesslist(_)) {
+            crate::memguard::admit()?;
+        }
         // トランザクションの外の読み取りは、順番待ちをせずに確定済みの内容を読む
         if (st.is_read_only() && !self.in_txn) || matches!(st, Statement::Kill { .. } | Statement::ShowProcesslist(_)) {
             let shared = self.shared.clone();
