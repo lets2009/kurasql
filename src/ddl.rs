@@ -1306,7 +1306,10 @@ impl Database {
             rows.push(vec![Value::Text(name), Value::Text(op.to_lowercase()), Value::Text("status".into()), Value::Text(msg.into())]);
         }
         if op == "OPTIMIZE" {
-            // 空きページを番号の順に並べ、ファイルの終わりの空きは切り詰める
+            // 空きページを番号の順に並べ、通知の置き場とカタログを前の方の空きへ移してから、ファイルの終わりの空きを切り詰める
+            self.relocate_changes()?;
+            self.pager.tidy_free_pages()?;
+            self.catalog.save_fresh(&mut self.pager)?;
             self.pager.tidy_free_pages()?;
             self.catalog.save(&mut self.pager)?;
         }
@@ -1375,6 +1378,10 @@ impl Database {
             self.catalog.tables[ti].fulltext[k].root = btree::create(&mut self.pager)?;
             self.catalog.tables[ti].fulltext[k].docs = 0;
         }
+        // 履歴を残さない表の終わった版：もうだれも見ていなければ運ばずに捨てる
+        // （運ぶと、消す予定の一覧の場所と合わなくなって、ずっと残る）。見ている接続があれば運んで、新しい場所で消す予定に入れる
+        let me = self.session.txn.snap_key;
+        let oldest = self.txns.snapshots.iter().filter(|(k, _)| **k != me).map(|(_, s)| *s).min();
         let cols = self.catalog.tables[ti].columns.clone();
         let defaults: Vec<Value> = cols
             .iter()
@@ -1384,6 +1391,10 @@ impl Database {
         while let Some(v) = next_version()? {
             // 今の版（確定していないトランザクションが終わらせた版も、確定まではインデックスに入れる）
             let current = v.until == CURRENT || v.until < 0;
+            let ended_no_hist = !current && self.catalog.tables[ti].no_history;
+            if ended_no_hist && oldest.is_none_or(|s| v.until <= s) {
+                continue;
+            }
             let mut vals = Vec::with_capacity(cols.len());
             for (ni, (c, s)) in cols.iter().zip(src).enumerate() {
                 let raw = match s {
@@ -1423,6 +1434,10 @@ impl Database {
             } else {
                 heap::insert(&mut self.pager, &mut self.catalog.tables[ti], &bytes)?
             };
+            if ended_no_hist {
+                let name = self.catalog.tables[ti].name.clone();
+                self.txns.purge.push((name, rid, v.until));
+            }
             if current {
                 for i in 0..self.catalog.tables[ti].indexes.len() {
                     index_add(&mut self.pager, &mut self.catalog.tables[ti], i, &vals, rid)?;

@@ -428,6 +428,23 @@ impl Catalog {
         Ok(())
     }
 
+    /// 新しいページ（空きページの小さい番号から）に書き直して、前のページを空きに戻す。
+    /// OPTIMIZE・VACUUM で、ファイルの終わりに取ったカタログのページがあると切り詰められないので、前の方へ移す
+    pub fn save_fresh(&self, pager: &mut Pager) -> Result<()> {
+        let mut old = Vec::new();
+        let mut pid = pager.catalog_page();
+        while pid != 0 {
+            old.push(pid);
+            pid = get_u32(pager.page(pid)?, 0);
+        }
+        pager.set_catalog_page(0);
+        self.save(pager)?;
+        for p in old {
+            pager.free(p)?;
+        }
+        Ok(())
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
         w.str(VERSION);

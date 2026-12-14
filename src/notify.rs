@@ -237,6 +237,25 @@ impl Database {
         Ok(())
     }
 
+    /// 通知の置き場を、新しいページ（空きページの小さい番号から）に詰め直す（OPTIMIZE・VACUUM で、
+    /// ファイルの終わりに取ったページがあると切り詰められないので、前の方へ移す）
+    pub(crate) fn relocate_changes(&mut self) -> crate::Result<()> {
+        let st = self.catalog.changes;
+        if st.first_page == 0 {
+            return Ok(());
+        }
+        let all = crate::heap::scan(&mut self.pager, st.first_page)?;
+        crate::heap::free_chain(&mut self.pager, st.first_page)?;
+        self.pager.tidy_free_pages()?;
+        let mut holder = holder_table(&ChangeStore::default());
+        let keep: Vec<_> = all.into_iter().rev().take(KEEP).collect::<Vec<_>>().into_iter().rev().collect();
+        for (_, b) in &keep {
+            crate::heap::insert(&mut self.pager, &mut holder, b)?;
+        }
+        self.catalog.changes = ChangeStore { first_page: holder.first_page, last_page: holder.last_page, count: keep.len() as u32, seq: st.seq };
+        Ok(())
+    }
+
     /// 開いたとき：ファイルに残っている通知を読み戻す
     pub(crate) fn load_changes(&mut self) -> crate::Result<()> {
         let st = self.catalog.changes;

@@ -253,3 +253,35 @@ fn snapshot_aggregates_stream_old_versions() {
     db.execute("COMMIT").unwrap();
     assert_eq!(snap(&mut db), after);
 }
+
+/// 消してから VACUUM すると、ファイルが縮む（大きな確定の経路でも）
+#[test]
+fn vacuum_shrinks_file_even_with_big_commits() {
+    for small in [false, true] {
+        let f = TempFile::new();
+        let mut db = Database::open(&f.0).unwrap();
+        if small {
+            db.set_txn_mem_max(8);
+        }
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(1000), k INT, KEY (k)) HISTORY = OFF; CREATE TABLE u (id INT PRIMARY KEY, v VARCHAR(1000)) HISTORY = OFF").unwrap();
+        let x = "x".repeat(900);
+        // 50 回に分けて入れる（確定のたびに変更の通知の記録も増え、その置き場がファイルの終わりにできる）
+        for b in 0..50 {
+            let vals: Vec<String> = (b * 1000..b * 1000 + 1000).map(|i| format!("({i}, '{x}', {})", i % 100)).collect();
+            db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+        }
+        let vals: Vec<String> = (0..1000).map(|i| format!("({i}, '{x}')")).collect();
+        db.execute(&format!("INSERT INTO u VALUES {}", vals.join(","))).unwrap();
+        let full = db.page_count();
+        db.execute("DELETE FROM t WHERE id % 10 <> 0").unwrap();
+        db.execute("VACUUM").unwrap();
+        let after = db.page_count();
+        db.checkpoint().unwrap();
+        let len = std::fs::metadata(&f.0).unwrap().len();
+        eprintln!("small={small}: ページ {full} → {after}、ファイル {len}");
+        // 残るのは 1 割の行と u だけ（変更の通知の置き場・カタログも前の方へ移して、終わりを切り詰める）
+        assert!(after * 5 < full, "small={small}: {full} → {after}");
+        assert!(len <= after as u64 * 4096 + 4096, "small={small}: ファイル {len} ページ {after}");
+        assert_eq!(dump(&mut db).len(), dump(&mut db).len());
+    }
+}

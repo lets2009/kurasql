@@ -1673,13 +1673,14 @@ impl Pager {
         if self.h.free_head != 0 && slot.is_some_and(|i| self.h.ext[i].end != 0) {
             return self.allocate();
         }
-        // 小さいうちは空きページを 1 枚ずつ使う
+        // 空きページがあるうちは、新しいまとまりをファイルの終わりに取らずに空きを 1 枚ずつ使う
+        // （まとまりを終わりに取ると、OPTIMIZE・VACUUM で途中の空きを使っても、ファイルの終わりを切り詰められない）
         let frag = slot.map(|i| self.h.ext[i]).filter(|e| e.end == 0).map_or(0, |e| e.size);
-        if self.h.free_head != 0 && frag < FRAG_PAGES && slot.is_none_or(|i| self.h.ext[i].end == 0) {
+        if self.h.free_head != 0 && slot.is_none_or(|i| self.h.ext[i].end == 0) {
             let id = self.allocate()?;
             let o = owner.unwrap_or(id);
             if let Some(i) = slot.or_else(|| self.h.ext.iter().position(|e| e.owner == 0)) {
-                self.h.ext[i] = Ext { owner: o, next: 0, end: 0, size: frag + 1 };
+                self.h.ext[i] = Ext { owner: o, next: 0, end: 0, size: (frag + 1).min(FRAG_PAGES) };
             }
             return Ok(id);
         }

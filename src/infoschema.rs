@@ -250,6 +250,7 @@ impl Database {
         v.push(("Kurasql_unflushed_pages".into(), unflushed.to_string()));
         v.push(("Kurasql_old_version_pages".into(), old.to_string()));
         v.push(("Kurasql_spilled_pages".into(), crate::pager::SPILLED_PAGES.load(std::sync::atomic::Ordering::Relaxed).to_string()));
+        v.push(("Kurasql_file_pages".into(), self.pager.page_count().to_string()));
         v.push(("Kurasql_memory_limit".into(), crate::memguard::limit().to_string()));
         v.push(("Kurasql_memory_rss".into(), crate::memguard::rss().to_string()));
         v.push(("Kurasql_memory_aborts".into(), crate::memguard::ABORTS.load(std::sync::atomic::Ordering::Relaxed).to_string()));
