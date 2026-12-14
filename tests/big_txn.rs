@@ -285,3 +285,28 @@ fn vacuum_shrinks_file_even_with_big_commits() {
         assert_eq!(dump(&mut db).len(), dump(&mut db).len());
     }
 }
+
+/// 大きな確定で広げた WAL は、使い終わったら元の大きさに戻る
+#[test]
+fn wal_shrinks_back_after_big_commit() {
+    let f = TempFile::new();
+    let mut db = Database::open(&f.0).unwrap();
+    db.set_checkpoint_bytes(1 << 20);
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)").unwrap();
+    db.execute("BEGIN").unwrap();
+    for b in 0..20 {
+        let vals: Vec<String> = (b * 500..b * 500 + 500).map(|i| format!("({i}, '{}')", "w".repeat(900))).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", vals.join(","))).unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    let big = std::fs::metadata(f.side("-wal")).unwrap().len().max(std::fs::metadata(f.side("-wal2")).unwrap().len());
+    assert!(big > 4 << 20, "大きな確定で WAL が広がるはず {big}");
+    // 小さな確定を重ねて WAL を何度か切り替える
+    for i in 0..200 {
+        db.execute(&format!("UPDATE t SET v = '{}' WHERE id = {i}", "z".repeat(800))).unwrap();
+    }
+    db.checkpoint().unwrap();
+    let w1 = std::fs::metadata(f.side("-wal")).unwrap().len();
+    let w2 = std::fs::metadata(f.side("-wal2")).unwrap().len();
+    assert!(w1.min(w2) <= 2 << 20 && w1.max(w2) <= big, "WAL {w1} / {w2}（大きな確定のとき {big}）");
+}

@@ -963,6 +963,7 @@ impl Pager {
         self.last_hdr = None;
         self.imaged.clear();
         let data = self.file.clone();
+        let ckpt_bytes = self.ckpt_bytes;
         self.ckpt = Some(std::thread::spawn(move || {
             write_pages(&data, &dblwr, &snap)?;
             // 書いたページは置き場から外す（その後に確定で書き換わったページは残す）
@@ -977,6 +978,10 @@ impl Pager {
             data.sync_all()?;
             // 古い WAL は切り詰めずに空にする（先頭の記録を消す）。大きさは残し、次に使うときは上書きする
             old.write_all_at(&[0u8; 64], 0)?;
+            // 大きな確定（VACUUM など）で本来の 2 倍より大きく広げていたら、元の大きさに戻す（ディスクを使い続けない）
+            if old.metadata()?.len() > ckpt_bytes.saturating_mul(2) {
+                old.set_len(ckpt_bytes)?;
+            }
             old.sync_data()
         }));
         Ok(())
